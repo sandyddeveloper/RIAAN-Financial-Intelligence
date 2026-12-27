@@ -1,0 +1,54 @@
+"""Domain exceptions for the Portfolio Accounting Engine."""
+
+from __future__ import annotations
+
+from fastapi import status
+
+from app.core.exceptions import ConflictError, RiaanError, ValidationDomainError
+
+
+class AccountingError(RiaanError):
+    """Base error for accounting domain invariant violations."""
+
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
+    error_code = "ACCOUNTING_ERROR"
+
+
+class InvalidFinancialValueError(ValidationDomainError):
+    error_code = "INVALID_FINANCIAL_VALUE"
+
+
+class CurrencyMismatchError(AccountingError):
+    error_code = "CURRENCY_MISMATCH"
+
+
+class UnbalancedJournalError(AccountingError):
+    error_code = "UNBALANCED_JOURNAL"
+
+
+class DuplicateTransactionError(ConflictError):
+    error_code = "DUPLICATE_TRANSACTION"
+
+
+class InsufficientPositionError(AccountingError):
+    error_code = "INSUFFICIENT_POSITION"
+
+
+class ImmutableRecordError(ConflictError):
+    error_code = "IMMUTABLE_LEDGER_RECORD"
+
+
+class StaleCorporateActionPreviewError(ConflictError):
+    error_code = "STALE_CORPORATE_ACTION_PREVIEW"
+
+
+class FeeJournalMismatchError(AccountingError):
+    error_code = "FEE_JOURNAL_MISMATCH"
+
+
+class SettlementDateUnconfirmedError(AccountingError):
+    error_code = "SETTLEMENT_DATE_UNCONFIRMED"
+
+
+class MissingPriceError(AccountingError):
+    error_code = "MISSING_PRICE"

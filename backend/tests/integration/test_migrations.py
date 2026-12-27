@@ -32,6 +32,39 @@ def _run_alembic(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+FOUNDATION_TABLES = {
+    "users",
+    "user_settings",
+    "auth_sessions",
+    "broker_connections",
+    "data_providers",
+    "audit_events",
+    "system_config",
+}
+
+CORE_ACCOUNTING_TABLES = {
+    "portfolios",
+    "accounts",
+    "asset_categories",
+    "financial_instruments",
+    "instrument_identifiers",
+    "transactions",
+    "transaction_entries",
+    "transaction_fees",
+    "corporate_actions",
+    "corporate_action_applications",
+    "dividend_records",
+    "cash_balances",
+    "position_snapshots",
+    "price_history",
+    "currency_exchange_rates",
+    "portfolio_valuations",
+    "external_imports",
+    "import_records",
+    "reconciliation_records",
+}
+
+
 async def test_alembic_upgrade_downgrade_cycle(db_engine: AsyncEngine) -> None:
     _run_alembic("downgrade", "base")
     async with db_engine.connect() as conn:
@@ -42,26 +75,35 @@ async def test_alembic_upgrade_downgrade_cycle(db_engine: AsyncEngine) -> None:
         ).scalars().all()
         assert tables == []
 
-    _run_alembic("upgrade", "head")
+    # Verify Task 2 revision contains only the 7 foundation tables.
+    _run_alembic("upgrade", "0001_initial_foundation")
     async with db_engine.connect() as conn:
-        tables = set(
+        tables_0001 = set(
             (
                 await conn.execute(
                     text("SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename != 'alembic_version'")
                 )
             ).scalars().all()
         )
-        assert tables == {
-            "users",
-            "user_settings",
-            "auth_sessions",
-            "broker_connections",
-            "data_providers",
-            "audit_events",
-            "system_config",
-        }
+        assert tables_0001 == FOUNDATION_TABLES
+
+    # Verify Task 3.2 revision adds exact 19 core tables (no deferred tax_lots tables).
+    _run_alembic("upgrade", "head")
+    async with db_engine.connect() as conn:
+        tables_head = set(
+            (
+                await conn.execute(
+                    text("SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename != 'alembic_version'")
+                )
+            ).scalars().all()
+        )
+        assert tables_head == FOUNDATION_TABLES | CORE_ACCOUNTING_TABLES
+        assert "tax_lots" not in tables_head
+        assert "tax_lot_disposals" not in tables_head
         provider_count = (await conn.execute(text("SELECT count(*) FROM data_providers"))).scalar_one()
         assert provider_count == 12
+        cat_count = (await conn.execute(text("SELECT count(*) FROM asset_categories"))).scalar_one()
+        assert cat_count == 8
 
 
 async def test_db_check_constraint_blocks_non_readonly_broker(db_engine: AsyncEngine) -> None:

@@ -70,8 +70,8 @@ def test_openapi_schema_exposes_zero_forbidden_endpoints() -> None:
                 assert token not in op_id, f"Forbidden token '{token}' in {method} {path} ({op_id})"
 
 
-def test_schema_contains_only_task_2_foundation_tables() -> None:
-    expected = {
+def test_schema_contains_approved_foundation_and_core_accounting_tables() -> None:
+    expected_foundation = {
         "users",
         "user_settings",
         "auth_sessions",
@@ -80,11 +80,41 @@ def test_schema_contains_only_task_2_foundation_tables() -> None:
         "audit_events",
         "system_config",
     }
+    expected_core_accounting = {
+        "portfolios",
+        "accounts",
+        "asset_categories",
+        "financial_instruments",
+        "instrument_identifiers",
+        "transactions",
+        "transaction_entries",
+        "transaction_fees",
+        "corporate_actions",
+        "corporate_action_applications",
+        "dividend_records",
+        "cash_balances",
+        "position_snapshots",
+        "price_history",
+        "currency_exchange_rates",
+        "portfolio_valuations",
+        "external_imports",
+        "import_records",
+        "reconciliation_records",
+    }
     actual = set(Base.metadata.tables.keys())
-    assert actual == expected
-    # Explicitly assert no Task 3 portfolio accounting tables exist yet.
-    task3_forbidden = {"transactions", "holdings", "tax_lots", "portfolio_snapshots", "cas_imports"}
-    assert actual.isdisjoint(task3_forbidden)
+    assert actual == expected_foundation | expected_core_accounting
+    # Deferred Task 7 tax-lot tables and forbidden trading/order tables MUST NOT exist.
+    disallowed = {
+        "tax_lots",
+        "tax_lot_disposals",
+        "orders",
+        "broker_orders",
+        "trade_executions",
+        "sip_mandates",
+        "fund_transfers",
+        "withdrawals",
+    }
+    assert actual.isdisjoint(disallowed)
 
 
 def test_cookie_auth_schemas_never_expose_refresh_token() -> None:
