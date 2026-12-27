@@ -673,3 +673,27 @@ async def test_txn_allows_foreign_currency_entries_and_rejects_fee_base_currency
                 ),
                 {"fid": uuid4(), "tid": tid, "e2": e2},
             )
+
+
+async def test_txn_rejects_cancelling_distinct_wrong_base_currencies(db_engine: AsyncEngine) -> None:
+    """Deferred trigger MUST reject entries with distinct wrong base_currency values (USD/EUR/GBP) even when base_amount cancels to zero."""
+    s = await _seed_two_users_with_assets(db_engine)
+    with pytest.raises(DBAPIError, match=r"base_currency (USD|EUR|GBP) \(expected INR\)"):
+        async with db_engine.begin() as conn:
+            tid = uuid4()
+            await conn.execute(
+                text(
+                    "INSERT INTO transactions (id, user_id, portfolio_id, account_id, txn_type, status, trade_date, settlement_status, effective_at, sequence_no, currency, fx_rate_to_base, base_currency, gross_amount, total_fees, total_taxes, total_fees_base, total_taxes_base, net_amount, is_external_cash_flow, source_type, is_reversal, dedup_hash, metadata_json, created_at) "
+                    "VALUES (:tid, :u1, :p1, :a1, 'DEPOSIT', 'posted', :d, 'UNCONFIRMED', :ts, 5, 'INR', 1, 'INR', 100, 0, 0, 0, 0, 100, true, 'manual', false, :h, '{}'::jsonb, NOW())"
+                ),
+                {"tid": tid, "u1": s["u1"], "p1": s["p1"], "a1": s["a1"], "d": _TODAY, "ts": _NOW, "h": _hash("q")},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO transaction_entries (id, transaction_id, line_no, entry_account_type, direction, quantity, amount, capitalized_fee_amount, capitalized_fee_base_amount, currency, fx_rate_to_base, base_amount, base_currency, created_at) "
+                    "VALUES (:e1, :tid, 1, 'CASH', 'DEBIT', 0, 100, 0, 0, 'INR', 1, 100, 'USD', NOW()), "
+                    "       (:e2, :tid, 2, 'EXTERNAL_CAPITAL', 'CREDIT', 0, 40, 0, 0, 'INR', 1, 40, 'EUR', NOW()), "
+                    "       (:e3, :tid, 3, 'EXTERNAL_CAPITAL', 'CREDIT', 0, 60, 0, 0, 'INR', 1, 60, 'GBP', NOW())"
+                ),
+                {"e1": uuid4(), "e2": uuid4(), "e3": uuid4(), "tid": tid},
+            )
