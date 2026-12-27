@@ -30,6 +30,7 @@ from app.accounting.errors import CurrencyMismatchError, InvalidFinancialValueEr
 
 _ISO3_RE = re.compile(r"^[A-Z]{3}$")
 _FX_CODE_RE = re.compile(r"^[A-Z0-9]{2,10}$")
+_SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 
 
 def validate_iso_currency(code: str, *, field_name: str = "currency") -> str:
@@ -327,7 +328,11 @@ class Quantity:
     precision_scale: int = 12
 
     def __post_init__(self) -> None:
-        if isinstance(self.precision_scale, bool) or not (0 <= self.precision_scale <= 12):
+        if (
+            isinstance(self.precision_scale, bool)
+            or not isinstance(self.precision_scale, int)
+            or not (0 <= self.precision_scale <= 12)
+        ):
             raise InvalidFinancialValueError("Quantity.precision_scale must be an integer in [0, 12].")
         dec = to_decimal(self.units, field_name="Quantity.units")
         if dec < Decimal("0"):
@@ -421,6 +426,15 @@ class DataFreshness:
     market_session_note: str | None = None
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.age_seconds, bool)
+            or not isinstance(self.age_seconds, int)
+            or isinstance(self.threshold_seconds, bool)
+            or not isinstance(self.threshold_seconds, int)
+        ):
+            raise InvalidFinancialValueError(
+                "DataFreshness requires integer age_seconds and threshold_seconds (booleans rejected)."
+            )
         if self.age_seconds < 0 or self.threshold_seconds <= 0:
             raise InvalidFinancialValueError("DataFreshness requires age_seconds >= 0 and threshold_seconds > 0.")
 
@@ -462,7 +476,7 @@ class SourceProvenance:
     external_ref_id: str | None = None
 
     def __post_init__(self) -> None:
-        if len(self.dedup_hash) != 64:
+        if not isinstance(self.dedup_hash, str) or not _SHA256_HEX_RE.fullmatch(self.dedup_hash):
             raise InvalidFinancialValueError("SourceProvenance.dedup_hash must be a 64-char SHA-256 hex digest.")
         if self.import_record_id is not None and self.import_id is None:
             raise InvalidFinancialValueError("SourceProvenance.import_record_id requires import_id.")

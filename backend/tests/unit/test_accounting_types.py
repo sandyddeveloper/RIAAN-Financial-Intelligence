@@ -87,6 +87,9 @@ def test_quantity_scale_and_non_negative_enforcement() -> None:
         Quantity("1.00001", precision_scale=4)
     with pytest.raises(TypeError):
         Quantity(0.5, precision_scale=4)  # type: ignore[arg-type]
+    for bad_scale in (True, False, 2.0, "2", None):
+        with pytest.raises(InvalidFinancialValueError):
+            Quantity("1", precision_scale=bad_scale)  # type: ignore[arg-type]
 
 
 def test_exchange_rate_convert_and_invert() -> None:
@@ -139,12 +142,23 @@ def test_price_quote_and_provenance_validation() -> None:
     with pytest.raises(InvalidFinancialValueError):
         SourceProvenance(source_type=SourceType.MANUAL, dedup_hash="too-short")
     with pytest.raises(InvalidFinancialValueError):
+        SourceProvenance(source_type=SourceType.MANUAL, dedup_hash="z" * 64)
+    with pytest.raises(InvalidFinancialValueError):
+        SourceProvenance(source_type=SourceType.MANUAL, dedup_hash=("a" * 64) + "\n")
+    with pytest.raises(InvalidFinancialValueError):
         SourceProvenance(
             source_type=SourceType.GROWW_CSV,
             dedup_hash="a" * 64,
             import_record_id=uuid4(),
             import_id=None,
         )
+    for bad_age, bad_thresh in ((True, 60), (False, 60), (1.5, 60), ("10", 60), (10, True), (10, 60.0), (10, "60")):
+        with pytest.raises(InvalidFinancialValueError):
+            DataFreshness(
+                status=FreshnessStatus.FRESH,
+                age_seconds=bad_age,  # type: ignore[arg-type]
+                threshold_seconds=bad_thresh,  # type: ignore[arg-type]
+            )
 
 
 def test_preview_sha256_deterministic_and_sensitive_to_state_drift() -> None:

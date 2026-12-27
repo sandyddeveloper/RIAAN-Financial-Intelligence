@@ -197,7 +197,9 @@ _SQL_FUNCTIONS = [
     AS $$
     DECLARE
         v_txn_id UUID;
+        v_txn_base_ccy TEXT;
         v_count INTEGER;
+        v_mismatched_base_ccy TEXT;
         v_unbalanced_ccy TEXT;
         v_base_diff NUMERIC;
     BEGIN
@@ -207,12 +209,31 @@ _SQL_FUNCTIONS = [
             v_txn_id := NEW.transaction_id;
         END IF;
 
+        SELECT base_currency INTO v_txn_base_ccy
+        FROM transactions
+        WHERE id = v_txn_id;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Transaction % not found during balance check.', v_txn_id;
+        END IF;
+
         SELECT COUNT(*) INTO v_count
         FROM transaction_entries
         WHERE transaction_id = v_txn_id;
 
         IF v_count < 2 THEN
             RAISE EXCEPTION 'Transaction % must have at least 2 journal entries (found %).', v_txn_id, v_count;
+        END IF;
+
+        SELECT base_currency INTO v_mismatched_base_ccy
+        FROM transaction_entries
+        WHERE transaction_id = v_txn_id
+          AND base_currency IS DISTINCT FROM v_txn_base_ccy
+        LIMIT 1;
+
+        IF v_mismatched_base_ccy IS NOT NULL THEN
+            RAISE EXCEPTION 'Transaction % has journal entry with base_currency % (expected %).',
+                v_txn_id, v_mismatched_base_ccy, v_txn_base_ccy;
         END IF;
 
         SELECT currency INTO v_unbalanced_ccy
