@@ -51,7 +51,7 @@ A critical architectural separation: **tax cost basis and portfolio performance 
 
 When tax-lot tracking is activated in a later task:
 1. Replay ordered immutable `transactions` + `transaction_entries` + `corporate_actions` per `(portfolio_id, account_id, instrument_id)` using `(trade_date, sequence_no)`.
-2. Insert derived rows into the deferred extension tables **`tax_lots`** and **`tax_lot_disposals`** (schema in [`ACCOUNTING_DATABASE_SCHEMA.md`](file:///home/antigravity/sandyddeveloper/RIAAN-Financial-Intelligence/docs/architecture/accounting/ACCOUNTING_DATABASE_SCHEMA.md) §3.19).
+2. Insert derived rows into the deferred extension tables **`tax_lots`** and **`tax_lot_disposals`** (schema in [`ACCOUNTING_DATABASE_SCHEMA.md`](file:///home/antigravity/sandyddeveloper/RIAAN-Financial-Intelligence/docs/architecture/accounting/ACCOUNTING_DATABASE_SCHEMA.md) §3.20).
 3. Support `holding_period_start_date` separately from `acquired_date` so **splits** inherit the original purchase date while **bonus allotments** start a fresh holding period on `allotment_date`, and **demergers** inherit original purchase date while splitting cost via `cost_allocation_ratio`.
 4. Rebuilding `tax_lots` after a `REVERSAL`, `ADJUSTMENT`, or corporate-action fix is a pure deterministic replay.
 

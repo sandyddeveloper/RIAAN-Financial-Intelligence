@@ -91,28 +91,36 @@ Modeled as **two correlated transactions** sharing `correlation_id` (because und
   - `txn_type = 'REVERSAL'` ⇔ `is_reversal = true` ⇔ `reverses_txn_id IS NOT NULL` ⇔ `notes` non-empty.
   - A transaction can be reversed **at most once** (`UNIQUE(reverses_txn_id)`).
   - **No reversal of a reversal:** service layer rejects reversing a row whose `txn_type = 'REVERSAL'` (to restore an erroneously reversed transaction, post a fresh replacement transaction sharing `correlation_id`).
-- **Date preservation for settlement & positions:** A `REVERSAL` **inherits the original transaction's `trade_date` and `settlement_date`** so reversing an unsettled T+1 trade cancels its `unsettled_payable` / `unsettled_receivable` cleanly without creating phantom settled-cash dips (its own UTC execution timestamp is stored in `created_at`).
+- **Date & status preservation for settlement & positions:** A `REVERSAL` **inherits the original transaction's `trade_date`, `settlement_date`, AND `settlement_status`** so reversing an unsettled or unconfirmed T+1 trade cancels its exact cash bucket cleanly without creating phantom settled-cash dips (its own UTC execution timestamp is stored in `created_at`).
 - **Fee mirroring:** Every `transaction_fees` row of the original transaction is copied onto the reversal with **positive** `amount`/`base_amount` (preserving `amount >= 0`), `reverses_fee_id = <orig_fee_id>`, and `journal_entry_id` pointing to the flipped reversal leg! Fee reports **MUST** negate fee rows whose parent transaction has `is_reversal = true` (or sum directly from `transaction_entries` `EXPENSE_FEE`/`EXPENSE_TAX`).
 - **Correction workflow:** To fix an erroneous committed `BUY`, post (1) `REVERSAL` of wrong `BUY` + (2) new corrected `BUY` sharing a `correlation_id`. Original row remains permanently intact.
 
-### 2.10 Mandatory Fee-to-Journal Consistency Rules
-1. **No Orphan Fees:** Every `transaction_fees` row MUST reference a valid `journal_entry_id` belonging to the **same `transaction_id`** via composite FK `(journal_entry_id, transaction_id) -> transaction_entries(id, transaction_id)`. Multiple itemized charges (e.g., STT + GST + SEBI) may share one grouped `EXPENSE_FEE`/`EXPENSE_TAX` entry OR map 1:1 — either way, their exact sums MUST reconcile!
-2. **Exact Sum Reconciliation (Per Currency & Base Currency):**
-   - `SUM(transaction_fees.amount WHERE NOT is_tax AND NOT capitalized_in_cost)` == `SUM(transaction_entries.amount WHERE entry_account_type = 'EXPENSE_FEE')` (per `(transaction_id, currency)` AND in `base_currency`).
-   - `SUM(transaction_fees.amount WHERE is_tax AND NOT capitalized_in_cost)` == `SUM(transaction_entries.amount WHERE entry_account_type = 'EXPENSE_TAX')`.
-   - `SUM(transaction_fees.amount WHERE capitalized_in_cost = true)` == the exact fee slice embedded in the `ASSET_POSITION` debit (for `BUY`) — **never double-counted** in `EXPENSE_FEE` or `EXPENSE_TAX`!
-3. **Derived Header Rollups (Never Hand-Entered Independently):**
-   - `transactions.total_fees_base = SUM(transaction_fees.base_amount WHERE NOT is_tax)`
-   - `transactions.total_taxes_base = SUM(transaction_fees.base_amount WHERE is_tax)`
-   - `transactions.total_fees` / `total_taxes` = exact same sums in `transactions.currency` (when all fees share `transactions.currency`) or converted strictly via `base_amount / transactions.fx_rate_to_base` (`ROUND_HALF_EVEN` to `6 dp`).
-4. **Crypto Third-Asset Gas Fees (Example: `0.002 ETH` Gas Paid on `USDT → UNI` Swap):**
+### 2.10 Mandatory Fee-to-Journal Consistency Rules (DB-Enforced via `trg_txn_fees_reconcile`)
+1. **No Orphan Fees & Exact Entry-Type Mapping:** Every `transaction_fees` row MUST reference a valid `journal_entry_id` belonging to the **same `transaction_id`** via composite FK `(journal_entry_id, transaction_id) -> transaction_entries(id, transaction_id)`. Linked `entry_account_type` MUST match:
+   - `is_tax = false AND capitalized_in_cost = false` → **`EXPENSE_FEE`** (`DEBIT` on normal txn, `CREDIT` on `REVERSAL`)
+   - `is_tax = true AND capitalized_in_cost = false` → **`EXPENSE_TAX`** (`DEBIT` on normal txn, `CREDIT` on `REVERSAL`)
+   - `capitalized_in_cost = true` → **`ASSET_POSITION`** (`DEBIT` on normal `BUY`, `CREDIT` on `REVERSAL`)
+2. **Transaction, Currency & Base-Currency Match:** For every linked fee row, `fee.currency = entry.currency`, `fee.base_currency = entry.base_currency`, and `fee.base_amount` equals `amount × fx_rate_to_base` rounded with **`ROUND_HALF_EVEN` to 6 dp** (exact `0.000000` tolerance via immutable SQL helper `round_half_even_6()` — *not* PostgreSQL's default round-half-away-from-zero `round()`!).
+3. **Exact Aggregate Reconciliation Grouped by `journal_entry_id` (Prevents Partial/Over-Allocation Bugs!):**
+   - For **every** `EXPENSE_FEE` / `EXPENSE_TAX` entry (on ALL transaction types, zero unitemized loopholes):
+     `COALESCE(SUM(fee.amount), 0) = entry.amount` **AND** `COALESCE(SUM(fee.base_amount), 0) = entry.base_amount`
+   - For **every** `ASSET_POSITION` entry carrying capitalized fees (`transaction_entries.capitalized_fee_amount` / `capitalized_fee_base_amount`):
+     `COALESCE(SUM(fee.amount WHERE capitalized_in_cost = true), 0) = entry.capitalized_fee_amount` **AND** `COALESCE(SUM(fee.base_amount WHERE capitalized_in_cost = true), 0) = entry.capitalized_fee_base_amount`
+   - *Why aggregate matters:* Two fees of ₹40 each linked to an `ASSET_POSITION` entry of ₹100 MUST declare `capitalized_fee_amount = ₹80` exactly — neither individual `<= 100` checks nor mismatched totals pass!
+4. **Derived Header Rollups (Never Hand-Entered Independently):**
+   - `transactions.total_fees_base = COALESCE(SUM(transaction_fees.base_amount WHERE NOT is_tax), 0)`
+   - `transactions.total_taxes_base = COALESCE(SUM(transaction_fees.base_amount WHERE is_tax), 0)`
+   - `transactions.total_fees` / `total_taxes` = exact matching sums converted to `transactions.currency` (`ROUND_HALF_EVEN` to `6 dp`).
+5. **Crypto Third-Asset Gas Fees (Example: `0.002 ETH` Gas Paid on `USDT → UNI` Swap):**
    - `transaction_fees` records `fee_instrument_id = ETH`, `fee_instrument_qty = 0.002`, `amount` = fair-value fiat equivalent at tx timestamp, `currency`, `base_amount`, `journal_entry_id` → expense/asset leg.
-   - Because spending `ETH` as gas is a **disposal of ETH**, the journal MUST include:
+   - Deferred trigger confirms a matching `ASSET_POSITION` disposal leg exists on the same `transaction_id` with `instrument_id = ETH` and `quantity = 0.002` (`CREDIT` on normal txn, `DEBIT` on `REVERSAL`):
      - `CREDIT ASSET_POSITION` (`ETH`, `qty = 0.002`) at carrying cost basis of `0.002 ETH` (e.g., `₹400.00`)
-     - `DEBIT EXPENSE_FEE` *(or `ASSET_POSITION` of `UNI` if `capitalized_in_cost = true`)* at fair value of `0.002 ETH` (e.g., `₹500.00`)
+     - `DEBIT EXPENSE_FEE` *(or `ASSET_POSITION` of `UNI` with `capitalized_fee_amount = ₹500.00`)* at fair value of `0.002 ETH` (e.g., `₹500.00`)
      - `CREDIT REALIZED_GAIN_LOSS` = `₹100.00` *(or `DEBIT` if loss)*
    - Result: `ETH` quantity drops by `0.002`, `ETH` cost basis drops by `₹400.00`, fee/capitalized cost is exactly `₹500.00`, and realized gain is `₹100.00` — debits and credits balance to `₹500.00`! *(Exact Indian VDA `Sec 115BBH` / 2025 Act tax treatment of gas fee disposal & deductibility requires CA confirmation.)*
-5. **Reversal Symmetry:** Reversing any transaction (including the crypto-gas swap above) flips every leg and mirrors every `transaction_fees` row via `reverses_fee_id`, driving net cash, net quantity, net cost basis, net realized P&L, and net fees/taxes back to `0.000000`.
+6. **Exact Reversal Fee Symmetry (DB-Enforced):**
+   - When `parent_txn.is_reversal = false`: `reverses_fee_id` MUST be `NULL`.
+   - When `parent_txn.is_reversal = true`: every fee row MUST set `reverses_fee_id` pointing to a fee belonging to **`parent_txn.reverses_txn_id`**; `UNIQUE(reverses_fee_id)` blocks duplicates; all economic fields (`fee_type`, `is_tax`, `capitalized_in_cost`, `amount`, `currency`, `fx_rate_to_base`, `base_amount`, `base_currency`, `fee_instrument_id`, `fee_instrument_qty`) MUST match the original fee identically (`IS NOT DISTINCT FROM`); and `COUNT(reversal_fees) == COUNT(original_fees)`!
 
 ---
 

@@ -66,10 +66,29 @@ PENDING → PREVIEWED → APPROVED → APPLIED
    │          ├──→ SKIPPED_DUPLICATE (links matched_external_txn_id)
    │          └──→ SKIPPED_INELIGIBLE (eligible_quantity = 0)
 ```
+
+#### Canonical `preview_sha256` Input Payload (Tamper & Drift Proof)
+`preview_sha256` is the SHA-256 of canonical sorted-key JSON binding **both** the proposed result **and** the exact underlying state it was derived from:
+- `schema_version` (`1`)
+- Global event identity & version: `corporate_action_id`, `corporate_action_updated_at`, `event_status`, and all economic parameters (`action_type`, `ex_date`, `record_date`, `allotment_date`, `ratio_numerator`, `ratio_denominator`, `cost_allocation_ratio`, `cash_per_unit`, `issue_price_per_unit`, `currency`, `target_instrument_id`, `cash_in_lieu_policy`)
+- Ownership scope: `user_id`, `portfolio_id`, `account_id`
+- Live ledger snapshot strictly prior to `ex_date`: `eligible_quantity`, `eligible_cost_basis_base`, `affecting_txn_count`, `last_affecting_txn_id`, `last_affecting_sequence_no`
+- Active accounting rules: `quantity_scale`, `allows_fractional`, `cost_basis_method`
+- Duplicate-detection state: `duplicate_check_status`, `matched_external_txn_id`
+- Computed outputs: `calculated_new_qty`, `fractional_qty_residual`, `cash_in_lieu_expected`
+
+#### Workflow Steps
 1. **Register Global Event:** Insert `corporate_actions` row with `event_status = 'announced'` or `'verified'` *(never conflated with per-account posting!)*.
-2. **Dry-Run Preview (Per Account):** Create/update `corporate_action_applications` row with `application_status = 'PREVIEWED'`, compute `eligible_quantity`, `calculated_new_qty`, `fractional_qty_residual`, `duplicate_check_status`, store frozen `preview_snapshot_json` + `preview_sha256`. Zero ledger mutation!
-3. **Approve:** Record `approved_by_user_id`, `approved_at`, verify submitted `preview_sha256` matches stored preview (prevents stale approval if holdings changed!).
-4. **Commit (Atomic Per Account):** Within `Depends(get_db_session, scope="function")` under the per-portfolio advisory lock:
+2. **Dry-Run Preview (Per Account):** Acquire per-portfolio advisory lock (or read repeatable snapshot), compute canonical preview payload above, persist `preview_snapshot_json` + `preview_sha256` + `corporate_action_updated_at`, and set `application_status = 'PREVIEWED'`. Zero ledger mutation!
+3. **Approve (State-Drift Checked Under Lock):**
+   - Acquire the **per-portfolio PostgreSQL advisory lock** (`pg_advisory_xact_lock`).
+   - **Recalculate** eligibility, relevant holdings, corporate-action event version/parameters, accounting rules, and duplicate check from **current committed ledger state**.
+   - Compute `live_preview_sha256` from the freshly derived canonical JSON.
+   - Verify **three-way match:** `submitted_preview_sha256 == stored_preview_sha256 == live_preview_sha256`.
+   - On **any mismatch** (e.g., another `BUY`/`SELL` changed holdings from 100 → 150 shares after preview, or issuer event ratio was updated) → **reject with `409 Conflict` (`STALE_CORPORATE_ACTION_PREVIEW`)**, log redacted `audit_events` entry, do **not** mutate ledger, and require a fresh preview!
+   - On match → set `application_status = 'APPROVED'`, `approved_by_user_id`, `approved_at`.
+4. **Commit (Atomic Per Account, Re-Verified Under Lock):** Within `Depends(get_db_session, scope="function")` under the same per-portfolio advisory lock:
+   - Repeat the live-state hash recomputation (`live_preview_sha256 == approved.preview_sha256`) if Commit runs in a separate transaction after Approve — zero TOCTOU window!
    - Insert balanced `transactions` + `transaction_entries` referencing `corporate_action_id` AND `corporate_action_application_id` (composite ownership FK!).
    - Verify conservation assertion: `abs(sum_new_cost_base - sum_old_cost_base - cash_boot_delta) == 0` (to `0.000001`).
    - Update `corporate_action_applications.application_status = 'APPLIED'`, `applied_at = utc_now()`.

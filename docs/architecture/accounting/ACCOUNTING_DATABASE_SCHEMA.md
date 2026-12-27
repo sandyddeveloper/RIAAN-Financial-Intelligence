@@ -36,7 +36,7 @@ All existing tables from migration `0001_initial_foundation.py` are preserved un
 | `holdings` | `position_snapshots` | Rebuildable dated projection keyed by `(portfolio_id, account_id, instrument_id, as_of_date)`. |
 | `portfolio_snapshots` | `portfolio_valuations` | Dated portfolio-level valuation with freshness/completeness & return metrics. |
 | `transactions` (flat single-entry) | `transactions` + `transaction_entries` + `transaction_fees` + `cash_balances` | Upgraded to full immutable double-entry ledger. |
-| `tax_lots` | Documented as **Phase 3.x Extension Table** (§3.19) | Cleanly plugs into `transactions` without rewriting ledger. |
+| `tax_lots` | Documented as **Deferred Task 7 Extension Tables** (§3.20) | Cleanly plugs into `transactions` without rewriting ledger. |
 
 ---
 
@@ -170,11 +170,11 @@ erDiagram
   - `allows_fractional` `BOOLEAN` NOT NULL
   - `quantity_scale` `SMALLINT` NOT NULL
   - `valuation_basis` `VARCHAR(24)` NOT NULL
-  - `allows_short` `BOOLEAN` NOT NULL DEFAULT `false`
+  - `allows_short` `BOOLEAN` NOT NULL DEFAULT `false` *(short/liability positions deferred beyond Task 3.2)*
   - `is_active` `BOOLEAN` NOT NULL DEFAULT `true`
   - `metadata_json` `JSONB` NOT NULL DEFAULT `'{}'` *(MF scheme metadata: `amc_name`, `plan_type`, `option_type`, `category`, `rta`, `benchmark`, `expense_ratio_str`, `exit_load_json`, `isin_growth`, `isin_idcw`)*
   - `created_at`, `updated_at` `TIMESTAMPTZ` NOT NULL
-- **Constraints:** `UNIQUE(exchange_code, canonical_symbol, currency)`; `CHECK (quantity_scale BETWEEN 0 AND 12)`; `CHECK (char_length(currency) = 3 AND currency = upper(currency))`; `CHECK (valuation_basis IN ('market_close','nav_eod','spot_24x7','par_value'))`.
+- **Constraints:** `UNIQUE(exchange_code, canonical_symbol, currency)`; `CHECK (quantity_scale BETWEEN 0 AND 12)`; `CHECK (char_length(currency) = 3 AND currency = upper(currency))`; `CHECK (valuation_basis IN ('market_close','nav_eod','spot_24x7','par_value'))`; **`CHECK (allows_short = false)`** *(keeps `position_snapshots CHECK (quantity >= 0)` strictly consistent until a future margin/derivatives phase).*
 - **Indexes:** `ix_financial_instruments_category ON (category_id, is_active)`; `ix_financial_instruments_exchange_symbol ON (exchange_code, canonical_symbol)`.
 - **Retention:** Indefinite (delisted/merged instruments marked `is_active = false`).
 
@@ -204,7 +204,8 @@ erDiagram
   - `txn_subtype` `VARCHAR(32)` NULL *(e.g., `sip`, `lump_sum`, `redemption`, `switch_in`, `switch_out`, `idcw_payout`, `idcw_reinvest`, `drip`, `cash_in_lieu`)*
   - `status` `VARCHAR(16)` NOT NULL DEFAULT `'posted'`
   - `trade_date` `DATE` NOT NULL
-  - `settlement_date` `DATE` NULL *(defaults to `trade_date + asset_categories.settlement_days` on posting; `REVERSAL` inherits original `trade_date` & `settlement_date`!)*
+  - `settlement_date` `DATE` NULL *(populated ONLY when `settlement_status IN ('CONFIRMED','INFERRED_CALENDAR')`; `NULL` when `UNCONFIRMED`! `REVERSAL` inherits original `trade_date`, `settlement_date`, and `settlement_status`.)*
+  - `settlement_status` `VARCHAR(20)` NOT NULL DEFAULT `'UNCONFIRMED'` (`CONFIRMED`, `INFERRED_CALENDAR`, `UNCONFIRMED` — *never infer via weekend-only math or `COALESCE(settlement_date, trade_date)`!*)
   - `effective_at` `TIMESTAMPTZ` NOT NULL *(exact UTC event timestamp; crypto 24/7 precision, EOD timestamp for MF/equities)*
   - `sequence_no` `BIGINT` NOT NULL *(deterministic intra-day ordering tie-breaker per portfolio)*
   - `currency` `VARCHAR(3)` NOT NULL *(primary transaction currency)*
@@ -240,11 +241,11 @@ erDiagram
   - `CHECK (status IN ('posted'))` *(committed rows are always posted; reversal is a separate row pointing via `reverses_txn_id`)*
   - `CHECK (txn_type IN ('BUY','SELL','DEPOSIT','WITHDRAWAL','DIVIDEND','INTEREST','FEES','TAX','SPLIT','BONUS','MERGER','REINVESTMENT','TRANSFER_IN','TRANSFER_OUT','ADJUSTMENT','REVERSAL'))`
   - **Bi-directional reversal invariant:** `CHECK ((txn_type = 'REVERSAL' AND is_reversal = true AND reverses_txn_id IS NOT NULL AND notes IS NOT NULL AND length(btrim(notes)) > 0) OR (txn_type <> 'REVERSAL' AND is_reversal = false AND reverses_txn_id IS NULL))`
+  - **Bi-directional settlement invariant:** `CHECK (settlement_status IN ('CONFIRMED','INFERRED_CALENDAR','UNCONFIRMED'))` AND `CHECK ((settlement_status = 'UNCONFIRMED' AND settlement_date IS NULL) OR (settlement_status IN ('CONFIRMED','INFERRED_CALENDAR') AND settlement_date IS NOT NULL AND settlement_date >= trade_date))`
   - `CHECK (txn_type != 'ADJUSTMENT' OR (notes IS NOT NULL AND length(btrim(notes)) > 0))`
   - `CHECK (import_record_id IS NULL OR import_id IS NOT NULL)`
   - `CHECK (corporate_action_application_id IS NULL OR corporate_action_id IS NOT NULL)`
   - `CHECK (gross_amount >= 0 AND total_fees >= 0 AND total_taxes >= 0 AND total_fees_base >= 0 AND total_taxes_base >= 0)`
-  - `CHECK (settlement_date IS NULL OR settlement_date >= trade_date)`
   - **Composite ownership FKs:**
     - `(account_id, user_id, portfolio_id)` → `accounts(id, user_id, portfolio_id)` (`ON DELETE RESTRICT`)
     - `(import_id, user_id, portfolio_id)` → `external_imports(id, user_id, portfolio_id)` (`ON DELETE RESTRICT`, PG `MATCH SIMPLE` skips when `import_id IS NULL`)
@@ -252,7 +253,7 @@ erDiagram
     - `(corporate_action_application_id, corporate_action_id, user_id, portfolio_id, account_id)` → `corporate_action_applications(id, corporate_action_id, user_id, portfolio_id, account_id)` (`ON DELETE RESTRICT`)
     - `(reverses_txn_id, user_id, portfolio_id, account_id)` → `transactions(id, user_id, portfolio_id, account_id)` (`ON DELETE RESTRICT`)
 - **DB Trigger:** `trg_transactions_immutable` (`BEFORE UPDATE OR DELETE`) rejects all mutation and deletion unconditionally. *(Service layer also rejects reversing a row whose `txn_type = 'REVERSAL'`.)*
-- **Indexes:** `ix_transactions_portfolio_date ON (portfolio_id, trade_date, sequence_no)`; `ix_transactions_account_date ON (account_id, trade_date)`; `ix_transactions_account_settle ON (account_id, settlement_date)`; `ix_transactions_user_type ON (user_id, txn_type, trade_date)`; `ix_transactions_correlation ON (correlation_id) WHERE correlation_id IS NOT NULL`; `ix_transactions_import ON (import_id) WHERE import_id IS NOT NULL`; `ix_transactions_ca_app ON (corporate_action_application_id) WHERE corporate_action_application_id IS NOT NULL`.
+- **Indexes:** `ix_transactions_portfolio_date ON (portfolio_id, trade_date, sequence_no)`; `ix_transactions_account_date ON (account_id, trade_date)`; `ix_transactions_account_settle ON (account_id, settlement_status, settlement_date)`; `ix_transactions_user_type ON (user_id, txn_type, trade_date)`; `ix_transactions_correlation ON (correlation_id) WHERE correlation_id IS NOT NULL`; `ix_transactions_import ON (import_id) WHERE import_id IS NOT NULL`; `ix_transactions_ca_app ON (corporate_action_application_id) WHERE corporate_action_application_id IS NOT NULL`.
 - **Retention:** **Indefinite (permanent immutable ledger).**
 
 ### 3.7 `transaction_entries`
@@ -267,6 +268,8 @@ erDiagram
   - `quantity` `NUMERIC(28,12)` NOT NULL DEFAULT `0` *(asset units moved; `0` for pure cash/income/expense legs)*
   - `unit_price` `NUMERIC(24,10)` NULL *(execution price / NAV / cost rate per unit)*
   - `amount` `NUMERIC(24,6)` NOT NULL *(always non-negative; direction determines sign)*
+  - `capitalized_fee_amount` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(exact aggregate fee slice embedded in an `ASSET_POSITION` entry; must equal `SUM(transaction_fees.amount)` linked to this entry)*
+  - `capitalized_fee_base_amount` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(exact base-currency aggregate matching `SUM(transaction_fees.base_amount)`)*
   - `currency` `VARCHAR(3)` NOT NULL
   - `fx_rate_to_base` `NUMERIC(20,10)` NOT NULL DEFAULT `1`
   - `base_amount` `NUMERIC(24,6)` NOT NULL *(exact amount in portfolio base currency)*
@@ -278,6 +281,8 @@ erDiagram
   - **`UNIQUE(id, transaction_id)`** *(referenced by `transaction_fees.journal_entry_id` composite FK so fees cannot point to another transaction's entry!)*
   - `CHECK (direction IN ('DEBIT','CREDIT'))`
   - `CHECK (amount >= 0 AND base_amount >= 0 AND quantity >= 0)`
+  - `CHECK (capitalized_fee_amount >= 0 AND capitalized_fee_base_amount >= 0 AND capitalized_fee_amount <= amount AND capitalized_fee_base_amount <= base_amount)`
+  - `CHECK (entry_account_type = 'ASSET_POSITION' OR (capitalized_fee_amount = 0 AND capitalized_fee_base_amount = 0))`
   - `CHECK (fx_rate_to_base > 0)`
   - `CHECK (line_no >= 1)`
   - `CHECK (entry_account_type != 'ASSET_POSITION' OR instrument_id IS NOT NULL)`
@@ -293,21 +298,21 @@ erDiagram
   - `id` `UUID` PK
   - `transaction_id` `UUID` NOT NULL FK → `transactions.id` (`ON DELETE RESTRICT`)
   - `journal_entry_id` `UUID` NOT NULL *(mandatory composite FK below — guarantees zero orphan unbooked fees!)*
-  - `reverses_fee_id` `UUID` NULL *(composite FK below — populated only on `REVERSAL` fee mirror rows)*
+  - `reverses_fee_id` `UUID` NULL *(FK below — populated iff parent transaction has `is_reversal = true`)*
   - `fee_type` `VARCHAR(32)` NOT NULL (`BROKERAGE`, `STT`, `EXCHANGE_TXN_FEE`, `SEBI_FEE`, `STAMP_DUTY`, `GST`, `DP_CHARGE`, `EXIT_LOAD`, `NETWORK_GAS_FEE`, `TDS`, `FOREIGN_WITHHOLDING_TAX`, `SECURITIES_TAX`, `CLEARING_FEE`, `FX_SPREAD`, `OTHER_FEE`, `OTHER_TAX`)
   - `is_tax` `BOOLEAN` NOT NULL DEFAULT `false`
-  - `capitalized_in_cost` `BOOLEAN` NOT NULL DEFAULT `false` *(policy flag: when `true`, fee slice is embedded in `ASSET_POSITION` debit rather than `EXPENSE_FEE`/`EXPENSE_TAX` — never double-counted!)*
+  - `capitalized_in_cost` `BOOLEAN` NOT NULL DEFAULT `false` *(when `true`, fee slice MUST be allocated inside `ASSET_POSITION.capitalized_fee_amount` — never double-counted in `EXPENSE_FEE`/`EXPENSE_TAX`!)*
   - `amount` `NUMERIC(24,6)` NOT NULL
   - `currency` `VARCHAR(3)` NOT NULL
   - `fx_rate_to_base` `NUMERIC(20,10)` NOT NULL DEFAULT `1`
-  - `base_amount` `NUMERIC(24,6)` NOT NULL *(must equal `ROUND_HALF_EVEN(amount * fx_rate_to_base, 6)`)*
+  - `base_amount` `NUMERIC(24,6)` NOT NULL *(must equal `round_half_even_6(amount * fx_rate_to_base)`)*
   - `base_currency` `VARCHAR(3)` NOT NULL
   - `fee_instrument_id` `UUID` NULL FK → `financial_instruments.id` *(optional: crypto asset paid as gas fee)*
   - `fee_instrument_qty` `NUMERIC(28,12)` NULL *(required iff `fee_instrument_id IS NOT NULL`)*
   - `notes` `VARCHAR(255)` NULL
   - `created_at` `TIMESTAMPTZ` NOT NULL *(immutable)*
 - **Constraints:**
-  - **`UNIQUE(id, transaction_id)`** *(optional anchor for `reverses_fee_id`)*
+  - `UNIQUE(id, transaction_id)`
   - **`FOREIGN KEY (journal_entry_id, transaction_id) REFERENCES transaction_entries(id, transaction_id) ON DELETE RESTRICT`** *(prevents linking a fee to another transaction's entry!)*
   - `UNIQUE(reverses_fee_id)` *(a fee row can be mirrored in a reversal at most once)*
   - `FOREIGN KEY (reverses_fee_id) REFERENCES transaction_fees(id) ON DELETE RESTRICT`
@@ -315,7 +320,14 @@ erDiagram
   - `CHECK ((fee_instrument_id IS NULL AND fee_instrument_qty IS NULL) OR (fee_instrument_id IS NOT NULL AND fee_instrument_qty > 0))`
 - **DB Triggers:**
   1. `trg_transaction_fees_immutable` (`BEFORE UPDATE OR DELETE`).
-  2. **Deferred Fee-Journal Reconciliation Trigger** (`CONSTRAINT TRIGGER trg_txn_fees_reconcile DEFERRABLE INITIALLY DEFERRED`): asserts at `COMMIT` that (a) uncapitalized `EXPENSE_FEE` / `EXPENSE_TAX` sums match `transaction_fees` per currency & in `base_currency`, (b) `transactions.total_fees_base` / `total_taxes_base` equal exact `transaction_fees` base sums, and (c) capitalized fees do not exceed their linked `ASSET_POSITION` entry amount. *(Full rules & crypto gas example in [`TRANSACTION_TAXONOMY.md`](file:///home/antigravity/sandyddeveloper/RIAAN-Financial-Intelligence/docs/architecture/accounting/TRANSACTION_TAXONOMY.md) §2.10.)*
+  2. **Deferred Fee-Journal Reconciliation Trigger** (`CONSTRAINT TRIGGER trg_txn_fees_reconcile DEFERRABLE INITIALLY DEFERRED` after `INSERT` on `transaction_fees`, `transaction_entries`, AND `transactions`): enforces ALL 7 invariants at `COMMIT` (even against raw SQL inserts):
+     1. **Entry classification:** `NOT is_tax AND NOT capitalized_in_cost` → `entry_account_type = 'EXPENSE_FEE'`; `is_tax AND NOT capitalized_in_cost` → `'EXPENSE_TAX'`; `capitalized_in_cost` → `'ASSET_POSITION'` (`DEBIT` on normal txn, `CREDIT` on `REVERSAL`).
+     2. **Currency & rounding:** `fee.currency = entry.currency`, `fee.base_currency = entry.base_currency`, `fee.base_amount = round_half_even_6(fee.amount * fee.fx_rate_to_base)` *(custom immutable SQL helper matching Python `ROUND_HALF_EVEN`, avoiding PG default round-half-away-from-zero `round()`!)*.
+     3. **Aggregate totals grouped by `journal_entry_id`:** For every `EXPENSE_FEE` / `EXPENSE_TAX` entry (zero unitemized loopholes), `COALESCE(SUM(fee.amount), 0) = entry.amount` AND `COALESCE(SUM(fee.base_amount), 0) = entry.base_amount`.
+     4. **Exact capitalized-fee allocation:** For every `ASSET_POSITION` entry, `COALESCE(SUM(fee.amount WHERE capitalized_in_cost), 0) = entry.capitalized_fee_amount` AND `COALESCE(SUM(fee.base_amount WHERE capitalized_in_cost), 0) = entry.capitalized_fee_base_amount` *(rejects e.g. two ₹40 fees against `capitalized_fee_amount = ₹100` or `₹50`!)*.
+     5. **Header rollups:** `transactions.total_fees_base = COALESCE(SUM(fee.base_amount WHERE NOT is_tax), 0)`, `transactions.total_taxes_base = COALESCE(SUM(fee.base_amount WHERE is_tax), 0)`, and `total_fees`/`total_taxes` match exact conversion in `transactions.currency`.
+     6. **Crypto third-asset gas disposal leg:** If `fee.fee_instrument_id IS NOT NULL`, confirm a matching `ASSET_POSITION` entry exists on the same `transaction_id` with `instrument_id = fee.fee_instrument_id` and `quantity = fee.fee_instrument_qty` (`CREDIT` on normal txn, `DEBIT` on `REVERSAL`).
+     7. **Exact reversal mirror:** If `parent.is_reversal = false`, `reverses_fee_id` MUST be `NULL`. If `parent.is_reversal = true`, every fee row MUST reference an `orig_fee` where `orig_fee.transaction_id = parent.reverses_txn_id`, all economic columns (`fee_type`, `is_tax`, `capitalized_in_cost`, `amount`, `currency`, `fx_rate_to_base`, `base_amount`, `base_currency`, `fee_instrument_id`, `fee_instrument_qty`) match identically (`IS NOT DISTINCT FROM`), and `COUNT(reversal_fees) = COUNT(original_fees)`!
 - **Indexes:** `ix_txn_fees_txn ON (transaction_id)`; `ix_txn_fees_entry ON (journal_entry_id)`; `ix_txn_fees_type ON (fee_type, is_tax)`.
 - **Retention:** **Indefinite.**
 
@@ -366,8 +378,9 @@ erDiagram
   - `cash_in_lieu_expected` `NUMERIC(24,6)` NULL
   - `duplicate_check_status` `VARCHAR(24)` NOT NULL DEFAULT `'NOT_CHECKED'` (`NOT_CHECKED`, `NO_MATCH`, `MATCHED_EXTERNAL_TXN`, `AMBIGUOUS_REVIEW`)
   - `matched_external_txn_id` `UUID` NULL *(composite ownership FK below)*
-  - `preview_snapshot_json` `JSONB` NULL *(frozen dry-run preview shown to user)*
-  - `preview_sha256` `VARCHAR(64)` NULL *(approval verifies preview hash still matches before posting)*
+  - `preview_snapshot_json` `JSONB` NULL *(frozen canonical preview payload incl. holdings, event version, rules, duplicate check, outputs)*
+  - `preview_sha256` `VARCHAR(64)` NULL *(SHA-256 of canonical `preview_snapshot_json`; at **both Approval and Commit**, live state hash is recomputed under the portfolio advisory lock and MUST satisfy `submitted == stored == live`)*
+  - `corporate_action_updated_at` `TIMESTAMPTZ` NULL *(captures global `corporate_actions.updated_at` at preview time to detect parameter edits)*
   - `approved_by_user_id` `UUID` NULL FK → `users.id` (`ON DELETE RESTRICT`)
   - `approved_at` `TIMESTAMPTZ` NULL
   - `applied_at` `TIMESTAMPTZ` NULL
@@ -429,7 +442,7 @@ erDiagram
 - **Retention:** Indefinite.
 
 ### 3.12 `cash_balances`
-- **Purpose:** Fast, rebuildable per-account, per-currency cash balance projection derived deterministically from `transaction_entries` (`entry_account_type = 'CASH'`) using `transactions.trade_date` and `COALESCE(transactions.settlement_date, transactions.trade_date)`.
+- **Purpose:** Fast, rebuildable per-account, per-currency cash balance projection derived deterministically from `transaction_entries` (`entry_account_type = 'CASH'`) using `transactions.trade_date`, `transactions.settlement_date`, and **`transactions.settlement_status`** (*never* `COALESCE(settlement_date, trade_date)`!).
 - **Columns:**
   - `id` `UUID` PK
   - `user_id` `UUID` NOT NULL FK → `users.id` (`ON DELETE RESTRICT`)
@@ -437,11 +450,14 @@ erDiagram
   - `account_id` `UUID` NOT NULL *(composite ownership FK below)*
   - `currency` `VARCHAR(3)` NOT NULL
   - `trade_date_balance` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(all `CASH` entries with `trade_date <= as_of_date`)*
-  - `settled_balance` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(all `CASH` entries with effective `settlement_date <= as_of_date`)*
-  - `unsettled_receivable` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(pending `DEBIT CASH` where `trade_date <= as_of_date < settlement_date`)*
-  - `unsettled_payable` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(pending `CREDIT CASH` where `trade_date <= as_of_date < settlement_date`)*
+  - `settled_balance` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(ONLY `settlement_status IN ('CONFIRMED','INFERRED_CALENDAR') AND settlement_date <= as_of_date`)*
+  - `unsettled_receivable` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(pending `DEBIT CASH` with known settlement where `trade_date <= as_of_date < settlement_date`)*
+  - `unsettled_payable` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(pending `CREDIT CASH` with known settlement where `trade_date <= as_of_date < settlement_date`)*
   - `unsettled_balance` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(`unsettled_receivable - unsettled_payable`)*
-  - `available_balance` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(`settled_balance - unsettled_payable` — conservative buying power)*
+  - `unconfirmed_receivable` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(`DEBIT CASH` where `settlement_status = 'UNCONFIRMED' AND trade_date <= as_of_date`)*
+  - `unconfirmed_payable` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(`CREDIT CASH` where `settlement_status = 'UNCONFIRMED' AND trade_date <= as_of_date`)*
+  - `unconfirmed_balance` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(`unconfirmed_receivable - unconfirmed_payable`)*
+  - `available_balance` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(`settled_balance - unsettled_payable - unconfirmed_payable` — conservative buying power)*
   - `negative_cash_status` `VARCHAR(32)` NOT NULL DEFAULT `'OK'` (`OK`, `NEGATIVE_SETTLED_UNSETTLED_TIMING`, `NEGATIVE_CASH_OUT_OF_ORDER`)
   - `as_of_date` `DATE` NOT NULL
   - `last_txn_id` `UUID` NULL *(composite ownership FK below)*
@@ -451,10 +467,11 @@ erDiagram
   - `FOREIGN KEY (last_txn_id, user_id, portfolio_id, account_id) REFERENCES transactions(id, user_id, portfolio_id, account_id) ON DELETE RESTRICT`
   - `UNIQUE(account_id, currency)`
   - `CHECK (char_length(currency) = 3 AND currency = upper(currency))`
-  - `CHECK (unsettled_receivable >= 0 AND unsettled_payable >= 0)`
+  - `CHECK (unsettled_receivable >= 0 AND unsettled_payable >= 0 AND unconfirmed_receivable >= 0 AND unconfirmed_payable >= 0)`
   - `CHECK (unsettled_balance = unsettled_receivable - unsettled_payable)`
-  - `CHECK (trade_date_balance = settled_balance + unsettled_balance)`
-  - `CHECK (available_balance = settled_balance - unsettled_payable)`
+  - `CHECK (unconfirmed_balance = unconfirmed_receivable - unconfirmed_payable)`
+  - `CHECK (trade_date_balance = settled_balance + unsettled_balance + unconfirmed_balance)`
+  - `CHECK (available_balance = settled_balance - unsettled_payable - unconfirmed_payable)`
   - `CHECK (negative_cash_status IN ('OK','NEGATIVE_SETTLED_UNSETTLED_TIMING','NEGATIVE_CASH_OUT_OF_ORDER'))`
   - *Approved Policy:* No hard `>= 0` DB check — negative cash during out-of-order imports is allowed with explicit `negative_cash_status` warning and surfaced in `reconciliation_records`.
 - **Indexes:** `ix_cash_balances_portfolio ON (portfolio_id, currency)`.
@@ -495,7 +512,7 @@ erDiagram
 - **Constraints:**
   - **`FOREIGN KEY (account_id, user_id, portfolio_id) REFERENCES accounts(id, user_id, portfolio_id) ON DELETE RESTRICT`**
   - `UNIQUE(portfolio_id, account_id, instrument_id, as_of_date)`
-  - `CHECK (quantity >= 0)` *(for non-short instruments; enforced in service layer using `financial_instruments.allows_short`)*
+  - `CHECK (quantity >= 0)` *(strictly consistent with `financial_instruments CHECK (allows_short = false)` — short/liability positions deferred beyond Task 3.2)*
   - `CHECK (freshness_status IN ('FRESH','DELAYED','STALE','MISSING'))`
   - `CHECK (valuation_status IN ('COMPLETE','ESTIMATED','INCOMPLETE'))`
 - **Indexes:** `ix_pos_snap_latest ON (portfolio_id, is_latest) WHERE is_latest = true`; `ix_pos_snap_user_date ON (user_id, as_of_date)`.

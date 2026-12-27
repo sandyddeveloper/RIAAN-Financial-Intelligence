@@ -86,29 +86,39 @@ Do **not** treat all 7 asset classes identically. The engine configures per-cate
 4. **Liquid ETFs Issuing Fractional Dividend Units:** Handled via instrument-level `allows_fractional = true` + `quantity_scale = 6` override over the `ETF` category default.
 5. **Corporate Action Symbol/ISIN Rename:** `instrument_identifiers` stores time-bounded aliases (`effective_from`, `effective_to`), keeping one continuous `instrument_id` where economically continuous (ticker rename) or linking old/new `instrument_id` via `corporate_actions` when legally restructured (merger/demerger).
 6. **Zero-Balance / Closed Positions:** When a holding's remaining quantity reaches exactly `0`, `position_snapshots` keeps the row (with `quantity = 0`, `remaining_cost_basis_base = 0`, `status = 'CLOSED'` or query filter `quantity > 0`) so realized P&L history and auditability remain intact without losing historical attribution.
-7. **Crypto Gas Fees Denominated in Another Asset:** `transaction_fees` carries optional `fee_instrument_id` + `fee_instrument_qty` alongside `fee_currency`, and the ledger books the third-asset disposal leg (carrying cost → fair value + realized gain/loss) — see [`TRANSACTION_TAXONOMY.md`](file:///home/antigravity/sandyddeveloper/RIAAN-Financial-Intelligence/docs/architecture/accounting/TRANSACTION_TAXONOMY.md) §2.10.
+7. **Crypto Gas Fees Denominated in Another Asset:** `transaction_fees` carries optional `fee_instrument_id` + `fee_instrument_qty` alongside `currency`, and the ledger books the third-asset disposal leg (carrying cost → fair value + realized gain/loss) — see [`TRANSACTION_TAXONOMY.md`](file:///home/antigravity/sandyddeveloper/RIAAN-Financial-Intelligence/docs/architecture/accounting/TRANSACTION_TAXONOMY.md) §2.10.
 
 ---
 
 ## 6. Trade-Date vs Settlement-Date Accounting Rules
 
-Indian equities/ETFs settle on **T+1** (while cash deposits and crypto settle `T+0`, and mutual-fund redemptions settle `T+1` to `T+3` depending on scheme). RIAAN applies one unambiguous model:
+Indian equities/ETFs settle on **T+1** shifted by NSE/BSE trading holidays (while cash deposits and crypto settle `T+0`, and mutual-fund redemptions settle `T+1` to `T+3` depending on scheme). Skipping weekends alone is **NOT** sufficient — RIAAN enforces a strict three-tier priority:
+
+### 6.1 Settlement-Date Resolution Priority (`settlement_status`)
+
+| Priority | `settlement_status` | Rule | `settlement_date` Value |
+|---|---|---|---|
+| **1 (Highest)** | **`CONFIRMED`** | Explicit settlement date provided by broker contract note, tradebook, CAS statement, or inherently `T+0` events (`CASH` deposit/withdrawal, `CRYPTO` spot). | Exact confirmed `DATE` (`>= trade_date`). |
+| **2** | **`INFERRED_CALENDAR`** | Computed as `trade_date + asset_categories.settlement_days` business days using a **verified exchange/market holiday calendar** covering the full interval `[trade_date, computed_date]`. | Calendar-verified `DATE` (`>= trade_date`). |
+| **3 (Fallback)** | **`UNCONFIRMED`** | **Neither** a statement date **nor** a verified exchange holiday calendar covering the trade date exists. **NEVER guess with weekend-only math or `COALESCE(settlement_date, trade_date)`!** | **`NULL`** *(explicitly unknown — flagged in `reconciliation_records` / `warnings_json` until confirmed!)* |
+
+### 6.2 Cash Projection Buckets (`cash_balances`)
 
 | Concern | Accounting Basis | Deterministic Rule |
 |---|---|---|
 | **Position Ownership (`position_snapshots`)** | **`trade_date`** | Shares/ETF/MF units enter or exit holdings on `trade_date` (matches contract notes & Groww holdings view). *Note: MF allotment date caveat flagged for CA tax holding-period review in Task 7.* |
-| **Default `settlement_date`** | Header field on `transactions` | Provided explicitly by statement/user if present; otherwise defaults to `trade_date + asset_categories.settlement_days` (skipping weekends; holiday calendar refinement optional in Task 4). `CHECK (settlement_date IS NULL OR settlement_date >= trade_date)`. |
-| **Settled Cash (`settled_balance`)** | **`settlement_date <= as_of_date`** | Sum of all `CASH` journal entries whose effective `settlement_date <= as_of_date` (`COALESCE(t.settlement_date, t.trade_date) <= as_of_date`). |
-| **Unsettled Receivable (`unsettled_receivable`)** | `trade_date <= as_of_date < settlement_date` (net `DEBIT CASH`) | Pending sale proceeds / dividends not yet settled/withdrawable. |
-| **Unsettled Payable (`unsettled_payable`)** | `trade_date <= as_of_date < settlement_date` (net `CREDIT CASH`) | Pending buy obligations / fees due at settlement. |
+| **Settled Cash (`settled_balance`)** | `settlement_status IN ('CONFIRMED','INFERRED_CALENDAR') AND settlement_date <= as_of_date` | Sum of `CASH` entries confirmed/calendar-verified as settled on or before `as_of_date`. **Excludes `UNCONFIRMED` rows!** |
+| **Unsettled Receivable (`unsettled_receivable`)** | `settlement_status IN ('CONFIRMED','INFERRED_CALENDAR') AND trade_date <= as_of_date < settlement_date` (net `DEBIT CASH`) | Known pending sale proceeds / dividends not yet settled/withdrawable. |
+| **Unsettled Payable (`unsettled_payable`)** | `settlement_status IN ('CONFIRMED','INFERRED_CALENDAR') AND trade_date <= as_of_date < settlement_date` (net `CREDIT CASH`) | Known pending buy obligations / fees due at settlement. |
 | **Unsettled Net (`unsettled_balance`)** | Derived | `unsettled_receivable - unsettled_payable`. |
-| **Trade-Date Cash (`trade_date_balance`)** | **`trade_date <= as_of_date`** | **Exact identity:** `trade_date_balance == settled_balance + unsettled_balance`. |
-| **Available Buying Cash (`available_balance`)** | Conservative cash | `settled_balance - unsettled_payable` *(excludes unsettled sale proceeds until settlement while reserving pending buy payables immediately)*. |
-| **Reversals** | Inherited dates | `REVERSAL` **inherits the original transaction's `trade_date` and `settlement_date`** so reversing an unsettled T+1 buy immediately cancels its `unsettled_payable` without distorting `settled_balance`. |
-| **Out-of-Order Imports & Negative Cash Warnings** | Non-blocking warning *(approved decision)* | Negative cash does **not** block ledger import. Classification distinguishes: **(a) `NEGATIVE_SETTLED_UNSETTLED_TIMING`** (when `trade_date_balance >= 0` or covered within settlement window — e.g., sell T+0 + buy T+0), vs **(b) `NEGATIVE_CASH_OUT_OF_ORDER`** (when negative balance persists after settlement, e.g., missing earlier `DEPOSIT` import → logged in `reconciliation_records`). |
-| **Broker Reconciliation Matching** | Basis-matched | Compare broker *ledger / total cash* against `trade_date_balance`; compare broker *withdrawable / settled cash* against `settled_balance` / `available_balance` — never cross-compare mismatched bases! |
+| **Unconfirmed Receivable / Payable** | `settlement_status = 'UNCONFIRMED' AND trade_date <= as_of_date` | Cash legs whose settlement date is genuinely unknown (`unconfirmed_balance = unconfirmed_receivable - unconfirmed_payable`). |
+| **Trade-Date Cash (`trade_date_balance`)** | **`trade_date <= as_of_date`** | **Exact identity:** `trade_date_balance == settled_balance + unsettled_balance + unconfirmed_balance`. |
+| **Available Buying Cash (`available_balance`)** | Conservative cash | `settled_balance - unsettled_payable - unconfirmed_payable` *(excludes both unsettled and unconfirmed sale proceeds until settled, while reserving all pending/unconfirmed buy payables immediately)*. |
+| **Reversals** | Inherited dates & status | `REVERSAL` **inherits the original transaction's `trade_date`, `settlement_date`, AND `settlement_status`** so reversing an unsettled or unconfirmed T+1 buy immediately cancels its exact bucket without distorting `settled_balance`. |
+| **Out-of-Order Imports & Negative Cash Warnings** | Non-blocking warning *(approved decision)* | Negative cash does **not** block ledger import. Classification distinguishes: **(a) `NEGATIVE_SETTLED_UNSETTLED_TIMING`** (when `trade_date_balance >= 0` or covered by pending/unconfirmed receivable), vs **(b) `NEGATIVE_CASH_OUT_OF_ORDER`** (when negative balance persists after settlement, e.g., missing earlier `DEPOSIT` import → logged in `reconciliation_records`). |
+| **Broker Reconciliation Matching** | Basis-matched | Compare broker *ledger / total cash* against `trade_date_balance`; compare broker *withdrawable / settled cash* against `settled_balance` / `available_balance`; surface `UNCONFIRMED` rows explicitly as `SETTLEMENT_DATE_UNCONFIRMED`. |
 
-> **Why Date-Tagged `CASH` Entries Instead of Extra Settlement Journal Rows?** Tagging `settlement_date` on `transactions` (rather than posting a synthetic pair of `UNSETTLED_RECEIVABLE` → `CASH` entries on T+1) keeps the immutable ledger lean (1 txn per trade), guarantees 100% deterministic rebuildability for any historical `as_of_date`, and eliminates drift between trade-date and settlement-date books.
+> **Why Date-Tagged `CASH` Entries + Explicit `settlement_status`?** Tagging `settlement_date` + `settlement_status` on `transactions` (rather than posting synthetic T+1 clearing journal rows) keeps the immutable ledger lean, guarantees deterministic rebuildability for any `as_of_date`, and ensures unknown settlement dates are **never** silently misrepresented as settled.
 
 ---
 
