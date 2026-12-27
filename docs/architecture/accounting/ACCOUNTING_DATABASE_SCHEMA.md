@@ -230,6 +230,7 @@ erDiagram
   - `dedup_hash` `VARCHAR(64)` NOT NULL *(SHA-256 deterministic idempotency key)*
   - `notes` `TEXT` NULL *(required for `ADJUSTMENT` and `REVERSAL`)*
   - `metadata_json` `JSONB` NOT NULL DEFAULT `'{}'`
+  - `created_txid` `xid8` NOT NULL DEFAULT `pg_current_xact_id()` *(PostgreSQL 16 non-wrapping 64-bit transaction ID sealing the posting boundary — forced by `trg_transactions_force_txid` so raw SQL cannot forge/backdate it!)*
   - `created_at` `TIMESTAMPTZ` NOT NULL *(no `updated_at` — immutable!)*
 - **Constraints:**
   - `UNIQUE(portfolio_id, dedup_hash)`
@@ -252,7 +253,10 @@ erDiagram
     - `(import_record_id, import_id, user_id, portfolio_id)` → `import_records(id, import_id, user_id, portfolio_id)` (`ON DELETE RESTRICT`)
     - `(corporate_action_application_id, corporate_action_id, user_id, portfolio_id, account_id)` → `corporate_action_applications(id, corporate_action_id, user_id, portfolio_id, account_id)` (`ON DELETE RESTRICT`)
     - `(reverses_txn_id, user_id, portfolio_id, account_id)` → `transactions(id, user_id, portfolio_id, account_id)` (`ON DELETE RESTRICT`)
-- **DB Trigger:** `trg_transactions_immutable` (`BEFORE UPDATE OR DELETE`) rejects all mutation and deletion unconditionally. *(Service layer also rejects reversing a row whose `txn_type = 'REVERSAL'`.)*
+- **DB Triggers:**
+  1. `trg_transactions_force_txid` (`BEFORE INSERT`): unconditionally assigns `NEW.created_txid := pg_current_xact_id()` so no caller (not even raw SQL) can forge or reuse an earlier transaction ID.
+  2. `trg_transactions_immutable` (`BEFORE UPDATE OR DELETE`): rejects all mutation and deletion unconditionally — **no `draft → posted` `UPDATE` exception exists**. *(Service layer also rejects reversing a row whose `txn_type = 'REVERSAL'`.)*
+  - *Closed posting boundary (defense-in-depth note):* Together with `trg_txn_entries_sealed` (§3.7) and `trg_txn_fees_sealed` (§3.8), child entries and fees can **only** be inserted inside the exact PostgreSQL transaction (`pg_current_xact_id()`) that inserted their parent `transactions` row; once committed, even a balanced raw SQL `INSERT` into `transaction_entries` or `transaction_fees` is rejected! *Task 3.2 may optionally add a `SECURITY DEFINER` posting function with `INSERT` revoked from the app role for an extra privilege boundary on top of these triggers.*
 - **Indexes:** `ix_transactions_portfolio_date ON (portfolio_id, trade_date, sequence_no)`; `ix_transactions_account_date ON (account_id, trade_date)`; `ix_transactions_account_settle ON (account_id, settlement_status, settlement_date)`; `ix_transactions_user_type ON (user_id, txn_type, trade_date)`; `ix_transactions_correlation ON (correlation_id) WHERE correlation_id IS NOT NULL`; `ix_transactions_import ON (import_id) WHERE import_id IS NOT NULL`; `ix_transactions_ca_app ON (corporate_action_application_id) WHERE corporate_action_application_id IS NOT NULL`.
 - **Retention:** **Indefinite (permanent immutable ledger).**
 
@@ -287,8 +291,9 @@ erDiagram
   - `CHECK (line_no >= 1)`
   - `CHECK (entry_account_type != 'ASSET_POSITION' OR instrument_id IS NOT NULL)`
 - **DB Triggers:**
-  1. `trg_transaction_entries_immutable` (`BEFORE UPDATE OR DELETE`) rejects mutation/deletion.
-  2. **Deferred Balance Constraint Trigger** (`CONSTRAINT TRIGGER trg_txn_entries_balanced DEFERRABLE INITIALLY DEFERRED` after `INSERT` on `transaction_entries` AND `transactions`): verifies `COUNT(*) >= 2`, for every `currency` within the transaction `SUM(CASE WHEN direction='DEBIT' THEN amount ELSE -amount END) = 0`, AND in `base_currency` `SUM(CASE WHEN direction='DEBIT' THEN base_amount ELSE -base_amount END) = 0`. *(Exception: pure non-monetary `SPLIT`/`BONUS` unit-only memo entries must still balance value = `0.000000`.)*
+  1. **`trg_txn_entries_sealed` (`BEFORE INSERT`):** Looks up `parent.created_txid` from `transactions WHERE id = NEW.transaction_id`; **rejects the `INSERT`** unless `parent.created_txid = pg_current_xact_id()`! *(Guarantees no late entry — not even a balanced debit/credit pair via raw SQL — can ever be appended to an already-committed transaction.)*
+  2. `trg_transaction_entries_immutable` (`BEFORE UPDATE OR DELETE`): rejects mutation/deletion.
+  3. **Deferred Balance Constraint Trigger** (`CONSTRAINT TRIGGER trg_txn_entries_balanced DEFERRABLE INITIALLY DEFERRED` after `INSERT` on `transaction_entries` AND `transactions`): verifies `COUNT(*) >= 2`, for every `currency` within the transaction `SUM(CASE WHEN direction='DEBIT' THEN amount ELSE -amount END) = 0`, AND in `base_currency` `SUM(CASE WHEN direction='DEBIT' THEN base_amount ELSE -base_amount END) = 0`. *(Exception: pure non-monetary `SPLIT`/`BONUS` unit-only memo entries must still balance value = `0.000000`.)*
 - **Indexes:** `ix_txn_entries_txn ON (transaction_id)`; `ix_txn_entries_instrument ON (instrument_id, created_at) WHERE instrument_id IS NOT NULL`; `ix_txn_entries_account_type ON (entry_account_type)`.
 - **Retention:** **Indefinite.**
 
@@ -319,8 +324,9 @@ erDiagram
   - `CHECK (amount >= 0 AND base_amount >= 0 AND fx_rate_to_base > 0)`
   - `CHECK ((fee_instrument_id IS NULL AND fee_instrument_qty IS NULL) OR (fee_instrument_id IS NOT NULL AND fee_instrument_qty > 0))`
 - **DB Triggers:**
-  1. `trg_transaction_fees_immutable` (`BEFORE UPDATE OR DELETE`).
-  2. **Deferred Fee-Journal Reconciliation Trigger** (`CONSTRAINT TRIGGER trg_txn_fees_reconcile DEFERRABLE INITIALLY DEFERRED` after `INSERT` on `transaction_fees`, `transaction_entries`, AND `transactions`): enforces ALL 7 invariants at `COMMIT` (even against raw SQL inserts):
+  1. **`trg_txn_fees_sealed` (`BEFORE INSERT`):** Looks up `parent.created_txid` from `transactions WHERE id = NEW.transaction_id`; **rejects the `INSERT`** unless `parent.created_txid = pg_current_xact_id()`! *(Prevents attaching late fee rows to an already-committed transaction, even via raw SQL.)*
+  2. `trg_transaction_fees_immutable` (`BEFORE UPDATE OR DELETE`).
+  3. **Deferred Fee-Journal Reconciliation Trigger** (`CONSTRAINT TRIGGER trg_txn_fees_reconcile DEFERRABLE INITIALLY DEFERRED` after `INSERT` on `transaction_fees`, `transaction_entries`, AND `transactions`): enforces ALL 7 invariants at `COMMIT` (even against raw SQL inserts):
      1. **Entry classification:** `NOT is_tax AND NOT capitalized_in_cost` → `entry_account_type = 'EXPENSE_FEE'`; `is_tax AND NOT capitalized_in_cost` → `'EXPENSE_TAX'`; `capitalized_in_cost` → `'ASSET_POSITION'` (`DEBIT` on normal txn, `CREDIT` on `REVERSAL`).
      2. **Currency & rounding:** `fee.currency = entry.currency`, `fee.base_currency = entry.base_currency`, `fee.base_amount = round_half_even_6(fee.amount * fee.fx_rate_to_base)` *(custom immutable SQL helper matching Python `ROUND_HALF_EVEN`, avoiding PG default round-half-away-from-zero `round()`!)*.
      3. **Aggregate totals grouped by `journal_entry_id`:** For every `EXPENSE_FEE` / `EXPENSE_TAX` entry (zero unitemized loopholes), `COALESCE(SUM(fee.amount), 0) = entry.amount` AND `COALESCE(SUM(fee.base_amount), 0) = entry.base_amount`.
@@ -354,14 +360,16 @@ erDiagram
   - `provider_id` `UUID` NULL FK → `data_providers.id` (`ON DELETE SET NULL`)
   - `external_event_key` `VARCHAR(120)` NOT NULL *(idempotency key)*
   - `event_status` `VARCHAR(20)` NOT NULL DEFAULT `'announced'` (`announced`, `verified`, `cancelled`, `superseded`) *(market-event lifecycle ONLY!)*
+  - `event_version` `INTEGER` NOT NULL DEFAULT `1` *(monotonically incremented on every edit via `BEFORE UPDATE` trigger; included in `preview_sha256`!)*
   - `notes` `TEXT` NULL
   - `metadata_json` `JSONB` NOT NULL DEFAULT `'{}'`
   - `created_at`, `updated_at` `TIMESTAMPTZ` NOT NULL
-- **Constraints:** `UNIQUE(instrument_id, action_type, ex_date, external_event_key)`; `CHECK (event_status IN ('announced','verified','cancelled','superseded'))`; `CHECK (ratio_numerator IS NULL OR ratio_numerator > 0)`; `CHECK (ratio_denominator IS NULL OR ratio_denominator > 0)`; `CHECK (cost_allocation_ratio IS NULL OR (cost_allocation_ratio >= 0 AND cost_allocation_ratio <= 1))`.
+- **Constraints:** `UNIQUE(instrument_id, action_type, ex_date, external_event_key)`; `CHECK (event_version >= 1)`; `CHECK (event_status IN ('announced','verified','cancelled','superseded'))`; `CHECK (ratio_numerator IS NULL OR ratio_numerator > 0)`; `CHECK (ratio_denominator IS NULL OR ratio_denominator > 0)`; `CHECK (cost_allocation_ratio IS NULL OR (cost_allocation_ratio >= 0 AND cost_allocation_ratio <= 1))`.
+- **Concurrency / Locking Contract:** Preview, Approve, and Commit **MUST** lock this row via `SELECT ... FROM corporate_actions WHERE id = :ca_id FOR SHARE` **before** acquiring the portfolio advisory lock and hold both locks through `COMMIT`. Event edits take `SELECT ... FOR UPDATE` (never acquiring a portfolio advisory lock) and are forbidden once any linked `corporate_action_applications` row is `APPLIED` (mark `superseded` and create a corrected event instead).
 - **Indexes:** `ix_corp_actions_instrument_ex ON (instrument_id, ex_date)`; `ix_corp_actions_event_status ON (event_status, ex_date)`.
 - **Retention:** Indefinite.
 
-### 3.10 `corporate_action_applications` *(Added in Rev 2 — Per-Account Execution Tracking)*
+### 3.10 `corporate_action_applications` *(Per-Account Execution Tracking)*
 - **Purpose:** Tracks application, preview/approval, duplicate-detection result, retry state, generated transactions (via FK from `transactions.corporate_action_application_id`), and reversal state of a global `corporate_actions` event **independently per `(user_id, portfolio_id, account_id)`**.
 - **Columns:**
   - `id` `UUID` PK
@@ -378,8 +386,9 @@ erDiagram
   - `cash_in_lieu_expected` `NUMERIC(24,6)` NULL
   - `duplicate_check_status` `VARCHAR(24)` NOT NULL DEFAULT `'NOT_CHECKED'` (`NOT_CHECKED`, `NO_MATCH`, `MATCHED_EXTERNAL_TXN`, `AMBIGUOUS_REVIEW`)
   - `matched_external_txn_id` `UUID` NULL *(composite ownership FK below)*
-  - `preview_snapshot_json` `JSONB` NULL *(frozen canonical preview payload incl. holdings, event version, rules, duplicate check, outputs)*
-  - `preview_sha256` `VARCHAR(64)` NULL *(SHA-256 of canonical `preview_snapshot_json`; at **both Approval and Commit**, live state hash is recomputed under the portfolio advisory lock and MUST satisfy `submitted == stored == live`)*
+  - `preview_snapshot_json` `JSONB` NULL *(frozen canonical preview payload incl. holdings, `event_version`, rules, duplicate check, outputs)*
+  - `preview_sha256` `VARCHAR(64)` NULL *(SHA-256 of canonical `preview_snapshot_json`; at **both Approval and Commit**, after acquiring `corporate_actions FOR SHARE` → portfolio advisory lock, live state hash is recomputed and MUST satisfy `submitted == stored == live`)*
+  - `corporate_action_event_version` `INTEGER` NULL *(captures global `corporate_actions.event_version` at preview time)*
   - `corporate_action_updated_at` `TIMESTAMPTZ` NULL *(captures global `corporate_actions.updated_at` at preview time to detect parameter edits)*
   - `approved_by_user_id` `UUID` NULL FK → `users.id` (`ON DELETE RESTRICT`)
   - `approved_at` `TIMESTAMPTZ` NULL

@@ -122,7 +122,7 @@ Indian equities/ETFs settle on **T+1** shifted by NSE/BSE trading holidays (whil
 
 ---
 
-## 7. `CorporateActionApplication` Lifecycle Aggregate (Added in Rev 2)
+## 7. `CorporateActionApplication` Lifecycle Aggregate
 Global issuer events (`corporate_actions`) are separated from per-account execution records (`corporate_action_applications`):
 - **`corporate_actions`** represents the immutable/verified *market event* (`event_status`: `announced` | `verified` | `cancelled` | `superseded`).
 - **`corporate_action_applications`** tracks each `(corporate_action_id, user_id, portfolio_id, account_id)` independently (`application_status`: `PENDING` | `PREVIEWED` | `APPROVED` | `APPLIED` | `SKIPPED_DUPLICATE` | `SKIPPED_INELIGIBLE` | `FAILED` | `REVERSED`), supporting safe retries, partial failures across multiple accounts, frozen preview hash approval, duplicate detection against imported CSV/CAS transactions, and per-account reversals.
