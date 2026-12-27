@@ -67,7 +67,9 @@ erDiagram
     financial_instruments |o--o{ dividend_records : distributes
     transactions |o--o| dividend_records : settles
     financial_instruments ||--o{ corporate_actions : undergoes
-    corporate_actions |o--o{ transactions : generates
+    corporate_actions ||--o{ corporate_action_applications : "applied per account"
+    accounts ||--o{ corporate_action_applications : tracks
+    corporate_action_applications |o--o{ transactions : generates
     accounts ||--o{ cash_balances : holds
     portfolios ||--o{ position_snapshots : snapshots
     accounts ||--o{ position_snapshots : breaks_down
@@ -79,16 +81,18 @@ erDiagram
 
 ---
 
-## 3. Complete Table Specifications (18 Core Tables + 2 Deferred Extension Tables)
+## 3. Complete Table Specifications (19 Core Tables + 2 Deferred Extension Tables)
 
 > **Global Conventions:**
 > - **No `FLOAT`/`REAL`/`DOUBLE PRECISION` columns anywhere** for financial values.
 > - All timestamps are `TIMESTAMPTZ` stored in UTC.
-> - All currency codes are `VARCHAR(3)` uppercase ISO-4217 with `CHECK (char_length(col) = 3 AND col = upper(col))`.
+> - All currency codes are `VARCHAR(3)` uppercase ISO-4217 with `CHECK (char_length(col) = 3 AND col = upper(col))` (up to `VARCHAR(10)` on `currency_exchange_rates` for stablecoin/crypto tickers).
 > - **Soft-delete policy:** Financial ledger/audit/import history tables are **never deleted** (only reversed or marked inactive).
+> - **Database-enforced ownership chain (Defense-in-Depth):** Every user-owned table chains its ownership back to `portfolios(id, user_id)` or `accounts(id, user_id, portfolio_id)` via **composite foreign keys** so a malformed insert can **never** link User A's account, import, transaction, valuation, corporate-action application, or reconciliation record to User B's portfolio.
+>   - **Foundation table note (`broker_connections`):** Because `broker_connections` is an unchanged Task 2 table without `UNIQUE(id, user_id)`, `accounts.broker_connection_id` and `external_imports.broker_connection_id` enforce same-`user_id` ownership in the service layer **and** via a lightweight `BEFORE INSERT OR UPDATE` ownership-check trigger in Task 3.2 migration `0002_accounting_core` (leaving `broker_connections` DDL completely untouched).
 
 ### 3.1 `portfolios`
-- **Purpose:** Top-level logical container for a user's wealth (e.g., Core Long-Term, Retirement, Crypto).
+- **Purpose:** Top-level logical container for a user's wealth (default: one default portfolio created on onboarding, schema fully multi-portfolio capable).
 - **Columns:**
   - `id` `UUID` PK (default `uuid4`)
   - `user_id` `UUID` NOT NULL FK → `users.id` (`ON DELETE RESTRICT`)
@@ -100,7 +104,12 @@ erDiagram
   - `is_default` `BOOLEAN` NOT NULL DEFAULT `false`
   - `is_active` `BOOLEAN` NOT NULL DEFAULT `true`
   - `created_at`, `updated_at` `TIMESTAMPTZ` NOT NULL
-- **Constraints:** `UNIQUE(user_id, name)`; `CHECK (char_length(base_currency) = 3 AND base_currency = upper(base_currency))`; `CHECK (cost_basis_method IN ('fifo','weighted_average','specific_id'))`; `CHECK (tax_basis_method IN ('fifo','weighted_average','specific_id'))`.
+- **Constraints:**
+  - `UNIQUE(user_id, name)`
+  - **`UNIQUE(id, user_id)`** *(composite ownership anchor referenced by `accounts`, `external_imports`, `portfolio_valuations`, `reconciliation_records`)*
+  - `CHECK (char_length(base_currency) = 3 AND base_currency = upper(base_currency))`
+  - `CHECK (cost_basis_method IN ('fifo','weighted_average','specific_id'))`
+  - `CHECK (tax_basis_method IN ('fifo','weighted_average','specific_id'))`
 - **Indexes:** Partial unique `uq_portfolios_one_default_per_user ON (user_id) WHERE is_default = true`; `ix_portfolios_user_active ON (user_id, is_active)`.
 - **Retention:** Indefinite (deactivate via `is_active = false`).
 
@@ -109,8 +118,8 @@ erDiagram
 - **Columns:**
   - `id` `UUID` PK
   - `user_id` `UUID` NOT NULL FK → `users.id` (`ON DELETE RESTRICT`)
-  - `portfolio_id` `UUID` NOT NULL FK → `portfolios.id` (`ON DELETE RESTRICT`)
-  - `broker_connection_id` `UUID` NULL FK → `broker_connections.id` (`ON DELETE SET NULL`)
+  - `portfolio_id` `UUID` NOT NULL *(linked via composite ownership FK below)*
+  - `broker_connection_id` `UUID` NULL FK → `broker_connections.id` (`ON DELETE SET NULL`) *(same-`user_id` enforced by `trg_accounts_broker_owner` + service check)*
   - `account_type` `VARCHAR(32)` NOT NULL
   - `institution_name` `VARCHAR(100)` NOT NULL (e.g., `Groww`, `CAMS`, `KFintech`, `IBKR`, `CoinDCX`)
   - `label` `VARCHAR(100)` NOT NULL
@@ -120,7 +129,12 @@ erDiagram
   - `is_active` `BOOLEAN` NOT NULL DEFAULT `true`
   - `metadata_json` `JSONB` NOT NULL DEFAULT `'{}'`
   - `created_at`, `updated_at` `TIMESTAMPTZ` NOT NULL
-- **Constraints:** `UNIQUE(portfolio_id, label)`; `CHECK (account_type IN ('demat_equity','mf_folio','global_brokerage','crypto_exchange','crypto_wallet','cash_broker','cash_bank','retirement'))`; `CHECK (char_length(base_currency) = 3 AND base_currency = upper(base_currency))`. Composite `UNIQUE(id, user_id, portfolio_id)` for optional composite FK defense-in-depth!
+- **Constraints:**
+  - **`FOREIGN KEY (portfolio_id, user_id) REFERENCES portfolios(id, user_id) ON DELETE RESTRICT`** *(closes portfolio↔account ownership gap in PostgreSQL!)*
+  - **`UNIQUE(id, user_id, portfolio_id)`** *(composite ownership anchor referenced by `transactions`, `corporate_action_applications`, `dividend_records`, `cash_balances`, `position_snapshots`, `external_imports`, `reconciliation_records`)*
+  - `UNIQUE(portfolio_id, label)`
+  - `CHECK (account_type IN ('demat_equity','mf_folio','global_brokerage','crypto_exchange','crypto_wallet','cash_broker','cash_bank','retirement'))`
+  - `CHECK (char_length(base_currency) = 3 AND base_currency = upper(base_currency))`
 - **Indexes:** `ix_accounts_user_portfolio ON (user_id, portfolio_id, is_active)`.
 - **Retention:** Indefinite.
 
@@ -137,9 +151,9 @@ erDiagram
   - `default_stale_hours` `INTEGER` NOT NULL
   - `default_tax_basis_method` `VARCHAR(24)` NOT NULL DEFAULT `'fifo'`
   - `default_perf_basis_method` `VARCHAR(24)` NOT NULL DEFAULT `'weighted_average'`
-  - `settlement_days` `SMALLINT` NOT NULL DEFAULT `0`
+  - `settlement_days` `SMALLINT` NOT NULL DEFAULT `0` *(e.g., `1` for Indian T+1 equities/ETFs, `0` for cash/crypto)*
   - `created_at`, `updated_at` `TIMESTAMPTZ` NOT NULL
-- **Constraints:** `CHECK (asset_group IN ('equity','mutual_fund','etf','crypto','cash'))`; `CHECK (default_quantity_scale BETWEEN 0 AND 12)`; `CHECK (default_valuation_basis IN ('market_close','nav_eod','spot_24x7','par_value'))`; `CHECK (default_stale_hours > 0)`.
+- **Constraints:** `CHECK (asset_group IN ('equity','mutual_fund','etf','crypto','cash'))`; `CHECK (default_quantity_scale BETWEEN 0 AND 12)`; `CHECK (default_valuation_basis IN ('market_close','nav_eod','spot_24x7','par_value'))`; `CHECK (default_stale_hours > 0)`; `CHECK (settlement_days >= 0)`.
 - **Retention:** Reference data (indefinite; seeded in Task 3.2 migration).
 
 ### 3.4 `financial_instruments`
@@ -184,30 +198,33 @@ erDiagram
 - **Columns:**
   - `id` `UUID` PK
   - `user_id` `UUID` NOT NULL FK → `users.id` (`ON DELETE RESTRICT`)
-  - `portfolio_id` `UUID` NOT NULL FK → `portfolios.id` (`ON DELETE RESTRICT`)
-  - `account_id` `UUID` NOT NULL FK → `accounts.id` (`ON DELETE RESTRICT`)
+  - `portfolio_id` `UUID` NOT NULL *(ownership locked via composite FK below)*
+  - `account_id` `UUID` NOT NULL *(ownership locked via composite FK below)*
   - `txn_type` `VARCHAR(24)` NOT NULL *(16 canonical types — see [`TRANSACTION_TAXONOMY.md`](file:///home/antigravity/sandyddeveloper/RIAAN-Financial-Intelligence/docs/architecture/accounting/TRANSACTION_TAXONOMY.md))*
   - `txn_subtype` `VARCHAR(32)` NULL *(e.g., `sip`, `lump_sum`, `redemption`, `switch_in`, `switch_out`, `idcw_payout`, `idcw_reinvest`, `drip`, `cash_in_lieu`)*
   - `status` `VARCHAR(16)` NOT NULL DEFAULT `'posted'`
   - `trade_date` `DATE` NOT NULL
-  - `settlement_date` `DATE` NULL
+  - `settlement_date` `DATE` NULL *(defaults to `trade_date + asset_categories.settlement_days` on posting; `REVERSAL` inherits original `trade_date` & `settlement_date`!)*
   - `effective_at` `TIMESTAMPTZ` NOT NULL *(exact UTC event timestamp; crypto 24/7 precision, EOD timestamp for MF/equities)*
   - `sequence_no` `BIGINT` NOT NULL *(deterministic intra-day ordering tie-breaker per portfolio)*
   - `currency` `VARCHAR(3)` NOT NULL *(primary transaction currency)*
   - `fx_rate_to_base` `NUMERIC(20,10)` NOT NULL DEFAULT `1` *(1 txn currency = X portfolio base currency)*
   - `base_currency` `VARCHAR(3)` NOT NULL
   - `gross_amount` `NUMERIC(24,6)` NOT NULL DEFAULT `0`
-  - `total_fees` `NUMERIC(24,6)` NOT NULL DEFAULT `0`
-  - `total_taxes` `NUMERIC(24,6)` NOT NULL DEFAULT `0`
+  - `total_fees` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(derived from `transaction_fees` in `currency` — never hand-entered independently!)*
+  - `total_taxes` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(derived from `transaction_fees` in `currency`)*
+  - `total_fees_base` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(exact `SUM(transaction_fees.base_amount WHERE NOT is_tax)`)*
+  - `total_taxes_base` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(exact `SUM(transaction_fees.base_amount WHERE is_tax)`)*
   - `net_amount` `NUMERIC(24,6)` NOT NULL DEFAULT `0`
   - `is_external_cash_flow` `BOOLEAN` NOT NULL DEFAULT `false` *(true ONLY for `DEPOSIT`, `WITHDRAWAL`, external portfolio `TRANSFER_IN`/`TRANSFER_OUT`)*
   - `source_type` `VARCHAR(24)` NOT NULL (`manual`, `groww_csv`, `groww_xlsx`, `cas_cams`, `cas_kfintech`, `cas_nsdl_cdsl`, `generic_csv`, `broker_sync`, `corporate_action`, `system_reversal`, `adjustment`)
-  - `import_id` `UUID` NULL FK → `external_imports.id` (`ON DELETE RESTRICT`)
-  - `import_record_id` `UUID` NULL FK → `import_records.id` (`ON DELETE RESTRICT`)
+  - `import_id` `UUID` NULL *(composite ownership FK below)*
+  - `import_record_id` `UUID` NULL *(composite ownership FK below)*
   - `corporate_action_id` `UUID` NULL FK → `corporate_actions.id` (`ON DELETE RESTRICT`)
+  - `corporate_action_application_id` `UUID` NULL *(composite ownership FK below — links exact per-account application!)*
   - `external_ref_id` `VARCHAR(120)` NULL *(broker order/trade ID — passive historical reference only)*
-  - `correlation_id` `UUID` NULL *(links paired legs like MF `SWITCH_OUT`+`SWITCH_IN`, crypto swap, `ACCOUNT` transfer)*
-  - `reverses_txn_id` `UUID` NULL FK → `transactions.id` (`ON DELETE RESTRICT`)
+  - `correlation_id` `UUID` NULL *(links paired legs like MF `SWITCH_OUT`+`SWITCH_IN`, crypto swap, `ACCOUNT` transfer, or multi-leg CA reversal)*
+  - `reverses_txn_id` `UUID` NULL *(composite ownership FK below)*
   - `is_reversal` `BOOLEAN` NOT NULL DEFAULT `false`
   - `dedup_hash` `VARCHAR(64)` NOT NULL *(SHA-256 deterministic idempotency key)*
   - `notes` `TEXT` NULL *(required for `ADJUSTMENT` and `REVERSAL`)*
@@ -217,16 +234,25 @@ erDiagram
   - `UNIQUE(portfolio_id, dedup_hash)`
   - `UNIQUE(reverses_txn_id)` *(a transaction can be reversed at most once)*
   - `UNIQUE(portfolio_id, trade_date, sequence_no)`
+  - **`UNIQUE(id, user_id, portfolio_id, account_id)`** *(composite ownership anchor referenced by `reverses_txn_id`, `dividend_records`, `corporate_action_applications`)*
+  - **`UNIQUE(id, user_id, portfolio_id)`** *(referenced by `import_records.posted_txn_id`, `reconciliation_records.resolution_txn_id`)*
   - `CHECK (fx_rate_to_base > 0)`
   - `CHECK (status IN ('posted'))` *(committed rows are always posted; reversal is a separate row pointing via `reverses_txn_id`)*
   - `CHECK (txn_type IN ('BUY','SELL','DEPOSIT','WITHDRAWAL','DIVIDEND','INTEREST','FEES','TAX','SPLIT','BONUS','MERGER','REINVESTMENT','TRANSFER_IN','TRANSFER_OUT','ADJUSTMENT','REVERSAL'))`
-  - `CHECK (NOT is_reversal OR (reverses_txn_id IS NOT NULL AND notes IS NOT NULL AND length(btrim(notes)) > 0))`
+  - **Bi-directional reversal invariant:** `CHECK ((txn_type = 'REVERSAL' AND is_reversal = true AND reverses_txn_id IS NOT NULL AND notes IS NOT NULL AND length(btrim(notes)) > 0) OR (txn_type <> 'REVERSAL' AND is_reversal = false AND reverses_txn_id IS NULL))`
   - `CHECK (txn_type != 'ADJUSTMENT' OR (notes IS NOT NULL AND length(btrim(notes)) > 0))`
-  - `CHECK (gross_amount >= 0 AND total_fees >= 0 AND total_taxes >= 0)`
+  - `CHECK (import_record_id IS NULL OR import_id IS NOT NULL)`
+  - `CHECK (corporate_action_application_id IS NULL OR corporate_action_id IS NOT NULL)`
+  - `CHECK (gross_amount >= 0 AND total_fees >= 0 AND total_taxes >= 0 AND total_fees_base >= 0 AND total_taxes_base >= 0)`
   - `CHECK (settlement_date IS NULL OR settlement_date >= trade_date)`
-  - **Composite FK:** `(account_id, user_id, portfolio_id)` → `accounts(id, user_id, portfolio_id)` prevents cross-user/cross-portfolio mismatch!
-- **DB Trigger:** `trg_transactions_immutable` (`BEFORE UPDATE OR DELETE`) rejects all mutation and deletion unconditionally.
-- **Indexes:** `ix_transactions_portfolio_date ON (portfolio_id, trade_date, sequence_no)`; `ix_transactions_account_date ON (account_id, trade_date)`; `ix_transactions_user_type ON (user_id, txn_type, trade_date)`; `ix_transactions_correlation ON (correlation_id) WHERE correlation_id IS NOT NULL`; `ix_transactions_import ON (import_id) WHERE import_id IS NOT NULL`.
+  - **Composite ownership FKs:**
+    - `(account_id, user_id, portfolio_id)` → `accounts(id, user_id, portfolio_id)` (`ON DELETE RESTRICT`)
+    - `(import_id, user_id, portfolio_id)` → `external_imports(id, user_id, portfolio_id)` (`ON DELETE RESTRICT`, PG `MATCH SIMPLE` skips when `import_id IS NULL`)
+    - `(import_record_id, import_id, user_id, portfolio_id)` → `import_records(id, import_id, user_id, portfolio_id)` (`ON DELETE RESTRICT`)
+    - `(corporate_action_application_id, corporate_action_id, user_id, portfolio_id, account_id)` → `corporate_action_applications(id, corporate_action_id, user_id, portfolio_id, account_id)` (`ON DELETE RESTRICT`)
+    - `(reverses_txn_id, user_id, portfolio_id, account_id)` → `transactions(id, user_id, portfolio_id, account_id)` (`ON DELETE RESTRICT`)
+- **DB Trigger:** `trg_transactions_immutable` (`BEFORE UPDATE OR DELETE`) rejects all mutation and deletion unconditionally. *(Service layer also rejects reversing a row whose `txn_type = 'REVERSAL'`.)*
+- **Indexes:** `ix_transactions_portfolio_date ON (portfolio_id, trade_date, sequence_no)`; `ix_transactions_account_date ON (account_id, trade_date)`; `ix_transactions_account_settle ON (account_id, settlement_date)`; `ix_transactions_user_type ON (user_id, txn_type, trade_date)`; `ix_transactions_correlation ON (correlation_id) WHERE correlation_id IS NOT NULL`; `ix_transactions_import ON (import_id) WHERE import_id IS NOT NULL`; `ix_transactions_ca_app ON (corporate_action_application_id) WHERE corporate_action_application_id IS NOT NULL`.
 - **Retention:** **Indefinite (permanent immutable ledger).**
 
 ### 3.7 `transaction_entries`
@@ -249,14 +275,15 @@ erDiagram
   - `created_at` `TIMESTAMPTZ` NOT NULL *(immutable)*
 - **Constraints:**
   - `UNIQUE(transaction_id, line_no)`
+  - **`UNIQUE(id, transaction_id)`** *(referenced by `transaction_fees.journal_entry_id` composite FK so fees cannot point to another transaction's entry!)*
   - `CHECK (direction IN ('DEBIT','CREDIT'))`
   - `CHECK (amount >= 0 AND base_amount >= 0 AND quantity >= 0)`
   - `CHECK (fx_rate_to_base > 0)`
   - `CHECK (line_no >= 1)`
   - `CHECK (entry_account_type != 'ASSET_POSITION' OR instrument_id IS NOT NULL)`
-- **DB Trigger:**
+- **DB Triggers:**
   1. `trg_transaction_entries_immutable` (`BEFORE UPDATE OR DELETE`) rejects mutation/deletion.
-  2. **Deferred Constraint Trigger** (`CONSTRAINT TRIGGER ... DEFERRABLE INITIALLY DEFERRED` after `INSERT` on `transaction_entries` / `transactions`): verifies `COUNT(*) >= 2` and for every `currency` within the transaction, `SUM(CASE WHEN direction='DEBIT' THEN amount ELSE -amount END) = 0`, AND in `base_currency` `SUM(CASE WHEN direction='DEBIT' THEN base_amount ELSE -base_amount END) = 0`. *(Exception: pure non-monetary `SPLIT`/`BONUS` unit-only memo entries must still balance value = `0.00`.)*
+  2. **Deferred Balance Constraint Trigger** (`CONSTRAINT TRIGGER trg_txn_entries_balanced DEFERRABLE INITIALLY DEFERRED` after `INSERT` on `transaction_entries` AND `transactions`): verifies `COUNT(*) >= 2`, for every `currency` within the transaction `SUM(CASE WHEN direction='DEBIT' THEN amount ELSE -amount END) = 0`, AND in `base_currency` `SUM(CASE WHEN direction='DEBIT' THEN base_amount ELSE -base_amount END) = 0`. *(Exception: pure non-monetary `SPLIT`/`BONUS` unit-only memo entries must still balance value = `0.000000`.)*
 - **Indexes:** `ix_txn_entries_txn ON (transaction_id)`; `ix_txn_entries_instrument ON (instrument_id, created_at) WHERE instrument_id IS NOT NULL`; `ix_txn_entries_account_type ON (entry_account_type)`.
 - **Retention:** **Indefinite.**
 
@@ -265,25 +292,35 @@ erDiagram
 - **Columns:**
   - `id` `UUID` PK
   - `transaction_id` `UUID` NOT NULL FK → `transactions.id` (`ON DELETE RESTRICT`)
+  - `journal_entry_id` `UUID` NOT NULL *(mandatory composite FK below — guarantees zero orphan unbooked fees!)*
+  - `reverses_fee_id` `UUID` NULL *(composite FK below — populated only on `REVERSAL` fee mirror rows)*
   - `fee_type` `VARCHAR(32)` NOT NULL (`BROKERAGE`, `STT`, `EXCHANGE_TXN_FEE`, `SEBI_FEE`, `STAMP_DUTY`, `GST`, `DP_CHARGE`, `EXIT_LOAD`, `NETWORK_GAS_FEE`, `TDS`, `FOREIGN_WITHHOLDING_TAX`, `SECURITIES_TAX`, `CLEARING_FEE`, `FX_SPREAD`, `OTHER_FEE`, `OTHER_TAX`)
   - `is_tax` `BOOLEAN` NOT NULL DEFAULT `false`
-  - `capitalized_in_cost` `BOOLEAN` NOT NULL DEFAULT `false` *(policy flag indicating whether included in acquisition cost basis — varies by asset/tax rule)*
+  - `capitalized_in_cost` `BOOLEAN` NOT NULL DEFAULT `false` *(policy flag: when `true`, fee slice is embedded in `ASSET_POSITION` debit rather than `EXPENSE_FEE`/`EXPENSE_TAX` — never double-counted!)*
   - `amount` `NUMERIC(24,6)` NOT NULL
   - `currency` `VARCHAR(3)` NOT NULL
   - `fx_rate_to_base` `NUMERIC(20,10)` NOT NULL DEFAULT `1`
-  - `base_amount` `NUMERIC(24,6)` NOT NULL
+  - `base_amount` `NUMERIC(24,6)` NOT NULL *(must equal `ROUND_HALF_EVEN(amount * fx_rate_to_base, 6)`)*
   - `base_currency` `VARCHAR(3)` NOT NULL
   - `fee_instrument_id` `UUID` NULL FK → `financial_instruments.id` *(optional: crypto asset paid as gas fee)*
-  - `fee_instrument_qty` `NUMERIC(28,12)` NULL
+  - `fee_instrument_qty` `NUMERIC(28,12)` NULL *(required iff `fee_instrument_id IS NOT NULL`)*
   - `notes` `VARCHAR(255)` NULL
   - `created_at` `TIMESTAMPTZ` NOT NULL *(immutable)*
-- **Constraints:** `CHECK (amount >= 0 AND base_amount >= 0 AND fx_rate_to_base > 0)`; `CHECK (fee_instrument_qty IS NULL OR fee_instrument_qty >= 0)`.
-- **DB Trigger:** `trg_transaction_fees_immutable` (`BEFORE UPDATE OR DELETE`).
-- **Indexes:** `ix_txn_fees_txn ON (transaction_id)`; `ix_txn_fees_type ON (fee_type, is_tax)`.
+- **Constraints:**
+  - **`UNIQUE(id, transaction_id)`** *(optional anchor for `reverses_fee_id`)*
+  - **`FOREIGN KEY (journal_entry_id, transaction_id) REFERENCES transaction_entries(id, transaction_id) ON DELETE RESTRICT`** *(prevents linking a fee to another transaction's entry!)*
+  - `UNIQUE(reverses_fee_id)` *(a fee row can be mirrored in a reversal at most once)*
+  - `FOREIGN KEY (reverses_fee_id) REFERENCES transaction_fees(id) ON DELETE RESTRICT`
+  - `CHECK (amount >= 0 AND base_amount >= 0 AND fx_rate_to_base > 0)`
+  - `CHECK ((fee_instrument_id IS NULL AND fee_instrument_qty IS NULL) OR (fee_instrument_id IS NOT NULL AND fee_instrument_qty > 0))`
+- **DB Triggers:**
+  1. `trg_transaction_fees_immutable` (`BEFORE UPDATE OR DELETE`).
+  2. **Deferred Fee-Journal Reconciliation Trigger** (`CONSTRAINT TRIGGER trg_txn_fees_reconcile DEFERRABLE INITIALLY DEFERRED`): asserts at `COMMIT` that (a) uncapitalized `EXPENSE_FEE` / `EXPENSE_TAX` sums match `transaction_fees` per currency & in `base_currency`, (b) `transactions.total_fees_base` / `total_taxes_base` equal exact `transaction_fees` base sums, and (c) capitalized fees do not exceed their linked `ASSET_POSITION` entry amount. *(Full rules & crypto gas example in [`TRANSACTION_TAXONOMY.md`](file:///home/antigravity/sandyddeveloper/RIAAN-Financial-Intelligence/docs/architecture/accounting/TRANSACTION_TAXONOMY.md) §2.10.)*
+- **Indexes:** `ix_txn_fees_txn ON (transaction_id)`; `ix_txn_fees_entry ON (journal_entry_id)`; `ix_txn_fees_type ON (fee_type, is_tax)`.
 - **Retention:** **Indefinite.**
 
-### 3.9 `corporate_actions`
-- **Purpose:** Canonical record of issuer corporate actions affecting holdings, quantities, cost basis, or identifiers.
+### 3.9 `corporate_actions` *(Global Issuer/Instrument Event Catalog)*
+- **Purpose:** Canonical record of a **global** issuer corporate action affecting an instrument. Does **NOT** track per-account posting state (delegated to `corporate_action_applications` in §3.10!).
 - **Columns:**
   - `id` `UUID` PK
   - `instrument_id` `UUID` NOT NULL FK → `financial_instruments.id` (`ON DELETE RESTRICT`)
@@ -304,24 +341,69 @@ erDiagram
   - `source_type` `VARCHAR(24)` NOT NULL (`provider_feed`, `exchange_filing`, `manual`, `cas_inferred`)
   - `provider_id` `UUID` NULL FK → `data_providers.id` (`ON DELETE SET NULL`)
   - `external_event_key` `VARCHAR(120)` NOT NULL *(idempotency key)*
-  - `status` `VARCHAR(20)` NOT NULL DEFAULT `'pending'` (`pending`, `applied`, `reversed`, `ignored`)
+  - `event_status` `VARCHAR(20)` NOT NULL DEFAULT `'announced'` (`announced`, `verified`, `cancelled`, `superseded`) *(market-event lifecycle ONLY!)*
   - `notes` `TEXT` NULL
   - `metadata_json` `JSONB` NOT NULL DEFAULT `'{}'`
   - `created_at`, `updated_at` `TIMESTAMPTZ` NOT NULL
-- **Constraints:** `UNIQUE(instrument_id, action_type, ex_date, external_event_key)`; `CHECK (ratio_numerator IS NULL OR ratio_numerator > 0)`; `CHECK (ratio_denominator IS NULL OR ratio_denominator > 0)`; `CHECK (cost_allocation_ratio IS NULL OR (cost_allocation_ratio >= 0 AND cost_allocation_ratio <= 1))`.
-- **Indexes:** `ix_corp_actions_instrument_ex ON (instrument_id, ex_date)`; `ix_corp_actions_status ON (status, ex_date)`.
+- **Constraints:** `UNIQUE(instrument_id, action_type, ex_date, external_event_key)`; `CHECK (event_status IN ('announced','verified','cancelled','superseded'))`; `CHECK (ratio_numerator IS NULL OR ratio_numerator > 0)`; `CHECK (ratio_denominator IS NULL OR ratio_denominator > 0)`; `CHECK (cost_allocation_ratio IS NULL OR (cost_allocation_ratio >= 0 AND cost_allocation_ratio <= 1))`.
+- **Indexes:** `ix_corp_actions_instrument_ex ON (instrument_id, ex_date)`; `ix_corp_actions_event_status ON (event_status, ex_date)`.
 - **Retention:** Indefinite.
 
-### 3.10 `dividend_records`
+### 3.10 `corporate_action_applications` *(Added in Rev 2 — Per-Account Execution Tracking)*
+- **Purpose:** Tracks application, preview/approval, duplicate-detection result, retry state, generated transactions (via FK from `transactions.corporate_action_application_id`), and reversal state of a global `corporate_actions` event **independently per `(user_id, portfolio_id, account_id)`**.
+- **Columns:**
+  - `id` `UUID` PK
+  - `corporate_action_id` `UUID` NOT NULL FK → `corporate_actions.id` (`ON DELETE RESTRICT`)
+  - `user_id` `UUID` NOT NULL FK → `users.id` (`ON DELETE RESTRICT`)
+  - `portfolio_id` `UUID` NOT NULL *(composite ownership FK below)*
+  - `account_id` `UUID` NOT NULL *(composite ownership FK below)*
+  - `application_seq` `INTEGER` NOT NULL DEFAULT `1` *(increments on re-application after `REVERSED`/`FAILED`)*
+  - `idempotency_key` `VARCHAR(64)` NOT NULL UNIQUE *(SHA-256 of `corporate_action_id|account_id|application_seq`)*
+  - `application_status` `VARCHAR(24)` NOT NULL DEFAULT `'PENDING'` (`PENDING`, `PREVIEWED`, `APPROVED`, `APPLIED`, `SKIPPED_DUPLICATE`, `SKIPPED_INELIGIBLE`, `FAILED`, `REVERSED`)
+  - `eligible_quantity` `NUMERIC(28,12)` NULL
+  - `calculated_new_qty` `NUMERIC(28,12)` NULL
+  - `fractional_qty_residual` `NUMERIC(28,12)` NULL
+  - `cash_in_lieu_expected` `NUMERIC(24,6)` NULL
+  - `duplicate_check_status` `VARCHAR(24)` NOT NULL DEFAULT `'NOT_CHECKED'` (`NOT_CHECKED`, `NO_MATCH`, `MATCHED_EXTERNAL_TXN`, `AMBIGUOUS_REVIEW`)
+  - `matched_external_txn_id` `UUID` NULL *(composite ownership FK below)*
+  - `preview_snapshot_json` `JSONB` NULL *(frozen dry-run preview shown to user)*
+  - `preview_sha256` `VARCHAR(64)` NULL *(approval verifies preview hash still matches before posting)*
+  - `approved_by_user_id` `UUID` NULL FK → `users.id` (`ON DELETE RESTRICT`)
+  - `approved_at` `TIMESTAMPTZ` NULL
+  - `applied_at` `TIMESTAMPTZ` NULL
+  - `attempt_count` `INTEGER` NOT NULL DEFAULT `0`
+  - `last_error_summary` `TEXT` NULL *(redacted — zero PAN/raw amounts!)*
+  - `reversal_correlation_id` `UUID` NULL *(links all `REVERSAL` txns if multi-leg merger/DRIP reversed)*
+  - `reversal_txn_id` `UUID` NULL *(primary reversal txn reference, composite ownership FK below)*
+  - `reversed_at` `TIMESTAMPTZ` NULL
+  - `created_at`, `updated_at` `TIMESTAMPTZ` NOT NULL
+- **Constraints:**
+  - `UNIQUE(corporate_action_id, account_id, application_seq)`
+  - **`UNIQUE(id, corporate_action_id, user_id, portfolio_id, account_id)`** *(referenced by `transactions.corporate_action_application_id` composite FK!)*
+  - **`FOREIGN KEY (account_id, user_id, portfolio_id) REFERENCES accounts(id, user_id, portfolio_id) ON DELETE RESTRICT`** *(prevents cross-user/cross-portfolio CA application!)*
+  - `FOREIGN KEY (matched_external_txn_id, user_id, portfolio_id, account_id) REFERENCES transactions(id, user_id, portfolio_id, account_id) ON DELETE RESTRICT`
+  - `FOREIGN KEY (reversal_txn_id, user_id, portfolio_id, account_id) REFERENCES transactions(id, user_id, portfolio_id, account_id) ON DELETE RESTRICT`
+  - `CHECK (application_seq >= 1 AND attempt_count >= 0)`
+  - `CHECK (application_status IN ('PENDING','PREVIEWED','APPROVED','APPLIED','SKIPPED_DUPLICATE','SKIPPED_INELIGIBLE','FAILED','REVERSED'))`
+  - `CHECK (duplicate_check_status IN ('NOT_CHECKED','NO_MATCH','MATCHED_EXTERNAL_TXN','AMBIGUOUS_REVIEW'))`
+  - `CHECK (application_status <> 'APPLIED' OR applied_at IS NOT NULL)`
+  - `CHECK (application_status <> 'REVERSED' OR reversed_at IS NOT NULL)`
+  - `CHECK (duplicate_check_status <> 'MATCHED_EXTERNAL_TXN' OR matched_external_txn_id IS NOT NULL)`
+- **Indexes:**
+  - **Partial unique index:** `uq_ca_app_one_active ON (corporate_action_id, account_id) WHERE application_status NOT IN ('REVERSED', 'FAILED')` *(at most one active/applied/skipped-dup record per event+account while permitting clean retries or reverse+reapply!)*
+  - `ix_ca_app_user_status ON (user_id, portfolio_id, application_status)`.
+- **Retention:** Indefinite.
+
+### 3.11 `dividend_records`
 - **Purpose:** Structured record of cash dividends, Indian MF IDCW payouts/reinvestments, and global dividend tax withholding for income reporting & yield analytics.
 - **Columns:**
   - `id` `UUID` PK
   - `user_id` `UUID` NOT NULL FK → `users.id` (`ON DELETE RESTRICT`)
-  - `portfolio_id` `UUID` NOT NULL FK → `portfolios.id` (`ON DELETE RESTRICT`)
-  - `account_id` `UUID` NOT NULL FK → `accounts.id` (`ON DELETE RESTRICT`)
+  - `portfolio_id` `UUID` NOT NULL *(composite ownership FK below)*
+  - `account_id` `UUID` NOT NULL *(composite ownership FK below)*
   - `instrument_id` `UUID` NOT NULL FK → `financial_instruments.id` (`ON DELETE RESTRICT`)
   - `corporate_action_id` `UUID` NULL FK → `corporate_actions.id` (`ON DELETE SET NULL`)
-  - `transaction_id` `UUID` NOT NULL UNIQUE FK → `transactions.id` (`ON DELETE RESTRICT`)
+  - `transaction_id` `UUID` NOT NULL UNIQUE *(composite ownership FK below)*
   - `dividend_type` `VARCHAR(24)` NOT NULL (`CASH_DIVIDEND`, `INTERIM`, `FINAL`, `SPECIAL`, `IDCW_PAYOUT`, `IDCW_REINVEST`, `DRIP`, `INTEREST_DIST`)
   - `ex_date` `DATE` NULL
   - `record_date` `DATE` NULL
@@ -338,42 +420,60 @@ erDiagram
   - `reinvested_units` `NUMERIC(28,12)` NULL
   - `reinvested_nav` `NUMERIC(24,10)` NULL
   - `created_at` `TIMESTAMPTZ` NOT NULL *(immutable)*
-- **Constraints:** `CHECK (gross_amount >= 0 AND tax_withheld >= 0 AND net_amount >= 0 AND net_amount = gross_amount - tax_withheld)`; `CHECK (fx_rate_to_base > 0)`.
+- **Constraints:**
+  - **`FOREIGN KEY (account_id, user_id, portfolio_id) REFERENCES accounts(id, user_id, portfolio_id) ON DELETE RESTRICT`**
+  - **`FOREIGN KEY (transaction_id, user_id, portfolio_id, account_id) REFERENCES transactions(id, user_id, portfolio_id, account_id) ON DELETE RESTRICT`**
+  - `CHECK (gross_amount >= 0 AND tax_withheld >= 0 AND net_amount >= 0 AND net_amount = gross_amount - tax_withheld)`
+  - `CHECK (fx_rate_to_base > 0)`
 - **Indexes:** `ix_dividend_records_portfolio_pay ON (portfolio_id, pay_date)`; `ix_dividend_records_instrument ON (instrument_id, pay_date)`.
 - **Retention:** Indefinite.
 
-### 3.11 `cash_balances`
-- **Purpose:** Fast, rebuildable per-account, per-currency cash balance projection derived deterministically from `transaction_entries` (`entry_account_type = 'CASH'`).
+### 3.12 `cash_balances`
+- **Purpose:** Fast, rebuildable per-account, per-currency cash balance projection derived deterministically from `transaction_entries` (`entry_account_type = 'CASH'`) using `transactions.trade_date` and `COALESCE(transactions.settlement_date, transactions.trade_date)`.
 - **Columns:**
   - `id` `UUID` PK
   - `user_id` `UUID` NOT NULL FK → `users.id` (`ON DELETE RESTRICT`)
-  - `portfolio_id` `UUID` NOT NULL FK → `portfolios.id` (`ON DELETE RESTRICT`)
-  - `account_id` `UUID` NOT NULL FK → `accounts.id` (`ON DELETE RESTRICT`)
+  - `portfolio_id` `UUID` NOT NULL *(composite ownership FK below)*
+  - `account_id` `UUID` NOT NULL *(composite ownership FK below)*
   - `currency` `VARCHAR(3)` NOT NULL
-  - `available_balance` `NUMERIC(24,6)` NOT NULL DEFAULT `0`
-  - `unsettled_balance` `NUMERIC(24,6)` NOT NULL DEFAULT `0`
+  - `trade_date_balance` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(all `CASH` entries with `trade_date <= as_of_date`)*
+  - `settled_balance` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(all `CASH` entries with effective `settlement_date <= as_of_date`)*
+  - `unsettled_receivable` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(pending `DEBIT CASH` where `trade_date <= as_of_date < settlement_date`)*
+  - `unsettled_payable` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(pending `CREDIT CASH` where `trade_date <= as_of_date < settlement_date`)*
+  - `unsettled_balance` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(`unsettled_receivable - unsettled_payable`)*
+  - `available_balance` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(`settled_balance - unsettled_payable` — conservative buying power)*
+  - `negative_cash_status` `VARCHAR(32)` NOT NULL DEFAULT `'OK'` (`OK`, `NEGATIVE_SETTLED_UNSETTLED_TIMING`, `NEGATIVE_CASH_OUT_OF_ORDER`)
   - `as_of_date` `DATE` NOT NULL
-  - `last_txn_id` `UUID` NULL FK → `transactions.id` (`ON DELETE SET NULL`)
+  - `last_txn_id` `UUID` NULL *(composite ownership FK below)*
   - `recomputed_at` `TIMESTAMPTZ` NOT NULL
-- **Constraints:** `UNIQUE(account_id, currency)`; `CHECK (char_length(currency) = 3 AND currency = upper(currency))`.
-  - *Note:* No hard `>= 0` DB check by default because imported broker statements occasionally arrive with out-of-order cash timing (e.g., buy imported before deposit); negative cash triggers a **reconciliation warning**, not silent failure, unless user enables strict cash-overdraft mode per account.
+- **Constraints:**
+  - **`FOREIGN KEY (account_id, user_id, portfolio_id) REFERENCES accounts(id, user_id, portfolio_id) ON DELETE RESTRICT`**
+  - `FOREIGN KEY (last_txn_id, user_id, portfolio_id, account_id) REFERENCES transactions(id, user_id, portfolio_id, account_id) ON DELETE RESTRICT`
+  - `UNIQUE(account_id, currency)`
+  - `CHECK (char_length(currency) = 3 AND currency = upper(currency))`
+  - `CHECK (unsettled_receivable >= 0 AND unsettled_payable >= 0)`
+  - `CHECK (unsettled_balance = unsettled_receivable - unsettled_payable)`
+  - `CHECK (trade_date_balance = settled_balance + unsettled_balance)`
+  - `CHECK (available_balance = settled_balance - unsettled_payable)`
+  - `CHECK (negative_cash_status IN ('OK','NEGATIVE_SETTLED_UNSETTLED_TIMING','NEGATIVE_CASH_OUT_OF_ORDER'))`
+  - *Approved Policy:* No hard `>= 0` DB check — negative cash during out-of-order imports is allowed with explicit `negative_cash_status` warning and surfaced in `reconciliation_records`.
 - **Indexes:** `ix_cash_balances_portfolio ON (portfolio_id, currency)`.
 - **Retention:** Rebuildable projection (current state; historical curves stored in `portfolio_valuations`).
 
-### 3.12 `position_snapshots`
-- **Purpose:** Dated, rebuildable holding projection per `(portfolio_id, account_id, instrument_id, as_of_date)` with cost basis, market valuation, unrealized P&L, and provenance.
+### 3.13 `position_snapshots`
+- **Purpose:** Dated, rebuildable holding projection per `(portfolio_id, account_id, instrument_id, as_of_date)` recognized on **`trade_date`** with cost basis, market valuation, unrealized P&L, and provenance.
 - **Columns:**
   - `id` `UUID` PK
   - `user_id` `UUID` NOT NULL FK → `users.id` (`ON DELETE RESTRICT`)
-  - `portfolio_id` `UUID` NOT NULL FK → `portfolios.id` (`ON DELETE RESTRICT`)
-  - `account_id` `UUID` NOT NULL FK → `accounts.id` (`ON DELETE RESTRICT`)
+  - `portfolio_id` `UUID` NOT NULL *(composite ownership FK below)*
+  - `account_id` `UUID` NOT NULL *(composite ownership FK below)*
   - `instrument_id` `UUID` NOT NULL FK → `financial_instruments.id` (`ON DELETE RESTRICT`)
   - `as_of_date` `DATE` NOT NULL
   - `is_latest` `BOOLEAN` NOT NULL DEFAULT `false`
   - `quantity` `NUMERIC(28,12)` NOT NULL
-  - `avg_cost_native` `NUMERIC(24,10)` NOT NULL DEFAULT `0`
-  - `avg_cost_base` `NUMERIC(24,10)` NOT NULL DEFAULT `0`
-  - `cost_basis_native` `NUMERIC(24,6)` NOT NULL DEFAULT `0`
+  - `avg_cost_native` `NUMERIC(24,10)` NOT NULL DEFAULT `0` *(display-derived: `cost_basis_native / quantity`)*
+  - `avg_cost_base` `NUMERIC(24,10)` NOT NULL DEFAULT `0` *(display-derived: `cost_basis_base / quantity`)*
+  - `cost_basis_native` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(authoritative remaining carrying cost)*
   - `cost_basis_base` `NUMERIC(24,6)` NOT NULL DEFAULT `0`
   - `native_currency` `VARCHAR(3)` NOT NULL
   - `base_currency` `VARCHAR(3)` NOT NULL
@@ -392,11 +492,16 @@ erDiagram
   - `freshness_status` `VARCHAR(16)` NOT NULL (`FRESH`, `DELAYED`, `STALE`, `MISSING`)
   - `valuation_status` `VARCHAR(16)` NOT NULL (`COMPLETE`, `ESTIMATED`, `INCOMPLETE`)
   - `recomputed_at` `TIMESTAMPTZ` NOT NULL
-- **Constraints:** `UNIQUE(portfolio_id, account_id, instrument_id, as_of_date)`; `CHECK (quantity >= 0)` *(for non-short instruments; enforced in service layer using `financial_instruments.allows_short`)*; `CHECK (freshness_status IN ('FRESH','DELAYED','STALE','MISSING'))`; `CHECK (valuation_status IN ('COMPLETE','ESTIMATED','INCOMPLETE'))`.
+- **Constraints:**
+  - **`FOREIGN KEY (account_id, user_id, portfolio_id) REFERENCES accounts(id, user_id, portfolio_id) ON DELETE RESTRICT`**
+  - `UNIQUE(portfolio_id, account_id, instrument_id, as_of_date)`
+  - `CHECK (quantity >= 0)` *(for non-short instruments; enforced in service layer using `financial_instruments.allows_short`)*
+  - `CHECK (freshness_status IN ('FRESH','DELAYED','STALE','MISSING'))`
+  - `CHECK (valuation_status IN ('COMPLETE','ESTIMATED','INCOMPLETE'))`
 - **Indexes:** `ix_pos_snap_latest ON (portfolio_id, is_latest) WHERE is_latest = true`; `ix_pos_snap_user_date ON (user_id, as_of_date)`.
-- **Retention:** Latest snapshot always kept; historical daily snapshots kept indefinitely (compact: ~30–100 rows/day for typical personal portfolio).
+- **Retention:** Latest snapshot always kept; historical daily snapshots kept indefinitely.
 
-### 3.13 `price_history`
+### 3.14 `price_history`
 - **Purpose:** Historical and latest market prices, Indian/global mutual fund NAVs, and crypto spot prices with explicit source attribution and adjustment metadata.
 - **Columns:**
   - `id` `BIGSERIAL` PK
@@ -421,11 +526,11 @@ erDiagram
 - **Indexes:** `ix_price_history_latest ON (instrument_id, is_adjusted, is_latest) WHERE is_latest = true`; `ix_price_history_inst_date ON (instrument_id, price_date DESC, price_type)`.
 - **Retention:** Indefinite for `1D`/`NAV`/`MANUAL` rows in held instruments; optional pruning/Parquet archive for intraday `1H`/`SPOT` rows > 90 days.
 
-### 3.14 `currency_exchange_rates`
-- **Purpose:** Dated FX conversion rates between ISO-4217 currencies (and explicit crypto-fiat/stablecoin rates stored via ticker code convention in separate quote lookup or 3–5 char extension — note below).
+### 3.15 `currency_exchange_rates`
+- **Purpose:** Dated FX conversion rates between ISO-4217 currencies and explicit stablecoin/crypto quote tickers (never pretending `USDT = USD`).
 - **Columns:**
   - `id` `BIGSERIAL` PK
-  - `base_currency` `VARCHAR(10)` NOT NULL *(supports `USD`, `INR`, `EUR`, and stablecoins like `USDT` without pretending `USDT = USD`)*
+  - `base_currency` `VARCHAR(10)` NOT NULL
   - `quote_currency` `VARCHAR(10)` NOT NULL
   - `rate` `NUMERIC(20,10)` NOT NULL *(`1 base_currency = rate quote_currency`)*
   - `rate_date` `DATE` NOT NULL
@@ -438,17 +543,17 @@ erDiagram
 - **Indexes:** `ix_fx_rates_pair_date ON (base_currency, quote_currency, rate_date DESC)`; `ix_fx_rates_latest ON (base_currency, quote_currency) WHERE is_latest = true`.
 - **Retention:** Indefinite.
 
-### 3.15 `portfolio_valuations`
+### 3.16 `portfolio_valuations`
 - **Purpose:** Dated portfolio-level summary combining all valued positions, cash balances, external cash flows, P&L, allocation breakdown, return metrics, and explicit data-completeness flags.
 - **Columns:**
   - `id` `UUID` PK
   - `user_id` `UUID` NOT NULL FK → `users.id` (`ON DELETE RESTRICT`)
-  - `portfolio_id` `UUID` NOT NULL FK → `portfolios.id` (`ON DELETE RESTRICT`)
+  - `portfolio_id` `UUID` NOT NULL *(composite ownership FK below)*
   - `valuation_date` `DATE` NOT NULL
   - `base_currency` `VARCHAR(3)` NOT NULL
-  - `total_market_value` `NUMERIC(24,6)` NULL *(NULL if any material position lacks a price and policy forbids partial sum as authoritative)*
+  - `total_market_value` `NUMERIC(24,6)` NULL *(NULL if any material position lacks a price)*
   - `valued_market_value` `NUMERIC(24,6)` NOT NULL *(sum of positions with available prices)*
-  - `cash_value` `NUMERIC(24,6)` NOT NULL DEFAULT `0`
+  - `cash_value` `NUMERIC(24,6)` NOT NULL DEFAULT `0` *(trade-date cash converted to base currency)*
   - `total_invested_net` `NUMERIC(24,6)` NOT NULL *(cumulative external deposits minus withdrawals)*
   - `total_cost_basis` `NUMERIC(24,6)` NOT NULL
   - `unrealized_pnl` `NUMERIC(24,6)` NULL
@@ -464,28 +569,32 @@ erDiagram
   - `missing_price_count` `INTEGER` NOT NULL DEFAULT `0`
   - `stale_price_count` `INTEGER` NOT NULL DEFAULT `0`
   - `missing_fx_count` `INTEGER` NOT NULL DEFAULT `0`
-  - `allocation_json` `JSONB` NOT NULL DEFAULT `'{}'` *(breakdown by asset class, currency, sector — values stored as decimal strings)*
-  - `warnings_json` `JSONB` NOT NULL DEFAULT `'[]'` *(structured stale/missing price warnings propagated to UI & future AI)*
+  - `allocation_json` `JSONB` NOT NULL DEFAULT `'{}'` *(values stored as decimal strings)*
+  - `warnings_json` `JSONB` NOT NULL DEFAULT `'[]'` *(structured stale/missing price & negative-cash warnings)*
   - `computed_at` `TIMESTAMPTZ` NOT NULL
-- **Constraints:** `UNIQUE(portfolio_id, valuation_date)`; `CHECK (completeness_status IN ('COMPLETE','ESTIMATED','INCOMPLETE'))`; `CHECK (missing_price_count >= 0 AND stale_price_count >= 0 AND missing_fx_count >= 0)`.
+- **Constraints:**
+  - **`FOREIGN KEY (portfolio_id, user_id) REFERENCES portfolios(id, user_id) ON DELETE RESTRICT`**
+  - `UNIQUE(portfolio_id, valuation_date)`
+  - `CHECK (completeness_status IN ('COMPLETE','ESTIMATED','INCOMPLETE'))`
+  - `CHECK (missing_price_count >= 0 AND stale_price_count >= 0 AND missing_fx_count >= 0)`
 - **Indexes:** `ix_portfolio_valuations_date ON (user_id, portfolio_id, valuation_date DESC)`.
 - **Retention:** Indefinite.
 
-### 3.16 `external_imports`
+### 3.17 `external_imports`
 - **Purpose:** Batch-level record of every uploaded or fetched external file/feed (Groww CSV/XLSX, CAMS/KFintech/NSDL/CDSL CAS PDF, generic CSV/Excel, future read-only broker API sync).
 - **Columns:**
   - `id` `UUID` PK
   - `user_id` `UUID` NOT NULL FK → `users.id` (`ON DELETE RESTRICT`)
-  - `portfolio_id` `UUID` NOT NULL FK → `portfolios.id` (`ON DELETE RESTRICT`)
-  - `account_id` `UUID` NULL FK → `accounts.id` (`ON DELETE SET NULL`)
-  - `broker_connection_id` `UUID` NULL FK → `broker_connections.id` (`ON DELETE SET NULL`)
+  - `portfolio_id` `UUID` NOT NULL *(composite ownership FK below)*
+  - `account_id` `UUID` NULL *(optional composite ownership FK below)*
+  - `broker_connection_id` `UUID` NULL FK → `broker_connections.id` (`ON DELETE SET NULL`) *(same-`user_id` enforced by `trg_external_imports_broker_owner` + service check)*
   - `provider_id` `UUID` NULL FK → `data_providers.id` (`ON DELETE SET NULL`)
   - `source_type` `VARCHAR(24)` NOT NULL (`groww_csv`, `groww_xlsx`, `groww_pdf`, `cas_cams`, `cas_kfintech`, `cas_nsdl_cdsl`, `generic_csv`, `generic_xlsx`, `broker_sync`, `manual_nav`)
-  - `original_filename` `VARCHAR(255)` NULL *(sanitized basename only — no path traversal)*
+  - `original_filename` `VARCHAR(255)` NULL *(sanitized basename only)*
   - `file_sha256` `VARCHAR(64)` NOT NULL
   - `file_size_bytes` `BIGINT` NOT NULL
   - `mime_type` `VARCHAR(100)` NULL
-  - `vault_path_encrypted` `TEXT` NULL *(encrypted pointer to Fernet-encrypted blob in local vault)*
+  - `vault_path_encrypted` `TEXT` NULL *(encrypted pointer to Fernet-encrypted blob; master key NEVER stored alongside vault files!)*
   - `statement_from` `DATE` NULL
   - `statement_to` `DATE` NULL
   - `parser_version` `VARCHAR(32)` NOT NULL
@@ -499,37 +608,51 @@ erDiagram
   - `summary_json` `JSONB` NOT NULL DEFAULT `'{}'`
   - `created_at`, `updated_at` `TIMESTAMPTZ` NOT NULL
   - `committed_at` `TIMESTAMPTZ` NULL
-- **Constraints:** `UNIQUE(user_id, file_sha256)` *(prevents duplicate file import)*; `CHECK (file_size_bytes >= 0)`; `CHECK (status IN ('UPLOADED','PARSED','VALIDATED','PREVIEWED','COMMITTED','PARTIALLY_FAILED','FAILED','CANCELLED'))`; `CHECK (statement_to IS NULL OR statement_from IS NULL OR statement_to >= statement_from)`.
+- **Constraints:**
+  - **`UNIQUE(id, user_id, portfolio_id)`** *(composite ownership anchor referenced by `transactions`, `import_records`, `reconciliation_records`)*
+  - **`FOREIGN KEY (portfolio_id, user_id) REFERENCES portfolios(id, user_id) ON DELETE RESTRICT`**
+  - **`FOREIGN KEY (account_id, user_id, portfolio_id) REFERENCES accounts(id, user_id, portfolio_id) ON DELETE RESTRICT`** *(enforced whenever `account_id IS NOT NULL`)*
+  - `UNIQUE(user_id, file_sha256)` *(prevents duplicate file import)*
+  - `CHECK (file_size_bytes >= 0)`
+  - `CHECK (status IN ('UPLOADED','PARSED','VALIDATED','PREVIEWED','COMMITTED','PARTIALLY_FAILED','FAILED','CANCELLED'))`
+  - `CHECK (statement_to IS NULL OR statement_from IS NULL OR statement_to >= statement_from)`
 - **Indexes:** `ix_external_imports_user_status ON (user_id, status, created_at DESC)`.
 - **Retention:** Indefinite metadata; encrypted vault blobs retained per user backup/retention policy.
 
-### 3.17 `import_records`
+### 3.18 `import_records`
 - **Purpose:** Row-level staging record inside an `external_imports` batch. Enables partial failures, duplicate flagging, human preview, and exact source-to-ledger provenance.
 - **Columns:**
   - `id` `UUID` PK
-  - `import_id` `UUID` NOT NULL FK → `external_imports.id` (`ON DELETE RESTRICT`)
+  - `import_id` `UUID` NOT NULL *(composite ownership FK below)*
   - `user_id` `UUID` NOT NULL FK → `users.id` (`ON DELETE RESTRICT`)
+  - `portfolio_id` `UUID` NOT NULL *(carries ownership scope so `posted_txn_id` cannot cross portfolios!)*
   - `row_number` `INTEGER` NOT NULL (`>= 1`)
   - `record_kind` `VARCHAR(20)` NOT NULL (`transaction`, `holding_snapshot`, `cash_balance`, `corporate_action`, `dividend`, `unknown`)
-  - `raw_payload_encrypted` `TEXT` NOT NULL *(Fernet-encrypted raw row JSON so sensitive folios/PAN/amounts remain encrypted at rest)*
+  - `raw_payload_encrypted` `TEXT` NOT NULL *(Fernet-encrypted raw row JSON)*
   - `normalized_json` `JSONB` NULL *(canonical pre-ledger structure, masked references only)*
   - `candidate_dedup_hash` `VARCHAR(64)` NULL
   - `status` `VARCHAR(24)` NOT NULL (`STAGED`, `VALID`, `INVALID`, `DUPLICATE_EXACT`, `DUPLICATE_SUSPECTED`, `COMMITTED`, `SKIPPED_BY_USER`)
-  - `posted_txn_id` `UUID` NULL FK → `transactions.id` (`ON DELETE RESTRICT`)
+  - `posted_txn_id` `UUID` NULL *(composite ownership FK below)*
   - `validation_errors_json` `JSONB` NOT NULL DEFAULT `'[]'`
   - `created_at`, `updated_at` `TIMESTAMPTZ` NOT NULL
-- **Constraints:** `UNIQUE(import_id, row_number)`; `CHECK (row_number >= 1)`; `CHECK (status IN ('STAGED','VALID','INVALID','DUPLICATE_EXACT','DUPLICATE_SUSPECTED','COMMITTED','SKIPPED_BY_USER'))`.
+- **Constraints:**
+  - `UNIQUE(import_id, row_number)`
+  - **`UNIQUE(id, import_id, user_id, portfolio_id)`** *(referenced by `transactions.import_record_id` composite FK!)*
+  - **`FOREIGN KEY (import_id, user_id, portfolio_id) REFERENCES external_imports(id, user_id, portfolio_id) ON DELETE RESTRICT`**
+  - **`FOREIGN KEY (posted_txn_id, user_id, portfolio_id) REFERENCES transactions(id, user_id, portfolio_id) ON DELETE RESTRICT`**
+  - `CHECK (row_number >= 1)`
+  - `CHECK (status IN ('STAGED','VALID','INVALID','DUPLICATE_EXACT','DUPLICATE_SUSPECTED','COMMITTED','SKIPPED_BY_USER'))`
 - **Indexes:** `ix_import_records_status ON (import_id, status)`; `ix_import_records_dedup ON (candidate_dedup_hash) WHERE candidate_dedup_hash IS NOT NULL`.
 - **Retention:** Indefinite auditability (encrypted raw payload).
 
-### 3.18 `reconciliation_records`
+### 3.19 `reconciliation_records`
 - **Purpose:** Persistent 3-way reconciliation results comparing Internal Ledger vs Broker Statements vs RTA/Depository CAS holdings/balances. Unmatched rows are **never silently discarded**.
 - **Columns:**
   - `id` `UUID` PK
   - `user_id` `UUID` NOT NULL FK → `users.id` (`ON DELETE RESTRICT`)
-  - `portfolio_id` `UUID` NOT NULL FK → `portfolios.id` (`ON DELETE RESTRICT`)
-  - `account_id` `UUID` NULL FK → `accounts.id` (`ON DELETE SET NULL`)
-  - `import_id` `UUID` NULL FK → `external_imports.id` (`ON DELETE SET NULL`)
+  - `portfolio_id` `UUID` NOT NULL *(composite ownership FK below)*
+  - `account_id` `UUID` NULL *(optional composite ownership FK below)*
+  - `import_id` `UUID` NULL *(optional composite ownership FK below)*
   - `instrument_id` `UUID` NULL FK → `financial_instruments.id` (`ON DELETE SET NULL`)
   - `as_of_date` `DATE` NOT NULL
   - `reconciliation_scope` `VARCHAR(24)` NOT NULL (`HOLDING_QTY`, `COST_BASIS`, `CASH_BALANCE`, `MISSING_IN_LEDGER`, `MISSING_IN_EXTERNAL`, `FOLIO_MISMATCH`)
@@ -540,23 +663,30 @@ erDiagram
   - `tolerance_used` `NUMERIC(28,12)` NOT NULL DEFAULT `0`
   - `unit_or_currency` `VARCHAR(16)` NULL
   - `status` `VARCHAR(24)` NOT NULL (`MATCHED`, `WITHIN_TOLERANCE`, `DISCREPANCY_OPEN`, `RESOLVED_BY_ADJUSTMENT`, `RESOLVED_BY_IMPORT`, `ACCEPTED_VARIANCE`)
-  - `resolution_txn_id` `UUID` NULL FK → `transactions.id` (`ON DELETE SET NULL`)
+  - `resolution_txn_id` `UUID` NULL *(optional composite ownership FK below)*
   - `resolution_notes` `TEXT` NULL
   - `resolved_at` `TIMESTAMPTZ` NULL
   - `created_at`, `updated_at` `TIMESTAMPTZ` NOT NULL
-- **Constraints:** `CHECK (status IN ('MATCHED','WITHIN_TOLERANCE','DISCREPANCY_OPEN','RESOLVED_BY_ADJUSTMENT','RESOLVED_BY_IMPORT','ACCEPTED_VARIANCE'))`.
+- **Constraints:**
+  - **`FOREIGN KEY (portfolio_id, user_id) REFERENCES portfolios(id, user_id) ON DELETE RESTRICT`**
+  - **`FOREIGN KEY (account_id, user_id, portfolio_id) REFERENCES accounts(id, user_id, portfolio_id) ON DELETE RESTRICT`** *(when `account_id IS NOT NULL`)*
+  - **`FOREIGN KEY (import_id, user_id, portfolio_id) REFERENCES external_imports(id, user_id, portfolio_id) ON DELETE RESTRICT`** *(when `import_id IS NOT NULL`)*
+  - **`FOREIGN KEY (resolution_txn_id, user_id, portfolio_id) REFERENCES transactions(id, user_id, portfolio_id) ON DELETE RESTRICT`** *(when `resolution_txn_id IS NOT NULL`)*
+  - `CHECK (status IN ('MATCHED','WITHIN_TOLERANCE','DISCREPANCY_OPEN','RESOLVED_BY_ADJUSTMENT','RESOLVED_BY_IMPORT','ACCEPTED_VARIANCE'))`
 - **Indexes:** `ix_recon_open ON (user_id, portfolio_id, status) WHERE status = 'DISCREPANCY_OPEN'`; `ix_recon_import ON (import_id) WHERE import_id IS NOT NULL`.
 - **Retention:** Indefinite.
 
-### 3.19 Deferred Extension Table (NOT in initial Task 3.2 migration): `tax_lots` & `tax_lot_disposals`
-Documented here to prove the core double-entry ledger requires **zero rewrite** when tax-lot accounting is enabled in Task 3.x / Task 7:
-- `tax_lots`: `id (UUID PK)`, `portfolio_id`, `account_id`, `instrument_id`, `opening_txn_id (FK -> transactions)`, `lot_origin (BUY/BONUS/SPLIT/DEMERGER/REINVESTMENT/TRANSFER_IN)`, `acquired_date`, `holding_period_start_date` *(differs for splits/demergers vs bonus!)*, `original_qty NUMERIC(28,12)`, `remaining_qty NUMERIC(28,12)`, `unit_cost_native NUMERIC(24,10)`, `unit_cost_base NUMERIC(24,10)`, `fmv_2018_01_31_base NUMERIC(24,10) NULL` *(Indian equity grandfathering field)*, `tax_rule_version VARCHAR(32)`, `is_closed BOOL`.
-- `tax_lot_disposals`: `id (UUID PK)`, `tax_lot_id (FK)`, `disposal_txn_id (FK -> transactions)`, `disposed_date`, `disposed_qty NUMERIC(28,12)`, `proceeds_base NUMERIC(24,6)`, `cost_basis_base NUMERIC(24,6)`, `realized_gain_base NUMERIC(24,6)`, `holding_days INT`, `term_classification VARCHAR(16)` (`STCG`/`LTCG`/`VDA_FLAT`/`UNKNOWN`).
+### 3.20 Deferred Extension Tables (Deferred to Task 7 — NOT in Task 3.2 Migration): `tax_lots` & `tax_lot_disposals`
+Documented here to prove the core double-entry ledger requires **zero rewrite** when tax-lot accounting is enabled in Task 7:
+- `tax_lots`: `id (UUID PK)`, `user_id`, `portfolio_id`, `account_id` *(composite FK → `accounts(id, user_id, portfolio_id)`)*, `instrument_id`, `opening_txn_id` *(composite FK → `transactions`)*, `lot_origin (BUY/BONUS/SPLIT/DEMERGER/REINVESTMENT/TRANSFER_IN)`, `acquired_date`, `holding_period_start_date`, `original_qty NUMERIC(28,12)`, `remaining_qty NUMERIC(28,12)`, `unit_cost_native NUMERIC(24,10)`, `unit_cost_base NUMERIC(24,10)`, `fmv_2018_01_31_base NUMERIC(24,10) NULL`, `tax_rule_version VARCHAR(32)`, `is_closed BOOL`.
+- `tax_lot_disposals`: `id (UUID PK)`, `user_id`, `portfolio_id`, `tax_lot_id (FK)`, `disposal_txn_id` *(composite FK → `transactions`)*, `disposed_date`, `disposed_qty NUMERIC(28,12)`, `proceeds_base NUMERIC(24,6)`, `cost_basis_base NUMERIC(24,6)`, `realized_gain_base NUMERIC(24,6)`, `holding_days INT`, `term_classification VARCHAR(16)` (`STCG`/`LTCG`/`VDA_FLAT`/`UNKNOWN`).
 
 ---
 
 ## 4. Optional Normalization Trade-Offs
 
 - **Single `mutual_fund_scheme_details` table vs `financial_instruments.metadata_json`:** Keeping MF attributes inside `financial_instruments.metadata_json` (validated via Pydantic) avoids an extra join table in Task 3.2 while preserving all schema invariants. If Task 4 (AMFI sync) needs SQL filtering by `amc_name`, `category`, or `plan_type`, extract `mutual_fund_scheme_details` cleanly as a 1:1 extension FK on `financial_instruments.id`.
-- **Composite FK `(account_id, user_id, portfolio_id)`:** Slightly more verbose DDL, **massively** improves security by making cross-user or cross-portfolio transaction insertion structurally impossible inside PostgreSQL itself — even if an application bug forgot a `WHERE user_id = ...` check.
+- **Full Composite Ownership FKs (`portfolios(id, user_id)` → `accounts(id, user_id, portfolio_id)` → all child tables):** Slightly more verbose DDL, **massively** improves security by making cross-user, cross-portfolio, or cross-account links structurally impossible inside PostgreSQL itself — even if an application bug omitted a `WHERE user_id = ...` filter.
+- **Trigger check on `broker_connections` ownership:** Preserves all 7 Task 2 foundation tables completely unmodified while closing the `broker_connection_id` cross-user link inside PostgreSQL via `BEFORE INSERT OR UPDATE` triggers in migration `0002_accounting_core`.
+- **Date-tagged `CASH` entries vs extra settlement clearing rows:** Using `transactions.settlement_date` avoids doubling journal rows for every Indian T+1 trade while computing exact `settled_balance`, `unsettled_receivable`, `unsettled_payable`, `available_balance`, and `trade_date_balance` deterministically.
 - **No PostgreSQL Row-Level Security (RLS) yet:** Local single-owner deployment primarily enforces isolation via `user_id` scoping + composite FKs + integration tests. RLS remains an optional hardening addition in Task 10 if multi-user household access expands.

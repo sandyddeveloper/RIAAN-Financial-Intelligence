@@ -7,11 +7,13 @@
 
 ## 1. Core Principles
 
-1. **Zero Silent In-Place Rewrites:** Historical `BUY` transactions are **never** mutated to reflect splits, bonuses, or mergers. Every corporate action lives in `corporate_actions` and generates linked, immutable ledger `transactions` referencing `corporate_action_id`.
+1. **Zero Silent In-Place Rewrites:** Historical `BUY` transactions are **never** mutated to reflect splits, bonuses, or mergers. Every global issuer event lives in `corporate_actions` (`event_status`), while each affected `(account, portfolio)` tracks its own execution lifecycle in **`corporate_action_applications`** and links generated immutable `transactions` via `corporate_action_application_id`.
 2. **Economic Conservation:** Total carrying cost basis is preserved across splits, bonuses, mergers, and demergers (except where cash-in-lieu or taxable boot explicitly exits the position).
 3. **Date Discipline:** Always distinguish `announcement_date`, `ex_date`, `record_date`, `allotment_date`, and `pay_date`. Holding-period and eligibility rules depend on different dates!
-4. **Idempotency:** `UNIQUE(instrument_id, action_type, ex_date, external_event_key)` plus `dedup_hash` on generated `transactions` guarantee re-running the corporate-action processor never double-applies an event.
-5. **Reversibility:** If an exchange filing or manual entry was incorrect, reverse all generated transactions via `REVERSAL` entries (sharing `correlation_id`), mark the `corporate_actions` row `reversed`, and replay projections deterministically.
+4. **Two-Layer Idempotency:**
+   - **Global event:** `UNIQUE(instrument_id, action_type, ex_date, external_event_key)` on `corporate_actions`.
+   - **Per-account application:** Partial unique index `uq_ca_app_one_active ON corporate_action_applications(corporate_action_id, account_id) WHERE application_status NOT IN ('REVERSED', 'FAILED')` + `UNIQUE(idempotency_key)` + `dedup_hash` on generated `transactions`. This guarantees re-running the processor never double-applies an event, while still allowing safe retries after `FAILED` or controlled re-application after `REVERSED`.
+5. **Reversibility & Partial-Failure Isolation:** If an event affects 3 accounts (e.g., Groww Demat, Account B, Portfolio 2), each account succeeds, skips (duplicate), fails, or reverses **independently** inside `corporate_action_applications`. Reversing Account A's application posts `REVERSAL` transactions for Account A's generated `transactions` (sharing `reversal_correlation_id`), marks Account A's row `REVERSED`, and leaves Account B untouched.
 
 ---
 
@@ -35,34 +37,45 @@
 ### 3.1 Fractional Shares & Cash-in-Lieu
 - Indian equities (`allows_fractional = false`, `quantity_scale = 0`) cannot receive `1.5` shares from a `3:2` bonus, `1:3` demerger, or reverse split.
 - Policy (`corporate_actions.cash_in_lieu_policy`):
-  1. `book_cash` *(default when issuer pays cash)*: floor allotted shares to `quantity_scale`; wait for/record cash-in-lieu payout as a linked `SELL` (`txn_subtype = 'cash_in_lieu'`) so cost basis of the fractional entitlement exits cleanly.
+  1. `book_cash` *(default when issuer pays cash)*: floor allotted shares to `quantity_scale`; store `fractional_qty_residual` and `cash_in_lieu_expected` on `corporate_action_applications`; wait for/record cash-in-lieu payout as a linked `SELL` (`txn_subtype = 'cash_in_lieu'`) so cost basis of the fractional entitlement exits cleanly.
   2. `flag_manual_review`: if fractional quantity occurs without cash amount yet, emit a `reconciliation_records` entry (`DISCREPANCY_OPEN`) instead of silently rounding away shares!
 
 ### 3.2 Double-Counting Prevention With Broker / CAS Imports
 - **Classic Bug:** Broker CSV or CAMS CAS statement *already* contains a `BONUS` or `DIVIDEND` row, **and** a market-data corporate action feed also detects the same `BONUS`/`DIVIDEND`.
-- **Mitigation:**
-  - Before auto-applying any `corporate_actions` row of type `BONUS`, `SPLIT`, `DIVIDEND`, `RIGHTS_ISSUE`, or `MERGER` to an account, check if a matching `transactions` row (same `account_id`, `instrument_id`, `txn_type`, date within `±3` business days, matching ratio/amount tolerance) already exists from `groww_csv` / `cas_*`.
-  - If matched → link `metadata_json.matched_external_txn_id` and mark account-level application as skipped (never double-apply!).
-  - If ambiguous → require **explicit user preview & approval** before posting corporate-action transactions.
+- **Per-Account Mitigation (`corporate_action_applications`):**
+  - Before applying a global `corporate_actions` event to an account, check if a matching `transactions` row (same `account_id`, `user_id`, `portfolio_id`, `instrument_id`, `txn_type`, date within `±3` business days, matching ratio/amount tolerance) already exists from `groww_csv` / `cas_*`.
+  - Exact match → set `duplicate_check_status = 'MATCHED_EXTERNAL_TXN'`, `matched_external_txn_id = <txn_uuid>`, and `application_status = 'SKIPPED_DUPLICATE'` (never double-apply!).
+  - Ambiguous match → set `duplicate_check_status = 'AMBIGUOUS_REVIEW'`, keep `application_status = 'PREVIEWED'`, and require explicit user approval before posting.
+  - Because tracking is **per account**, Groww Demat may be `SKIPPED_DUPLICATE` (already in Groww CSV) while Account B is `APPLIED` (not yet imported).
 
-### 3.3 Eligibility Across Multiple Accounts
-- Eligibility is evaluated **per `(portfolio_id, account_id, instrument_id)`** using settled/trade holdings strictly **prior to `ex_date`** (excluding purchases on or after `ex_date`).
-- A user holding `HDFCBANK` in two separate demat accounts receives separate attributable `transactions` per account (so each account reconciles independently against its own broker statement / CDSL CAS).
+### 3.3 Eligibility & Ownership Isolation Across Multiple Accounts
+- Eligibility is evaluated **per `(user_id, portfolio_id, account_id, instrument_id)`** using holdings strictly **prior to `ex_date`** (excluding purchases on or after `ex_date`).
+- Composite FK `(account_id, user_id, portfolio_id) -> accounts(id, user_id, portfolio_id)` on `corporate_action_applications` guarantees a corporate action application can never cross user or portfolio boundaries.
+- Zero-holding accounts evaluated during batch fan-out are recorded as `SKIPPED_INELIGIBLE` (auditable proof they were checked) or omitted if never held before `ex_date`.
 
 ### 3.4 Historical Price Adjustment Consistency
 - `price_history` keeps **raw unadjusted prices** (`is_adjusted = false`) for portfolio valuation on historical dates (because ledger quantities are unadjusted on dates *prior* to `ex_date`!).
 - Never multiply pre-split ledger quantity by pre-split raw price or post-split quantity by post-split unadjusted-mismatch price.
 - Optional adjusted series (`is_adjusted = true`) is reserved solely for charts & Task 7 backtesting.
 
-### 3.5 Reproducibility Workflow (Task 3.2+ Preview → Apply)
-1. **Stage:** Record `corporate_actions` row with `status = 'pending'`.
-2. **Dry-Run Preview:** Compute eligible accounts, old/new quantities, old/new cost basis, fractional residuals, and potential duplicates with imported statements — return preview DTO without mutating ledger.
-3. **Commit:** Within a single `Depends(get_db_session, scope="function")` transaction under the per-portfolio advisory lock:
-   - Insert balanced `transactions` + `transaction_entries` referencing `corporate_action_id`.
-   - Update `corporate_actions.status = 'applied'`.
+### 3.5 Per-Account State Machine & Reproducibility Workflow (Task 3.2+)
+```
+PENDING → PREVIEWED → APPROVED → APPLIED
+   │          │           │         └──→ REVERSED (links reversal_correlation_id + reversal_txn_id)
+   │          │           └──→ FAILED (increment attempt_count, store redacted last_error_summary; safe retry!)
+   │          ├──→ SKIPPED_DUPLICATE (links matched_external_txn_id)
+   │          └──→ SKIPPED_INELIGIBLE (eligible_quantity = 0)
+```
+1. **Register Global Event:** Insert `corporate_actions` row with `event_status = 'announced'` or `'verified'` *(never conflated with per-account posting!)*.
+2. **Dry-Run Preview (Per Account):** Create/update `corporate_action_applications` row with `application_status = 'PREVIEWED'`, compute `eligible_quantity`, `calculated_new_qty`, `fractional_qty_residual`, `duplicate_check_status`, store frozen `preview_snapshot_json` + `preview_sha256`. Zero ledger mutation!
+3. **Approve:** Record `approved_by_user_id`, `approved_at`, verify submitted `preview_sha256` matches stored preview (prevents stale approval if holdings changed!).
+4. **Commit (Atomic Per Account):** Within `Depends(get_db_session, scope="function")` under the per-portfolio advisory lock:
+   - Insert balanced `transactions` + `transaction_entries` referencing `corporate_action_id` AND `corporate_action_application_id` (composite ownership FK!).
+   - Verify conservation assertion: `abs(sum_new_cost_base - sum_old_cost_base - cash_boot_delta) == 0` (to `0.000001`).
+   - Update `corporate_action_applications.application_status = 'APPLIED'`, `applied_at = utc_now()`.
    - Rebuild affected `position_snapshots` and `portfolio_valuations`.
-   - Append `audit_events` entry (`event_type = 'corporate_action.applied'`, `actor_type = 'user'` or `'system'`).
-4. **Conservation Assertion:** Assert `abs(sum_new_cost_base - sum_old_cost_base - cash_boot_delta) == 0` (to ledger scale `0.000001`).
+   - Append `audit_events` entry (`event_type = 'corporate_action.applied'`, `resource_type = 'corporate_action_application'`, `resource_id = app.id`).
+5. **Failure Handling:** If a single account fails validation/posting, commit `application_status = 'FAILED'`, `attempt_count += 1`, and redacted `last_error_summary` + `audit_events` entry so other accounts are unaffected and retry is safe and traceable.
 
 ---
 

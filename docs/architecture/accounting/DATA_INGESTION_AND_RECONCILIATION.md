@@ -77,7 +77,15 @@ flowchart LR
    )
    ```
    - Enforced at DB level by `UNIQUE(portfolio_id, dedup_hash)` on `transactions`.
-   - **Important Edge Case:** Two *legitimate* identical orders on the same day (e.g., two separate `10 share @ ₹100` fills in a CSV with no order ID) receive `occurrence_index = 1` and `2` within the same file! If an overlapping file is later imported containing the same date range, `occurrence_index` matches against existing records so true duplicates are caught while legitimate split fills are preserved.
+   - **Deterministic Same-Day Occurrence Matching (Overlapping Files):**
+     - *Case A — `external_ref_id` present* (broker trade/order ID): set `occurrence_index = 0`; `external_ref_id` uniquely keys `dedup_hash` across any file overlap.
+     - *Case B — `external_ref_id` absent* (e.g., basic CSV export with two identical `10 share @ ₹100` fills on the same day):
+       1. Group rows inside the uploaded file by the canonical tuple `(portfolio_id, account_id, instrument_id, txn_type, trade_date, qty_12dp, unit_price_10dp, net_amount_6dp, currency)`.
+       2. Sort rows deterministically within each tuple group by explicit row timestamp (if present), else `row_number` ascending.
+       3. Assign `occurrence_index = 1, 2, ..., F` inside the file.
+       4. Count existing committed rows $E$ already in `transactions` matching the exact same tuple:
+          - Rows with `occurrence_index <= E` are marked **`DUPLICATE_EXACT`** (already committed from an earlier overlapping export).
+          - Rows with `occurrence_index > E` are marked **`DUPLICATE_SUSPECTED`** when $E > 0$ (prompting user preview: *"File contains $F$ matching rows; ledger already has $E$ committed"* — prevents both double-counting an overlapping export **and** silently dropping a legitimate extra split fill!). When $E = 0$, all $F$ rows are `VALID` and commit with distinct `occurrence_index` values `1..F`.
 2. **Suspected Cross-Source Duplicate (`DUPLICATE_SUSPECTED`):**
    - Example: User imports Groww MF CSV *and* later imports CAMS CAS PDF covering the same month. `external_ref_id` differs, dates may differ by ±1 settlement day, and MF unit rounding may differ by `±0.001`.
    - Fuzzy matcher flags `status = 'DUPLICATE_SUSPECTED'` with `candidate_match_txn_id` in `normalized_json`. **User MUST explicitly choose** `skip` or `commit` during preview — never auto-skipped silently and never auto-duplicated silently!
@@ -88,6 +96,7 @@ flowchart LR
 
 - **Local Encrypted Vault:** e.g., `<app_data_dir>/vault/<user_id>/<uuid>.enc` (permissions `0700` dir, `0600` file).
   - Encrypted via Fernet (`SecretCipher` in [`backend/app/core/crypto.py`](file:///home/antigravity/sandyddeveloper/RIAAN-Financial-Intelligence/backend/app/core/crypto.py)).
+  - **Key Separation:** The Fernet master key MUST **never** be stored beside encrypted vault files or inside the database/vault directory; it is supplied via OS keyring / protected environment variable with a documented offline backup & recovery procedure.
   - For files > 1 MiB, stream/encrypt in authenticated chunks (or envelope-encrypt with a per-file random key wrapped by `SecretCipher`) to keep RAM usage low on CPU-only hosts.
 - **Row-Level Provenance:** Every committed `transactions` row stores `source_type`, `import_id`, `import_record_id`, and optional `external_ref_id`, while `import_records.raw_payload_encrypted` preserves the exact original row encrypted at rest.
 - **Log Safety:** Ingestion logs emit only batch ID, parser version, source type, and aggregate integer counts (`total=120, valid=118, invalid=2`) — **never** file contents, PAN, folio numbers, symbol names, or rupee amounts.
@@ -107,7 +116,7 @@ RIAAN reconciles **three independent truth views** for any `as_of_date`:
 |---|---|---|---|
 | `HOLDING_QTY` | Ledger shows `102.345` MF units; CAS shows `102.344` units. | `0` for whole shares; `±0.001` flagged `WITHIN_TOLERANCE` for MFs. | User reviews → either accepts rounding variance (`ACCEPTED_VARIANCE`) or posts explicit `ADJUSTMENT` with notes (`RESOLVED_BY_ADJUSTMENT`). |
 | `COST_BASIS` | Ledger WAC cost ≠ broker UI avg cost (e.g., missing stamp duty, pre-history transfers, or FIFO vs WAC mismatch). | `₹1.00` or `0.1%` configurable. | Verify method difference (`FIFO` vs `WAC`) first; else import missing historical buy or record adjustment. |
-| `CASH_BALANCE` | Broker cash statement ≠ ledger `cash_balances` (e.g., missing bank deposit, dividend, or DP charge). | `₹0.01`. | Import missing `DEPOSIT`/`DIVIDEND`/`FEES` transaction (`RESOLVED_BY_IMPORT`). |
+| `CASH_BALANCE` | Broker cash statement ≠ ledger `cash_balances` (e.g., missing bank deposit, dividend, DP charge, or T+1 settlement timing). | `₹0.01`. | **Match bases first:** compare broker *ledger cash* vs `trade_date_balance`, and broker *withdrawable/settled cash* vs `settled_balance` / `available_balance`. Distinguish `NEGATIVE_SETTLED_UNSETTLED_TIMING` vs `NEGATIVE_CASH_OUT_OF_ORDER`; import missing txn (`RESOLVED_BY_IMPORT`). |
 | `MISSING_IN_LEDGER` | Holding appears in CAS/broker statement but has `0`/no row in ledger (e.g., newly discovered MF folio or bonus share). | Exact. | **Never discard!** Stored as `DISCREPANCY_OPEN`; prompts user to import statement history or post `BONUS`/`TRANSFER_IN`. |
 | `MISSING_IN_EXTERNAL` | Ledger shows open holding absent from CAS/broker (e.g., unrecorded redemption or wrong account). | Exact. | Stored as `DISCREPANCY_OPEN`; prompts user to record missing `SELL`/`TRANSFER_OUT` or verify account mapping. |
 | `FOLIO_MISMATCH` | Same MF scheme mapped under wrong folio/account. | Exact. | User confirms folio mapping; optional `TRANSFER_OUT` + `TRANSFER_IN` correction. |

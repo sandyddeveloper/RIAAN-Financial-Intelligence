@@ -46,7 +46,7 @@ flowchart TB
     end
 
     subgraph Data["Local Persistence"]
-        PG[("PostgreSQL 16<br/>7 Foundation Tables (unchanged)<br/>+ 18 Core Accounting Tables")]
+        PG[("PostgreSQL 16<br/>7 Foundation Tables (unchanged)<br/>+ 19 Core Accounting Tables")]
         VAULT["Encrypted Document Vault<br/>(Fernet at rest — CAS/Broker files)"]
         PARQUET["Optional Parquet Archive<br/>(Multi-year OHLCV bars, future Task 4/7)"]
     end
@@ -138,6 +138,19 @@ No existing Task 2 foundation modules or tables are modified or duplicated. The 
 | Return metrics (`XIRR`, `CAGR`, `TWR`, `MWR`) | `NUMERIC(14, 8)` | 8 dp | e.g., `0.14253678` = `14.253678%`. |
 
 > **Display vs Ledger:** API responses serialize all `NUMERIC` accounting values as **JSON strings** (e.g., `"123456.780000"`) with an accompanying `currency` code so native desktop/mobile clients never suffer IEEE-754 rounding loss during JSON parsing.
+
+### 4.3 Rounding & Residual Handling at Every Projection Boundary
+
+| Boundary | Precision / Scale | Rounding Mode | Residual Policy |
+|---|---|---|---|
+| **Internal Intermediate Arithmetic** | `Decimal(prec=34)` | `ROUND_HALF_EVEN` | No truncation before final leg quantization. |
+| **`transaction_entries` (Posting)** | `NUMERIC(24, 6)` | `ROUND_HALF_EVEN` | Sum-to-zero required per currency and in `base_currency`. Any FX/allocation rounding residual (`≤ 0.01`) is **explicitly booked** to a separate `FX_GAIN_LOSS` or `ADJUSTMENT_SUSPENSE` leg — **never silently dropped**. |
+| **`transaction_fees` → Header Rollups** | `NUMERIC(24, 6)` | `ROUND_HALF_EVEN` | `total_fees_base`/`total_taxes_base` are exact sums of `transaction_fees.base_amount`. Cross-currency conversion into `txn.currency` uses `ROUND_HALF_EVEN` to `6 dp`. |
+| **`position_snapshots`** | `cost_basis`: `6 dp`; `avg_cost`: `10 dp`; `qty`: `12 dp` | `ROUND_HALF_EVEN` | **`cost_basis` is authoritative.** On full exit (`qty == 0`), remaining `cost_basis` sweeps cleanly to `0.000000` (eliminating `0.000001` dust). `avg_cost` is derived purely for display (`cost_basis / qty`); **never** recompute `cost_basis = avg_cost * qty`! |
+| **`cash_balances`** | `NUMERIC(24, 6)` | Exact sum (no re-rounding) | Exact sum of `CASH` journal legs segmented by `trade_date` and `settlement_date`. |
+| **`portfolio_valuations`** | `NUMERIC(24, 6)` | `ROUND_HALF_EVEN` | Aggregated from unrounded-to-2dp `6 dp` component positions and cash balances; `2 dp` currency display formatting happens **only** in desktop/mobile UI. |
+| **Returns (`XIRR`, `CAGR`, `TWR`, `MWR`)** | `NUMERIC(14, 8)` | `ROUND_HALF_EVEN` | XIRR root checked back with exact `Decimal` NPV (`|NPV(r)| < 1e-10`). |
+| **External Statement Reconciliation** | `±0.001` MF units; `±₹0.01`–`₹1.00` cash/cost | Display-only match tolerance | Differences within tolerance flagged `WITHIN_TOLERANCE` (never silently erased); larger differences stay `DISCREPANCY_OPEN`. |
 
 ---
 

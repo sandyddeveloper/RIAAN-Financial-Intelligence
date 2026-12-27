@@ -96,9 +96,13 @@ $$\text{CAGR} = \left(\frac{V_{\text{end}}}{V_{\text{start}}}\right)^{365 / \tex
 - Appropriate **only** for lump-sum single-instrument or zero-external-cashflow periods. Return `NULL` if `V_start <= 0`, `days < 1`, or interim external cash flows make CAGR misleading (label explicitly as *TWR annualized* when external cash flows exist).
 
 ### 6.3 TWR (Time-Weighted Return — Cash-Flow Independent)
-Splits history into sub-periods bounded by every external cash-flow date $k$:
+Splits history into sub-periods bounded by every external cash-flow date $d_k$ using the **end-of-day external cash-flow convention** (matching daily NSE Bhavcopy / AMFI EOD valuations):
 $$R_{\text{TWR}} = \prod_{k=1}^{m} \left(\frac{V_{k,\text{end}} - CF_k}{V_{k,\text{start}}}\right) - 1$$
-- Handles zero-capital gaps explicitly by skipping/resetting the chain when $V_{k,\text{start}} = 0$ (reusing the verified concept from Task 1 Vibe-Trading research `journal_returns.py`).
+- **External Cash-Flow Netting (`CF_k`):** Only rows with `is_external_cash_flow = true` enter `CF_k`:
+  $$CF_k = \sum (\text{DEPOSIT} + \text{external TRANSFER\_IN}) - \sum (\text{WITHDRAWAL} + \text{external TRANSFER\_OUT})$$
+- **Multiple Same-Day Flows:** All external cash flows sharing date $d_k$ are summed into a single net $CF_k$ before computing sub-period return (avoids spurious zero-length sub-periods on EOD data). *For 24/7 crypto with verified intra-day valuations at every flow timestamp, an optional exact timestamp split may be used; otherwise EOD netting is canonical.*
+- **First-Day Inflow ($V_{k,\text{start}} = 0$):** Day-0 sub-period return is defined as `0.00000000`, and the chain starts from the closing balance $V_{k,\text{end}}$ of the first funded day (prevents division by zero).
+- **Mid-Period Full Withdrawal ($V_{k,\text{end}} = 0$):** Close the active sub-period using $r_k = \frac{0 - CF_k}{V_{k,\text{start}}} - 1$ (where $CF_k < 0$ is the withdrawal outflow), then pause the chain until the next funded day (reusing the verified concept from Task 1 Vibe-Trading research `journal_returns.py`).
 - Best metric for comparing portfolio skill against benchmarks (e.g., NIFTY 50 TRI, S&P 500) independent of SIP timing.
 
 ### 6.4 MWR (Money-Weighted Return)
