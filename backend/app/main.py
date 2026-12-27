@@ -52,14 +52,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = cfg
 
-    # CORS (explicit allowlist only — wildcards rejected in Settings)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=cfg.cors_origins_list,
-        allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
-    )
+    # CORS only when explicit origins are configured (desktop/mobile clients do not use browser CORS).
+    if cfg.cors_origins_list:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cfg.cors_origins_list,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+        )
     app.add_middleware(RiaanSecurityMiddleware, settings=cfg)
 
     register_exception_handlers(app)

@@ -36,6 +36,8 @@ def make_test_settings(**overrides) -> Settings:
         "jwt_secret_key": TEST_JWT_SECRET,
         "encryption_master_key": TEST_FERNET_KEY,
         "database_url": DEFAULT_TEST_DB_URL,
+        "allowed_hosts": "localhost,127.0.0.1,::1,testserver",
+        "cookie_secure": False,
         "rate_limit_enabled": False,
         "log_json": False,
         "redis_enabled": False,

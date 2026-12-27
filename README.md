@@ -18,7 +18,17 @@ Connect your investment data, track your wealth across markets, understand portf
 - **Smart Recommendations:** Receive AI-generated insights and investment suggestions.
 - **Performance Tracking:** Calculate returns, profit and loss, asset allocation, and portfolio growth.
 - **Privacy-First Architecture:** Run the AI engine locally and maintain control over your financial information.
-- **Web & Mobile Access:** Access your financial intelligence from your desktop or smartphone.
+- **Desktop & Mobile Access:** Access your financial intelligence through a dedicated desktop application and mobile companion connected to your local Python backend — no browser-based web dashboard.
+
+## Product Direction
+
+RIAAN Wealth is built around three private, locally controlled components:
+
+- **Local Python Backend:** FastAPI modular monolith with PostgreSQL 16, strict read-only enforcement, and local AI orchestration.
+- **Desktop Application:** Dedicated native desktop experience for deep portfolio monitoring, research, and analysis.
+- **Mobile Companion:** Private smartphone companion app for alerts, portfolio snapshots, and reviewing recommendations.
+
+> **No browser-based web dashboard** is planned or exposed — keeping the attack surface minimal and your financial intelligence strictly on your own devices.
 
 ## Our Philosophy
 

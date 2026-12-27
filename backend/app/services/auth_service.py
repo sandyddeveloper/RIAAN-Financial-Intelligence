@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.settings import Settings
@@ -26,6 +26,10 @@ from app.core.security import (
     verify_password,
 )
 from app.db.models.user import AuthSession, User, UserSettings
+
+# Fixed 64-bit key for PostgreSQL transactional advisory lock serializing initial-owner bootstrap.
+# Distinct from _AUDIT_LOCK_KEY (724910202602); always acquired BEFORE audit appends to avoid deadlock.
+_BOOTSTRAP_LOCK_KEY = 724910202601
 
 
 @dataclass(frozen=True)
@@ -49,7 +53,13 @@ async def bootstrap_owner(
     ip_address: str | None = None,
     user_agent: str | None = None,
 ) -> TokenPair:
-    """Create the single initial owner account (disabled once any user exists)."""
+    """Create the single initial owner account (disabled once any user exists).
+
+    Acquires a PostgreSQL transaction-level advisory lock before checking the user
+    count so concurrent bootstrap requests cannot race and create multiple owners.
+    """
+    await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _BOOTSTRAP_LOCK_KEY})
+
     normalized_email = email.strip().lower()
     user_count = (await db.execute(select(func.count(User.id)))).scalar_one()
     if user_count > 0:

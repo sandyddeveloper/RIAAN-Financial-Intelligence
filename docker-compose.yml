@@ -5,7 +5,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-riaan_wealth}
       POSTGRES_USER: ${POSTGRES_USER:-riaan_app}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-riaan_local_dev_pw_change_me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     command:
       - postgres
       - -c
@@ -51,15 +51,19 @@ services:
         condition: service_healthy
     environment:
       RIAAN_ENV: ${RIAAN_ENV:-production}
-      RIAAN_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-riaan_app}:${POSTGRES_PASSWORD:-riaan_local_dev_pw_change_me}@postgres:5432/${POSTGRES_DB:-riaan_wealth}
-      RIAAN_JWT_SECRET_KEY: ${RIAAN_JWT_SECRET_KEY}
-      RIAAN_ENCRYPTION_MASTER_KEY: ${RIAAN_ENCRYPTION_MASTER_KEY}
+      RIAAN_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-riaan_app}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-riaan_wealth}
+      RIAAN_JWT_SECRET_KEY: ${RIAAN_JWT_SECRET_KEY:?RIAAN_JWT_SECRET_KEY must be set}
+      RIAAN_ENCRYPTION_MASTER_KEY: ${RIAAN_ENCRYPTION_MASTER_KEY:?RIAAN_ENCRYPTION_MASTER_KEY must be set}
       RIAAN_REDIS_ENABLED: ${RIAAN_REDIS_ENABLED:-false}
       RIAAN_DB_POOL_SIZE: ${RIAAN_DB_POOL_SIZE:-2}
       RIAAN_DB_MAX_OVERFLOW: ${RIAAN_DB_MAX_OVERFLOW:-3}
       RIAAN_ALLOWED_HOSTS: ${RIAAN_ALLOWED_HOSTS:-localhost,127.0.0.1,::1,backend}
-      RIAAN_CORS_ORIGINS: ${RIAAN_CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
-      RIAAN_COOKIE_SECURE: ${RIAAN_COOKIE_SECURE:-false}
+      RIAAN_CORS_ORIGINS: ${RIAAN_CORS_ORIGINS:-}
+      RIAAN_COOKIE_SECURE: ${RIAAN_COOKIE_SECURE:-true}
+      RIAAN_COOKIE_SAMESITE: ${RIAAN_COOKIE_SAMESITE:-strict}
+      RIAAN_RATE_LIMIT_ENABLED: ${RIAAN_RATE_LIMIT_ENABLED:-true}
+      RIAAN_DB_ECHO: ${RIAAN_DB_ECHO:-false}
+      RIAAN_LOG_LEVEL: ${RIAAN_LOG_LEVEL:-INFO}
     ports:
       - "127.0.0.1:8000:8000"
     cap_drop:

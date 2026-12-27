@@ -4,12 +4,22 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-_PLACEHOLDER_MARKERS = ("CHANGE_ME", "EXAMPLE", "REPLACE_ME", "TODO")
+_PLACEHOLDER_MARKERS = (
+    "CHANGE_ME",
+    "CHANGEME",
+    "EXAMPLE",
+    "REPLACE_ME",
+    "TODO",
+    "LOCAL_DEV",
+    "DEFAULT_SECRET",
+    "YOUR_",
+)
 
 
 def _parse_csv(raw: str | list[str]) -> list[str]:
@@ -29,10 +39,10 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
-    # Application
-    env: Literal["development", "testing", "production"] = "development"
+    # Application — fail closed to production when RIAAN_ENV is omitted.
+    env: Literal["development", "testing", "production"] = "production"
     app_name: str = "RIAAN Wealth"
-    app_version: str = "0.2.0"
+    app_version: str = "0.2.1"
     api_prefix: str = "/api/v1"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     log_json: bool = True
@@ -46,11 +56,13 @@ class Settings(BaseSettings):
     encryption_master_key: SecretStr
     access_token_expire_minutes: int = Field(default=15, ge=1, le=60)
     refresh_token_expire_days: int = Field(default=7, ge=1, le=30)
-    cookie_secure: bool = False
+    cookie_secure: bool = True
+    cookie_samesite: Literal["strict", "lax"] = "strict"
     refresh_cookie_name: str = "riaan_refresh_token"
 
-    allowed_hosts: str = "localhost,127.0.0.1,::1,testserver"
-    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    allowed_hosts: str = "localhost,127.0.0.1,::1"
+    # Desktop & mobile clients do not need browser CORS; keep empty unless explicitly opted in.
+    cors_origins: str = ""
 
     # Rate limiting (in-memory, zero external dependency)
     rate_limit_enabled: bool = True
@@ -115,16 +127,38 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _validate_security_invariants(self) -> Settings:
         # Always validate CORS origins eagerly so startup fails closed.
-        _ = self.cors_origins_list
-        if not self.allowed_hosts_list:
+        cors_origins = self.cors_origins_list
+        allowed_hosts = self.allowed_hosts_list
+        if not allowed_hosts:
             raise ValueError("allowed_hosts must contain at least one explicit hostname.")
+        if "*" in allowed_hosts:
+            raise ValueError("Wildcard '*' is forbidden in allowed_hosts.")
         if self.redis_enabled and not self.redis_url.startswith(("redis://", "rediss://")):
             raise ValueError("redis_url must use redis:// or rediss:// when redis_enabled is True.")
         if self.env == "production":
+            if self.cookie_secure is not True:
+                raise ValueError("Production requires cookie_secure=True for authentication cookies.")
+            if self.cookie_samesite != "strict":
+                raise ValueError("Production requires cookie_samesite='strict' for authentication cookies.")
+            if self.rate_limit_enabled is not True:
+                raise ValueError("Production requires rate_limit_enabled=True.")
+            if self.db_echo is True:
+                raise ValueError("Production forbids db_echo=True to prevent query/parameter leakage.")
+            if self.log_level == "DEBUG":
+                raise ValueError("Production forbids log_level='DEBUG'.")
+            if "testserver" in allowed_hosts:
+                raise ValueError("Production forbids 'testserver' in allowed_hosts.")
+            for origin in cors_origins:
+                if not origin.startswith("https://"):
+                    raise ValueError("Production CORS origins must use 'https://'.")
             jwt_val = self.jwt_secret_key.get_secret_value()
             if any(marker in jwt_val.upper() for marker in _PLACEHOLDER_MARKERS):
                 raise ValueError("Production requires a real RIAAN_JWT_SECRET_KEY (placeholder detected).")
-            if "change_me" in self.database_url.lower():
+            parsed_db = urlsplit(self.database_url)
+            db_password = parsed_db.password or ""
+            if len(db_password) < 12:
+                raise ValueError("Production requires a database password of at least 12 characters.")
+            if any(marker in db_password.upper() for marker in _PLACEHOLDER_MARKERS):
                 raise ValueError("Production requires a real database password (placeholder detected).")
         return self
 

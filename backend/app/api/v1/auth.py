@@ -37,12 +37,12 @@ class _EmailInput(BaseModel):
 class BootstrapRequest(_EmailInput):
     display_name: str = Field(min_length=1, max_length=120)
     password: str = Field(min_length=10, max_length=128)
-    client_label: str | None = Field(default="web", max_length=120)
+    client_label: str | None = Field(default="desktop", max_length=120)
 
 
 class LoginRequest(_EmailInput):
     password: str = Field(min_length=1, max_length=128)
-    client_label: str | None = Field(default="web", max_length=120)
+    client_label: str | None = Field(default="desktop", max_length=120)
 
 
 class RefreshRequest(BaseModel):
@@ -78,15 +78,38 @@ class SessionSummary(BaseModel):
     is_current: bool
 
 
+def _cookie_security_params(settings: Settings) -> tuple[bool, str]:
+    """Return validated (secure, samesite) attributes, failing closed in production."""
+    if settings.env == "production":
+        if settings.cookie_secure is not True or settings.cookie_samesite != "strict":
+            raise RuntimeError(
+                "Insecure cookie configuration refused in production: "
+                "require Secure=True, HttpOnly=True, SameSite=Strict."
+            )
+    return settings.cookie_secure, settings.cookie_samesite
+
+
 def _set_refresh_cookie(response: Response, settings: Settings, pair: auth_service.TokenPair) -> None:
+    secure, samesite = _cookie_security_params(settings)
     response.set_cookie(
         key=settings.refresh_cookie_name,
         value=pair.refresh_token,
         httponly=True,
-        secure=settings.cookie_secure,
-        samesite="strict",
+        secure=secure,
+        samesite=samesite,
         max_age=settings.refresh_token_expire_days * 86400,
         path=f"{settings.api_prefix}/auth",
+    )
+
+
+def _clear_refresh_cookie(response: Response, settings: Settings) -> None:
+    secure, samesite = _cookie_security_params(settings)
+    response.delete_cookie(
+        key=settings.refresh_cookie_name,
+        path=f"{settings.api_prefix}/auth",
+        httponly=True,
+        secure=secure,
+        samesite=samesite,
     )
 
 
@@ -183,7 +206,7 @@ async def logout(
 ) -> ApiResponse[dict]:
     """Revoke current session and clear refresh cookie."""
     await auth_service.revoke_session(db, user_id=ctx.user.id, session_id=ctx.session.id, reason="user_logout")
-    response.delete_cookie(settings.refresh_cookie_name, path=f"{settings.api_prefix}/auth")
+    _clear_refresh_cookie(response, settings)
     return ok({"revoked": True, "session_id": str(ctx.session.id)})
 
 
