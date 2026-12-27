@@ -60,7 +60,20 @@ class RiaanSecurityMiddleware(BaseHTTPMiddleware):
             path = request.url.path
             if self._settings.rate_limit_enabled and not path.endswith("/health"):
                 client_ip = request.client.host if request.client else "unknown"
-                is_auth_route = "/auth/login" in path or "/auth/bootstrap" in path or "/auth/refresh" in path
+                normalized_path = path.rstrip("/")
+                is_auth_route = any(
+                    normalized_path.endswith(seg)
+                    for seg in (
+                        "/auth/login",
+                        "/auth/bootstrap",
+                        "/auth/refresh",
+                        "/auth/logout",
+                        "/auth/native/login",
+                        "/auth/native/bootstrap",
+                        "/auth/native/refresh",
+                        "/auth/native/logout",
+                    )
+                )
                 limit = (
                     self._settings.auth_rate_limit_per_minute
                     if is_auth_route

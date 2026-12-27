@@ -165,7 +165,11 @@ async def refresh_session(
     """Rotate refresh token strictly once; revoked/expired tokens fail closed."""
     token_hash = hash_token(raw_refresh_token)
     session = (
-        await db.execute(select(AuthSession).where(AuthSession.refresh_token_hash == token_hash))
+        await db.execute(
+            select(AuthSession)
+            .where(AuthSession.refresh_token_hash == token_hash)
+            .with_for_update()
+        )
     ).scalar_one_or_none()
     now = datetime.now(timezone.utc)
 

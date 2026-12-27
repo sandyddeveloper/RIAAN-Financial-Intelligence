@@ -21,42 +21,55 @@ async def test_bootstrap_only_allowed_once(client: AsyncClient) -> None:
     data = r1.json()["data"]
     assert data["user"]["role"] == "owner"
     assert data["access_token"]
-    assert data["refresh_token"]
+    assert "refresh_token" not in data
+    assert "riaan_refresh_token=" in r1.headers.get("set-cookie", "").lower()
 
     r2 = await client.post("/api/v1/auth/bootstrap", json=_OWNER)
     assert r2.status_code == 409
     assert r2.json()["error"]["code"] == "CONFLICT"
 
 
-async def test_login_refresh_rotation_and_logout_flow(client: AsyncClient) -> None:
+async def test_cookie_login_refresh_rotation_and_logout_never_expose_refresh_token(client: AsyncClient) -> None:
     boot = await client.post("/api/v1/auth/bootstrap", json=_OWNER)
     assert boot.status_code == 201
+    assert "refresh_token" not in boot.json()["data"]
 
     bad = await client.post("/api/v1/auth/login", json={"email": _OWNER["email"], "password": "wrong-password"})
     assert bad.status_code == 401
 
     login = await client.post(
         "/api/v1/auth/login",
-        json={"email": _OWNER["email"], "password": _OWNER["password"], "client_label": "mobile-test"},
+        json={"email": _OWNER["email"], "password": _OWNER["password"], "client_label": "cookie-client"},
     )
     assert login.status_code == 200
     tok = login.json()["data"]
+    assert "refresh_token" not in tok
     access_token = tok["access_token"]
-    refresh_1 = tok["refresh_token"]
+    cookie_1 = login.cookies.get("riaan_refresh_token")
+    assert cookie_1
     headers = {"Authorization": f"Bearer {access_token}"}
 
     me = await client.get("/api/v1/auth/me", headers=headers)
     assert me.status_code == 200
     assert me.json()["data"]["email"] == _OWNER["email"]
 
-    # Rotate refresh token once.
-    ref = await client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_1})
-    assert ref.status_code == 200
-    refresh_2 = ref.json()["data"]["refresh_token"]
-    assert refresh_2 != refresh_1
+    # Sending refresh_token only in JSON body (without cookie) must fail on cookie route.
+    client.cookies.clear()
+    no_cookie = await client.post("/api/v1/auth/refresh", json={"refresh_token": cookie_1})
+    assert no_cookie.status_code == 401
 
-    # Old refresh token replay must fail!
-    replay = await client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_1})
+    # Rotate strictly via HttpOnly cookie.
+    client.cookies.set("riaan_refresh_token", cookie_1)
+    ref = await client.post("/api/v1/auth/refresh")
+    assert ref.status_code == 200
+    assert "refresh_token" not in ref.json()["data"]
+    cookie_2 = ref.cookies.get("riaan_refresh_token")
+    assert cookie_2 and cookie_2 != cookie_1
+
+    # Old cookie replay must fail!
+    client.cookies.clear()
+    client.cookies.set("riaan_refresh_token", cookie_1)
+    replay = await client.post("/api/v1/auth/refresh")
     assert replay.status_code == 401
 
     # Sessions listing works.
@@ -64,15 +77,76 @@ async def test_login_refresh_rotation_and_logout_flow(client: AsyncClient) -> No
     assert sess_resp.status_code == 200
     assert len(sess_resp.json()["data"]) == 2
 
-    # Logout revokes current session and immediately invalidates its access token.
+    # Logout revokes current session and immediately invalidates access & cookie refresh tokens.
     out = await client.post("/api/v1/auth/logout", headers=headers)
     assert out.status_code == 200
 
     after = await client.get("/api/v1/auth/me", headers=headers)
     assert after.status_code == 401
 
-    ref_after = await client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_2})
+    client.cookies.clear()
+    client.cookies.set("riaan_refresh_token", cookie_2)
+    ref_after = await client.post("/api/v1/auth/refresh")
     assert ref_after.status_code == 401
+
+
+async def test_native_client_auth_rotation_and_no_cookies(client: AsyncClient) -> None:
+    """Native desktop/mobile flow returns JSON refresh tokens, sets ZERO cookies, and rotates atomically."""
+    import asyncio
+
+    boot = await client.post("/api/v1/auth/native/bootstrap", json=_OWNER)
+    assert boot.status_code == 201
+    assert "set-cookie" not in boot.headers
+    boot_data = boot.json()["data"]
+    assert boot_data["refresh_token"]
+    assert boot_data["refresh_expires_at"]
+    assert boot_data["token_storage_requirement"] == "os_secure_storage"
+
+    login = await client.post(
+        "/api/v1/auth/native/login",
+        json={"email": _OWNER["email"], "password": _OWNER["password"], "client_label": "desktop-app"},
+    )
+    assert login.status_code == 200
+    assert "set-cookie" not in login.headers
+    tok = login.json()["data"]
+    refresh_1 = tok["refresh_token"]
+    access_token = tok["access_token"]
+    headers = {"Authorization": f"Bearer {access_token}"}
+
+    # Rotate once via JSON body.
+    ref = await client.post("/api/v1/auth/native/refresh", json={"refresh_token": refresh_1})
+    assert ref.status_code == 200
+    assert "set-cookie" not in ref.headers
+    refresh_2 = ref.json()["data"]["refresh_token"]
+    assert refresh_2 != refresh_1
+
+    # Old refresh token replay fails closed.
+    replay = await client.post("/api/v1/auth/native/refresh", json={"refresh_token": refresh_1})
+    assert replay.status_code == 401
+
+    # Concurrent rotation race using refresh_2: strictly 1 wins, 3 fail with 401.
+    race_resps = await asyncio.gather(
+        *[client.post("/api/v1/auth/native/refresh", json={"refresh_token": refresh_2}) for _ in range(4)]
+    )
+    statuses = [r.status_code for r in race_resps]
+    assert statuses.count(200) == 1
+    assert statuses.count(401) == 3
+    winner_refresh = next(r.json()["data"]["refresh_token"] for r in race_resps if r.status_code == 200)
+
+    # Native route ignores cookies even when present.
+    client.cookies.set("riaan_refresh_token", winner_refresh)
+    missing_body = await client.post("/api/v1/auth/native/refresh", json={})
+    assert missing_body.status_code == 422
+
+    # Native logout revokes session without setting cookies.
+    out = await client.post("/api/v1/auth/native/logout", headers=headers)
+    assert out.status_code == 200
+    assert "set-cookie" not in out.headers
+
+    assert (await client.get("/api/v1/auth/me", headers=headers)).status_code == 401
+    assert (
+        await client.post("/api/v1/auth/native/refresh", json={"refresh_token": winner_refresh})
+    ).status_code == 401
 
 
 async def test_concurrent_bootstrap_allows_only_one_owner(db_engine) -> None:
@@ -122,7 +196,7 @@ async def test_concurrent_bootstrap_allows_only_one_owner(db_engine) -> None:
 
 
 async def test_production_auth_cookies_enforce_secure_httponly_samesite(db_engine) -> None:
-    """Verify bootstrap, login, refresh, and logout cookies all carry Secure, HttpOnly, SameSite=strict."""
+    """Verify cookie flow enforces Secure, HttpOnly, SameSite=strict and never exposes refresh_token in JSON."""
     from app.db.session import get_db_session
     from app.main import create_app
     from httpx import ASGITransport
@@ -176,6 +250,7 @@ async def test_production_auth_cookies_enforce_secure_httponly_samesite(db_engin
     async with HttpxAsyncClient(transport=ASGITransport(app=app), base_url="https://localhost") as ac:
         boot = await ac.post("/api/v1/auth/bootstrap", json=_OWNER)
         assert boot.status_code == 201
+        assert "refresh_token" not in boot.json()["data"]
         _assert_cookie_hardened(boot)
 
         login = await ac.post(
@@ -183,11 +258,13 @@ async def test_production_auth_cookies_enforce_secure_httponly_samesite(db_engin
             json={"email": _OWNER["email"], "password": _OWNER["password"]},
         )
         assert login.status_code == 200
+        assert "refresh_token" not in login.json()["data"]
         _assert_cookie_hardened(login)
         tok = login.json()["data"]
 
-        ref = await ac.post("/api/v1/auth/refresh", json={"refresh_token": tok["refresh_token"]})
+        ref = await ac.post("/api/v1/auth/refresh")
         assert ref.status_code == 200
+        assert "refresh_token" not in ref.json()["data"]
         _assert_cookie_hardened(ref)
 
         logout = await ac.post(

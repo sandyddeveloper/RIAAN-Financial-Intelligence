@@ -85,3 +85,13 @@ def test_schema_contains_only_task_2_foundation_tables() -> None:
     # Explicitly assert no Task 3 portfolio accounting tables exist yet.
     task3_forbidden = {"transactions", "holdings", "tax_lots", "portfolio_snapshots", "cas_imports"}
     assert actual.isdisjoint(task3_forbidden)
+
+
+def test_cookie_auth_schemas_never_expose_refresh_token() -> None:
+    app = create_app(make_test_settings())
+    schema = app.openapi()
+    cookie_schema = schema["components"]["schemas"]["CookieAuthTokenOutput"]
+    assert "refresh_token" not in cookie_schema.get("properties", {})
+    native_schema = schema["components"]["schemas"]["NativeAuthTokenOutput"]
+    assert "refresh_token" in native_schema.get("properties", {})
+    assert "token_storage_requirement" in native_schema.get("properties", {})

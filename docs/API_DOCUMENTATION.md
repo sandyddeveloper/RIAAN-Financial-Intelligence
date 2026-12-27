@@ -44,10 +44,14 @@ Paginated endpoints populate `"pagination": {"total": 12, "limit": 50, "offset":
 |---|---|---|---|
 | `GET` | `/api/v1/health` | Public | Fast process liveness probe (no DB call; rate-limit exempt). |
 | `GET` | `/api/v1/ready` | Public | Readiness check (`database`: `ok`/`unreachable`, `redis`: `disabled`). Returns `503` if DB unreachable. |
-| `POST` | `/api/v1/auth/bootstrap` | Public *(once only)* | Creates the initial `owner` account. Returns `409 Conflict` once any user exists. |
-| `POST` | `/api/v1/auth/login` | Public *(rate-limited)* | Verifies Argon2id password; returns access JWT + opaque refresh token (also sets `HttpOnly`, `SameSite=Strict` cookie). |
-| `POST` | `/api/v1/auth/refresh` | Refresh token/cookie | Rotates refresh token once; old tokens fail closed (`401`). |
-| `POST` | `/api/v1/auth/logout` | Bearer JWT | Revokes active session immediately & clears refresh cookie. |
+| `POST` | `/api/v1/auth/bootstrap` | Public *(once only)* | Cookie flow: creates initial `owner` account (`409` once any user exists), sets `HttpOnly` refresh cookie (`Secure` + `SameSite=Strict` in production). **Never returns `refresh_token` in JSON.** |
+| `POST` | `/api/v1/auth/login` | Public *(rate-limited)* | Cookie flow: verifies Argon2id password, returns access JWT only, sets hardened `HttpOnly` refresh cookie. **Never returns `refresh_token` in JSON.** |
+| `POST` | `/api/v1/auth/refresh` | `HttpOnly` cookie only | Cookie flow: rotates refresh token strictly from cookie (ignores JSON body). Returns access JWT only. |
+| `POST` | `/api/v1/auth/logout` | Bearer JWT | Cookie flow: revokes active session immediately & clears hardened refresh cookie. |
+| `POST` | `/api/v1/auth/native/bootstrap` | Public *(once only)* | Native desktop/mobile flow: creates initial `owner` account, returns access JWT + `refresh_token` in JSON (`token_storage_requirement: "os_secure_storage"`). Sets **no cookies**. |
+| `POST` | `/api/v1/auth/native/login` | Public *(rate-limited)* | Native desktop/mobile flow: returns access JWT + single-use `refresh_token` in JSON. Sets **no cookies**. |
+| `POST` | `/api/v1/auth/native/refresh` | JSON body `refresh_token` | Native desktop/mobile flow: rotates single-use refresh token from JSON body only (cookies ignored). Sets **no cookies**. |
+| `POST` | `/api/v1/auth/native/logout` | Bearer JWT | Native desktop/mobile flow: revokes active session server-side. Client must delete stored token from OS secure storage. |
 | `GET` | `/api/v1/auth/me` | Bearer JWT | Returns authenticated user profile. |
 | `GET` | `/api/v1/auth/sessions` | Bearer JWT | Lists caller's server-side sessions (never exposes token hashes). |
 | `DELETE` | `/api/v1/auth/sessions/{id}` | Bearer JWT | Revokes a specific session owned by caller. |
@@ -63,6 +67,12 @@ Paginated endpoints populate `"pagination": {"total": 12, "limit": 50, "offset":
 | `GET` | `/api/v1/system/info` | **Owner** | Safe runtime flags (`autonomy_mode`, `redis_enabled`, `db_pool_size`, `ai_engine_loaded: false`). |
 | `GET` | `/api/v1/system/config` | **Owner** | Lists system config entries (`is_secret=true` values always returned as `[REDACTED]`). |
 | `PUT` | `/api/v1/system/config` | **Owner** | Upserts config (encrypts secrets with Fernet before DB write; blocks mutating `autonomy_mode`). |
+
+### Authentication Transport Separation (Task 2.2)
+
+- **Native Desktop / Mobile Clients (`/api/v1/auth/native/*`):** Primary approved transport. Receive `refresh_token` + `refresh_expires_at` in JSON and **must** store them exclusively in OS-protected secure storage (macOS Keychain, Windows Credential Manager, Linux Secret Service, iOS Keychain, or Android Keystore). Zero cookies are ever set.
+- **Cookie-Based Flow (`/api/v1/auth/*`):** Strictly cookie-backed (`HttpOnly`, `SameSite=Strict`, `Secure=true` in production, scoped to `/api/v1/auth`). JSON responses **never** include `refresh_token`.
+- Both flows share the same short-lived access JWT (`15m`, `read_only: true`), single-use row-locked refresh rotation, and server-side `auth_sessions` revocation.
 
 ## 3. Explicitly Absent Endpoints
 

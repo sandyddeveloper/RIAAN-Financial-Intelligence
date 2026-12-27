@@ -37,7 +37,7 @@ def get_secret_cipher(settings: Settings = Depends(get_app_settings)) -> SecretC
 
 async def get_auth_context(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
-    db: AsyncSession = Depends(get_db_session),
+    db: AsyncSession = Depends(get_db_session, scope="function"),
     settings: Settings = Depends(get_app_settings),
 ) -> AuthenticatedContext:
     if credentials is None or credentials.scheme.lower() != "bearer":
