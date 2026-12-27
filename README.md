@@ -1,2 +1,27 @@
-# RIAAN-Financial-Intelligence
-RIAAN Wealth is a local-first AI investment manager that analyses stocks, mutual funds, ETFs, global markets, and crypto. Track your portfolio, understand risks, monitor performance, and receive intelligent investment recommendations — all while keeping your financial data private and under your control.
+# RIAAN Wealth
+
+### Your Personal AI Investment Intelligence
+
+RIAAN Wealth is a privacy-focused, AI-powered personal investment intelligence platform designed to help you understand, monitor, and manage your financial portfolio with confidence.
+
+Powered by a locally hosted AI engine, RIAAN analyses stocks, mutual funds, ETFs, global markets, and cryptocurrencies to deliver meaningful insights, portfolio analytics, risk assessments, and intelligent investment recommendations.
+
+Connect your investment data, track your wealth across markets, understand portfolio performance, discover opportunities, and make informed financial decisions — all from one unified platform.
+
+## Key Features
+
+- **AI Investment Intelligence:** Research and analyse financial markets using specialised AI agents.
+- **Mutual Fund Analytics:** Track NAV, SIPs, returns, fund performance, and portfolio allocation.
+- **Stock Market Analysis:** Analyse Indian and international equities, trends, and fundamentals.
+- **Unified Portfolio:** Monitor investments across multiple asset classes in one dashboard.
+- **Risk Intelligence:** Understand diversification, exposure, volatility, and portfolio risks.
+- **Smart Recommendations:** Receive AI-generated insights and investment suggestions.
+- **Performance Tracking:** Calculate returns, profit and loss, asset allocation, and portfolio growth.
+- **Privacy-First Architecture:** Run the AI engine locally and maintain control over your financial information.
+- **Web & Mobile Access:** Access your financial intelligence from your desktop or smartphone.
+
+## Our Philosophy
+
+RIAAN doesn't make financial decisions for you. It empowers you with the intelligence, research, and clarity needed to make better decisions.
+
+**RIAAN Wealth — Your Wealth. Your Intelligence. Your Decisions.**
