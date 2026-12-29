@@ -207,6 +207,10 @@ def calculate_corporate_action(
         raw_units = CALC_CONTEXT.divide(reinv_amt_inst, price_dec)
         reinvested = quantize_qty(_floor_to_scale(raw_units, eff_scale))
         residual = quantize_qty(raw_units - reinvested)
+        actual_invested_inst = round_half_even_6(CALC_CONTEXT.multiply(reinvested, price_dec))
+        actual_invested_base = round_half_even_6(
+            CALC_CONTEXT.multiply(actual_invested_inst, reinvestment_fx_to_base)
+        )
         return CorporateActionCalcResult(
             action_type=action_type,
             eligible_quantity=quantize_qty(eligible_quantity),
@@ -218,10 +222,10 @@ def calculate_corporate_action(
             tax_withheld=tax_dec,
             net_cash_amount=net,
             allocated_target_cost_base=_ZERO_FIAT,
-            retained_parent_cost_base=quantize_fiat(eligible_cost_basis_base + net_base),
+            retained_parent_cost_base=quantize_fiat(eligible_cost_basis_base + actual_invested_base),
             reinvested_units=reinvested,
             requires_manual_review=False,
-            reinvestment_amount_inst=reinv_amt_inst,
+            reinvestment_amount_inst=actual_invested_inst,
         )
 
     if action_type == CorporateActionType.MERGER:

@@ -320,6 +320,6 @@ def test_cross_currency_dividend_reinvestment_calculation() -> None:
         reinvestment_fx_to_base=Decimal("84"),
     )
     assert res.net_cash_amount == Decimal("10000.000000")
-    assert res.reinvestment_amount_inst == Decimal("119.047619")
+    assert res.reinvestment_amount_inst == Decimal("100.000000")
     assert res.reinvested_units == Decimal("1.000000000000")
     assert res.calculated_new_qty == Decimal("11.000000000000")

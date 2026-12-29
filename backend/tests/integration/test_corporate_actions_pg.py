@@ -1232,10 +1232,26 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                 )
                 assert len(zm_appl.generated_transaction_ids) == 1
 
-                # Rev 2 Finding 2 & Rev 3: Cross-currency dividend reinvestment converts INR dividend -> USD -> units
-                # AND binds reinvestment FX into preview hash.
-                # 10 shares of inst_usd (USD), INR 1,000/share dividend -> INR 10,000; USD/INR = 84 -> USD 119.047619;
-                # at $100 USD NAV -> 1 whole USD share.
+                # Rev 2 Finding 2 & Rev 3 & Rev 4: Cross-currency dividend reinvestment converts INR dividend -> USD -> units
+                # AND capitalizes ONLY reinvested_units * NAV (1 * $100 = $100), retaining unused $19.047619 (INR 1,600) in cash.
+                cash_inr_before = (
+                    await session.execute(
+                        select(CashBalance.settled_balance).where(
+                            CashBalance.portfolio_id == p_id,
+                            CashBalance.account_id == a_id,
+                            CashBalance.currency == "INR",
+                        )
+                    )
+                ).scalar_one()
+                cash_usd_before = (
+                    await session.execute(
+                        select(CashBalance.settled_balance).where(
+                            CashBalance.portfolio_id == p_id,
+                            CashBalance.account_id == a_id,
+                            CashBalance.currency == "USD",
+                        )
+                    )
+                ).scalar_one()
                 reinv_ca_ok = await ev_svc.create_event(
                     user_id=owner_id,
                     req=CreateCorporateActionRequest(
@@ -1277,16 +1293,40 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                 assert reinv_txn.txn_type == "REINVESTMENT"
                 assert reinv_txn.currency == "USD"
                 assert reinv_txn.fx_rate_to_base == Decimal("84.0000000000")
-                assert reinv_txn.net_amount == Decimal("119.047619")
+                assert reinv_txn.net_amount == Decimal("100.000000")
                 reinv_entries = (
                     await session.execute(
                         select(TransactionEntry).where(TransactionEntry.transaction_id == reinv_txn.id)
                     )
                 ).scalars().all()
                 asset_leg = next(e for e in reinv_entries if e.entry_account_type == "ASSET_POSITION")
+                cash_leg = next(e for e in reinv_entries if e.entry_account_type == "CASH")
                 assert asset_leg.quantity == Decimal("1.000000000000")
-                assert asset_leg.amount == Decimal("119.047619")
-                assert asset_leg.base_amount == Decimal("9999.999996")
+                assert asset_leg.amount == Decimal("100.000000")
+                assert asset_leg.base_amount == Decimal("8400.000000")
+                assert cash_leg.amount == Decimal("100.000000")
+                assert cash_leg.base_amount == Decimal("8400.000000")
+
+                cash_inr_after = (
+                    await session.execute(
+                        select(CashBalance.settled_balance).where(
+                            CashBalance.portfolio_id == p_id,
+                            CashBalance.account_id == a_id,
+                            CashBalance.currency == "INR",
+                        )
+                    )
+                ).scalar_one()
+                cash_usd_after = (
+                    await session.execute(
+                        select(CashBalance.settled_balance).where(
+                            CashBalance.portfolio_id == p_id,
+                            CashBalance.account_id == a_id,
+                            CashBalance.currency == "USD",
+                        )
+                    )
+                ).scalar_one()
+                assert cash_inr_after - cash_inr_before == Decimal("10000.000000")
+                assert cash_usd_after - cash_usd_before == Decimal("-100.000000")
 
                 reinv_ca = await ev_svc.create_event(
                     user_id=owner_id,
