@@ -185,9 +185,7 @@ def classify_price_freshness(
 
     if candidate.price_type == "SPOT" or valuation_basis == "spot_24x7":
         age_hours = (as_of_ts.astimezone(timezone.utc) - candidate.price_timestamp.astimezone(timezone.utc)).total_seconds() / 3600.0
-        if age_hours < 0:
-            age_hours = 0.0
-        if age_hours > 48.0:
+        if age_hours < 0 or age_hours > 48.0:
             return "MISSING"
         if valuation_mode == "live":
             if age_hours <= 1.0:
@@ -227,9 +225,7 @@ def classify_fx_freshness(
 
     if candidate.rate_type == "SPOT":
         age_hours = (as_of_ts.astimezone(timezone.utc) - candidate.rate_timestamp.astimezone(timezone.utc)).total_seconds() / 3600.0
-        if age_hours < 0:
-            age_hours = 0.0
-        if age_hours > 48.0:
+        if age_hours < 0 or age_hours > 48.0:
             return "MISSING"
         if valuation_mode == "live":
             if age_hours <= 1.0:
@@ -276,6 +272,21 @@ def resolve_fx_rate(
             rate_timestamp=as_of_ts,
             provider_code=None,
             freshness="FRESH",
+        )
+
+    if direct is not None and (
+        direct.base_currency != from_currency or direct.quote_currency != to_currency
+    ):
+        raise InvalidFinancialValueError(
+            f"Direct FX candidate {direct.base_currency}/{direct.quote_currency} "
+            f"does not match requested pair {from_currency}/{to_currency}."
+        )
+    if inverse is not None and (
+        inverse.base_currency != to_currency or inverse.quote_currency != from_currency
+    ):
+        raise InvalidFinancialValueError(
+            f"Inverse FX candidate {inverse.base_currency}/{inverse.quote_currency} "
+            f"does not match requested inverse pair {to_currency}/{from_currency}."
         )
 
     direct_fresh = classify_fx_freshness(
@@ -375,6 +386,18 @@ def value_holding(
     cost_base = quantize_fiat(holding.cost_basis_base)
     realized_base = quantize_fiat(holding.realized_pnl_cum_base)
     warnings: list[dict[str, Any]] = []
+
+    if price_candidate is not None:
+        if price_candidate.instrument_id != holding.instrument_id:
+            raise InvalidFinancialValueError(
+                f"Price candidate instrument_id {price_candidate.instrument_id} "
+                f"does not match holding instrument_id {holding.instrument_id}."
+            )
+        if price_candidate.currency != holding.native_currency:
+            raise InvalidFinancialValueError(
+                f"Price candidate currency {price_candidate.currency} "
+                f"does not match holding currency {holding.native_currency}."
+            )
 
     price_fresh = classify_price_freshness(
         valuation_basis=holding.valuation_basis,

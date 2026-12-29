@@ -237,3 +237,139 @@ def test_missing_price_produces_incomplete_with_no_fabricated_total() -> None:
     assert agg.missing_price_count == 1
     assert agg.total_market_value is None
     assert agg.unrealized_pnl is None
+
+
+def test_future_dated_spot_quotes_are_missing_in_both_modes() -> None:
+    future_px = PriceCandidate(
+        instrument_id=_INST_ID,
+        provider_code="ccxt_public",
+        price_date=date(2026, 12, 25),
+        price_timestamp=datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc),
+        price_type="SPOT",
+        close_price=Decimal("91000"),
+        currency="USD",
+    )
+    future_fx = FxCandidate(
+        base_currency="USD",
+        quote_currency="INR",
+        rate=Decimal("85"),
+        rate_date=date(2026, 12, 25),
+        rate_timestamp=datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc),
+        rate_type="SPOT",
+        provider_code="ccxt_public",
+    )
+    as_of = datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc)
+    for mode in ("daily_snapshot", "live"):
+        assert (
+            classify_price_freshness(
+                valuation_basis="spot_24x7",
+                candidate=future_px,
+                valuation_date=date(2026, 12, 24),
+                as_of_ts=as_of,
+                valuation_mode=mode,
+            )
+            == "MISSING"
+        )
+        assert (
+            classify_fx_freshness(
+                candidate=future_fx,
+                valuation_date=date(2026, 12, 24),
+                as_of_ts=as_of,
+                valuation_mode=mode,
+            )
+            == "MISSING"
+        )
+
+
+def test_candidate_identity_mismatches_are_rejected() -> None:
+    holding = HoldingInput(
+        account_id=_ACC_ID,
+        instrument_id=_INST_ID,
+        symbol="AAPL",
+        asset_group="equity",
+        valuation_basis="market_close",
+        native_currency="USD",
+        quantity=Decimal("10"),
+        cost_basis_native=Decimal("1000"),
+        cost_basis_base=Decimal("84000"),
+        realized_pnl_cum_base=Decimal("0"),
+    )
+    as_of = datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc)
+
+    # Wrong instrument_id
+    with pytest.raises(InvalidFinancialValueError):
+        value_holding(
+            holding=holding,
+            base_currency="INR",
+            price_candidate=PriceCandidate(
+                instrument_id=_ACC_ID,
+                provider_code="yfinance",
+                price_date=date(2026, 12, 24),
+                price_timestamp=as_of,
+                price_type="EOD_CLOSE",
+                close_price=Decimal("120"),
+                currency="USD",
+            ),
+            direct_fx=None,
+            inverse_fx=None,
+            valuation_date=date(2026, 12, 24),
+            as_of_ts=as_of,
+        )
+
+    # Wrong price currency
+    with pytest.raises(InvalidFinancialValueError):
+        value_holding(
+            holding=holding,
+            base_currency="INR",
+            price_candidate=PriceCandidate(
+                instrument_id=_INST_ID,
+                provider_code="yfinance",
+                price_date=date(2026, 12, 24),
+                price_timestamp=as_of,
+                price_type="EOD_CLOSE",
+                close_price=Decimal("120"),
+                currency="INR",
+            ),
+            direct_fx=None,
+            inverse_fx=None,
+            valuation_date=date(2026, 12, 24),
+            as_of_ts=as_of,
+        )
+
+    # Wrong direct FX pair
+    with pytest.raises(InvalidFinancialValueError):
+        resolve_fx_rate(
+            from_currency="USD",
+            to_currency="INR",
+            direct=FxCandidate(
+                base_currency="EUR",
+                quote_currency="INR",
+                rate=Decimal("90"),
+                rate_date=date(2026, 12, 24),
+                rate_timestamp=as_of,
+                rate_type="REFERENCE_EOD",
+                provider_code="rbi_dbie",
+            ),
+            inverse=None,
+            valuation_date=date(2026, 12, 24),
+            as_of_ts=as_of,
+        )
+
+    # Wrong inverse FX pair
+    with pytest.raises(InvalidFinancialValueError):
+        resolve_fx_rate(
+            from_currency="USD",
+            to_currency="INR",
+            direct=None,
+            inverse=FxCandidate(
+                base_currency="INR",
+                quote_currency="EUR",
+                rate=Decimal("0.011"),
+                rate_date=date(2026, 12, 24),
+                rate_timestamp=as_of,
+                rate_type="REFERENCE_EOD",
+                provider_code="rbi_dbie",
+            ),
+            valuation_date=date(2026, 12, 24),
+            as_of_ts=as_of,
+        )
