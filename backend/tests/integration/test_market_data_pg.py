@@ -359,3 +359,71 @@ async def test_market_data_price_and_fx_ingestion_idempotency_backfill_and_concu
         assert len(latest_fx) == 1
         assert latest_fx[0].rate_timestamp == t4
         assert latest_fx[0].rate == Decimal("84.5000000000")
+
+    # 5. Provider last_success_at is monotonic (backfill with older fetched_at & concurrent fetched_at).
+    t5 = datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc)
+    t6 = datetime(2026, 12, 26, 10, 0, tzinfo=timezone.utc)
+    async with factory() as s_mono:
+        async with s_mono.begin():
+            await s_mono.execute(
+                text("UPDATE data_providers SET last_success_at = NULL WHERE code = 'nse_bhavcopy'")
+            )
+            svc_m = MarketDataService(s_mono)
+            await svc_m.ingest_price(
+                req=IngestPriceRequest(
+                    instrument_id=inst_id,
+                    provider_code="nse_bhavcopy",
+                    price_date=date(2026, 12, 25),
+                    price_timestamp=t5,
+                    interval="1D",
+                    price_type="EOD_CLOSE",
+                    close_price="1880.00",
+                    currency="INR",
+                    fetched_at=t5,
+                )
+            )
+            # Older backfill with fetched_at=t1 must NOT move last_success_at backwards.
+            await svc_m.ingest_price(
+                req=IngestPriceRequest(
+                    instrument_id=inst_id,
+                    provider_code="nse_bhavcopy",
+                    price_date=date(2026, 12, 19),
+                    price_timestamp=datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc),
+                    interval="1D",
+                    price_type="EOD_CLOSE",
+                    close_price="1810.00",
+                    currency="INR",
+                    fetched_at=t1,
+                )
+            )
+        prov_after_backfill = (
+            await s_mono.execute(select(DataProvider).where(DataProvider.code == "nse_bhavcopy"))
+        ).scalar_one()
+        assert prov_after_backfill.last_success_at == t5
+
+    async def _ingest_with_fetched(ts: datetime, d: date, fetched: datetime) -> None:
+        async with factory() as s_mc:
+            async with s_mc.begin():
+                await MarketDataService(s_mc).ingest_fx_rate(
+                    req=IngestFxRateRequest(
+                        base_currency="USD",
+                        quote_currency="INR",
+                        rate="84.6000000000",
+                        rate_date=d,
+                        rate_timestamp=ts,
+                        rate_type="REFERENCE_EOD",
+                        provider_code="nse_bhavcopy",
+                        fetched_at=fetched,
+                    )
+                )
+
+    await asyncio.gather(
+        _ingest_with_fetched(t5, date(2026, 12, 25), t2),
+        _ingest_with_fetched(t6, date(2026, 12, 26), t6),
+    )
+
+    async with factory() as s_prov_chk:
+        prov_final = (
+            await s_prov_chk.execute(select(DataProvider).where(DataProvider.code == "nse_bhavcopy"))
+        ).scalar_one()
+        assert prov_final.last_success_at == t6

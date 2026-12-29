@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from uuid import UUID
 
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.accounting import CurrencyExchangeRate, PriceHistory
@@ -25,6 +25,22 @@ class MarketDataRepository:
     async def get_provider_by_id(self, *, provider_id: UUID) -> DataProvider | None:
         stmt = select(DataProvider).where(DataProvider.id == provider_id)
         return (await self._db.execute(stmt)).scalar_one_or_none()
+
+    async def touch_provider_last_success(
+        self, *, provider_id: UUID, fetched_at: datetime
+    ) -> None:
+        """Monotonically advance ``DataProvider.last_success_at`` without moving backwards."""
+        stmt = (
+            update(DataProvider)
+            .where(DataProvider.id == provider_id)
+            .values(
+                last_success_at=func.coalesce(
+                    func.greatest(DataProvider.last_success_at, fetched_at),
+                    fetched_at,
+                )
+            )
+        )
+        await self._db.execute(stmt)
 
     async def acquire_price_latest_lock(self, *, instrument_id: UUID, is_adjusted: bool) -> None:
         """Serialize concurrent ``is_latest`` maintenance for ``(instrument_id, is_adjusted)``."""

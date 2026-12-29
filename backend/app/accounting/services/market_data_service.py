@@ -268,7 +268,9 @@ class MarketDataService:
             checksum_sha256=checksum,
         )
         saved, created = await self._repo.upsert_price(row)
-        provider.last_success_at = fetched_at
+        await self._repo.touch_provider_last_success(
+            provider_id=provider.id, fetched_at=fetched_at
+        )
         await self._db.flush()
         return _to_price_output(saved, provider_code=provider.code), created
 
@@ -307,6 +309,8 @@ class MarketDataService:
             fetched_at=fetched_at,
         )
         saved, created = await self._repo.upsert_fx_rate(row)
-        provider.last_success_at = fetched_at
+        await self._repo.touch_provider_last_success(
+            provider_id=provider.id, fetched_at=fetched_at
+        )
         await self._db.flush()
         return _to_fx_output(saved, provider_code=provider.code), created
