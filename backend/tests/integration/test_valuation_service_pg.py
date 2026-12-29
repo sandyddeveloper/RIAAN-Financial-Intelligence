@@ -629,10 +629,12 @@ async def test_portfolio_valuation_service_end_to_end_pg(db_engine: AsyncEngine)
             assert res_dir_pref.holdings[0].fx_rate_type == "SPOT"
             assert res_dir_pref.holdings[0].fx_rate_used == Decimal("84.0000000000")
 
-    # Deterministic concurrency test: hold portfolio lock in posting txn, verify valuation blocks until commit,
-    # then verify valuation observes the committed 25,000 INR deposit immediately upon lock release.
+    # Deterministic concurrency test: hold portfolio lock in posting txn, observe valuation backend PID
+    # waiting on ('Lock', 'advisory') in pg_stat_activity, then release commit and verify 158,600 INR.
     lock_acquired = asyncio.Event()
     release_commit = asyncio.Event()
+    val_pid_ready = asyncio.Event()
+    val_pid_box: list[int] = []
 
     async def _locked_post() -> None:
         async with factory() as s_cp:
@@ -666,6 +668,9 @@ async def test_portfolio_valuation_service_end_to_end_pg(db_engine: AsyncEngine)
         await lock_acquired.wait()
         async with factory() as s_cv:
             async with s_cv.begin():
+                pid = (await s_cv.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                val_pid_box.append(int(pid))
+                val_pid_ready.set()
                 out = await PortfolioValuationService(s_cv).compute_valuation(
                     user_id=owner_id,
                     portfolio_id=p_spot_id,
@@ -677,9 +682,24 @@ async def test_portfolio_valuation_service_end_to_end_pg(db_engine: AsyncEngine)
 
     post_task = asyncio.create_task(_locked_post())
     val_task = asyncio.create_task(_blocked_val())
-    await lock_acquired.wait()
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(asyncio.shield(val_task), timeout=0.25)
+    await val_pid_ready.wait()
+    val_pid = val_pid_box[0]
+    observed_lock_wait = False
+    async with factory() as s_obs:
+        for _ in range(40):
+            row = (
+                await s_obs.execute(
+                    text(
+                        "SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE pid = :pid"
+                    ),
+                    {"pid": val_pid},
+                )
+            ).first()
+            if row is not None and row[0] == "Lock" and row[1] == "advisory":
+                observed_lock_wait = True
+                break
+            await asyncio.sleep(0.05)
+    assert observed_lock_wait is True
     release_commit.set()
     await post_task
     mv_conc = await val_task
