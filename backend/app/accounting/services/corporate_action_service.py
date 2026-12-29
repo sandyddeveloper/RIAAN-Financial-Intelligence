@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -76,7 +76,6 @@ from app.core.audit import append_audit_event
 from app.core.exceptions import NotFoundError
 from app.core.logging import redact_text
 from app.db.models.accounting import (
-    CashBalance,
     CorporateAction,
     CorporateActionApplication,
     DividendRecord,
@@ -2045,12 +2044,17 @@ class CorporateActionApplicationService:
                         if inst_currency == portfolio_base_currency
                         else round_half_even_6(CALC_CONTEXT.divide(sub_base, tgt_inst_fx))
                     )
+                    inst_unit_price = (
+                        quantize_price(CALC_CONTEXT.divide(inst_amt, sub_qty))
+                        if sub_qty > _ZERO_QTY
+                        else ca.issue_price_per_unit
+                    )
                     rights_legs = (
                         JournalLegInput(
                             "ASSET_POSITION", "DEBIT", inst_amt, inst_currency,
                             fx_rate_to_base=tgt_inst_fx,
                             instrument_id=ca.instrument_id, quantity=sub_qty,
-                            unit_price=ca.issue_price_per_unit,
+                            unit_price=inst_unit_price,
                         ),
                         JournalLegInput(
                             "FX_GAIN_LOSS", "CREDIT", inst_amt, inst_currency,
@@ -2247,20 +2251,41 @@ class CorporateActionApplicationService:
             realized_cum = quantize_fiat(realized_cum + snap.realized_pnl_cum_base)
             if snap.quantity > _ZERO_QTY:
                 total_cost = quantize_fiat(total_cost + snap.cost_basis_base)
-        cash_stmt = select(CashBalance).where(
-            CashBalance.user_id == user_id,
-            CashBalance.portfolio_id == portfolio_id,
+        cash_hist_stmt = (
+            select(
+                TransactionEntry.currency,
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (TransactionEntry.direction == "DEBIT", TransactionEntry.amount),
+                            else_=-TransactionEntry.amount,
+                        )
+                    ),
+                    _ZERO_FIAT,
+                ).label("net_cash"),
+            )
+            .join(Transaction, TransactionEntry.transaction_id == Transaction.id)
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.portfolio_id == portfolio_id,
+                Transaction.trade_date <= valuation_date,
+                Transaction.status == "posted",
+                TransactionEntry.entry_account_type == "CASH",
+            )
+            .group_by(TransactionEntry.currency)
         )
-        cash_rows = list((await self._db.execute(cash_stmt)).scalars().all())
+        cash_rows = (await self._db.execute(cash_hist_stmt)).all()
         converted_cash = _ZERO_FIAT
         missing_cash_fx = False
-        for c in cash_rows:
-            row_total = c.settled_balance + c.unsettled_receivable + c.unconfirmed_receivable
-            if c.currency == val.base_currency:
+        for ccy, row_total_raw in cash_rows:
+            row_total = quantize_fiat(row_total_raw)
+            if row_total == _ZERO_FIAT:
+                continue
+            if ccy == val.base_currency:
                 converted_cash = quantize_fiat(converted_cash + row_total)
             else:
                 fx_row = await self._ca_repo.get_fx_rate(
-                    base_currency=c.currency,
+                    base_currency=ccy,
                     quote_currency=val.base_currency,
                     on_or_before=valuation_date,
                 )

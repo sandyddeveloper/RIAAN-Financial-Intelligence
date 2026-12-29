@@ -277,6 +277,9 @@ def calculate_corporate_action(
             else (_ZERO_FIAT if residual == _ZERO_QTY else None)
         )
         if boot_cash > _ZERO_FIAT:
+            if dividend_fx_to_base <= Decimal("0"):
+                raise InvalidFinancialValueError("dividend_fx_to_base must be strictly positive.")
+            boot_cash_base = round_half_even_6(CALC_CONTEXT.multiply(boot_cash, dividend_fx_to_base))
             if cost_allocation_ratio is not None:
                 if cost_allocation_ratio <= Decimal("0") or cost_allocation_ratio >= Decimal("1"):
                     raise InvalidFinancialValueError(
@@ -286,10 +289,17 @@ def calculate_corporate_action(
                     CALC_CONTEXT.multiply(orig_cost_base, cost_allocation_ratio)
                 )
             else:
-                boot_cost = min(orig_cost_base, boot_cash)
+                boot_cost = min(orig_cost_base, boot_cash_base)
                 target_cost = quantize_fiat(orig_cost_base - boot_cost)
         else:
             target_cost = orig_cost_base
+        if reinvestment_fx_to_base <= Decimal("0"):
+            raise InvalidFinancialValueError("reinvestment_fx_to_base must be strictly positive.")
+        target_cost_native = (
+            target_cost
+            if reinvestment_fx_to_base == Decimal("1")
+            else round_half_even_6(CALC_CONTEXT.divide(target_cost, reinvestment_fx_to_base))
+        )
         return CorporateActionCalcResult(
             action_type=action_type,
             eligible_quantity=quantize_qty(eligible_quantity),
@@ -305,7 +315,7 @@ def calculate_corporate_action(
             reinvested_units=None,
             requires_manual_review=manual_review,
             eligible_cost_basis_native=orig_cost_native,
-            allocated_target_cost_native=target_cost,
+            allocated_target_cost_native=target_cost_native,
             retained_parent_cost_native=_ZERO_FIAT,
         )
 

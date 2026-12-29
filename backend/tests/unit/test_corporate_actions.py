@@ -280,6 +280,26 @@ def test_merger_cash_boot_cost_basis_allocation() -> None:
     assert m1b.cash_in_lieu_expected == Decimal("100.000000")
     assert m1b.requires_manual_review is False
 
+    # 1c) Cross-currency merger cash boot: USD cash boot converted to INR base before cost allocation.
+    m1c = calculate_corporate_action(
+        action_type=CorporateActionType.MERGER,
+        eligible_quantity=Decimal("1"),
+        eligible_cost_basis_base=Decimal("10000"),
+        eligible_cost_basis_native=Decimal("10000"),
+        quantity_scale=0,
+        allows_fractional=False,
+        ratio_numerator=Decimal("1"),
+        ratio_denominator=Decimal("1"),
+        cash_per_unit=Decimal("50"),
+        dividend_fx_to_base=Decimal("84"),
+        reinvestment_fx_to_base=Decimal("84"),
+        target_instrument_id=UUID("55555555-5555-5555-5555-555555555555"),
+    )
+    assert m1c.gross_cash_amount == Decimal("50.000000")
+    # 50 USD * 84 = 4200 INR boot -> target_cost_base = 10000 - 4200 = 5800 INR; native = 5800 / 84 = 69.047619 USD.
+    assert m1c.allocated_target_cost_base == Decimal("5800.000000")
+    assert m1c.allocated_target_cost_native == Decimal("69.047619")
+
     # 2) Explicit cost_allocation_ratio splits original cost between target shares and cash boot.
     m2 = calculate_corporate_action(
         action_type=CorporateActionType.MERGER,

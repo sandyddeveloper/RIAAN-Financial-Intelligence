@@ -1707,6 +1707,19 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                     req=ApplyCorporateActionRequest(preview_sha256=r_prev.preview_sha256 or ""),
                 )
                 assert len(r_appl.generated_transaction_ids) == 1
+                from app.db.models.accounting import TransactionEntry
+                r_asset_entry = (
+                    await session.execute(
+                        select(TransactionEntry).where(
+                            TransactionEntry.transaction_id == r_appl.generated_transaction_ids[0],
+                            TransactionEntry.entry_account_type == "ASSET_POSITION",
+                        )
+                    )
+                ).scalar_one()
+                assert r_asset_entry.currency == "USD"
+                # 8400 INR / 86 (USD/INR on 2026-05-10) = 97.674419 USD -> 48.8372095000 USD/share.
+                assert r_asset_entry.amount == Decimal("97.674419")
+                assert r_asset_entry.unit_price == Decimal("48.8372095000")
 
                 # Rev 6 Verification Area 2: Dividend reversal allows superseding/new dividend without stale DividendRecord collision.
                 div_rev_ca = await ev_svc.create_event(
@@ -1765,6 +1778,148 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                     req=ApplyCorporateActionRequest(preview_sha256=dr_prev2.preview_sha256 or ""),
                 )
                 assert dr_appl2.application_status == "APPLIED"
+
+                # Rev 7 Bug 1: Cross-currency MERGER cash-boot cost allocation converts boot to base currency.
+                inst_xc_mrg = FinancialInstrument(
+                    category_id=eq_cat.id,
+                    canonical_symbol="REV7_XC_MRG",
+                    name="Rev7 Cross-Ccy Merger Src",
+                    exchange_code="NSE",
+                    currency="INR",
+                    quantity_scale=0,
+                    allows_fractional=False,
+                    valuation_basis="market_close",
+                    allows_short=False,
+                )
+                session.add(inst_xc_mrg)
+                await session.flush()
+                await PostingService(session).post_transaction(
+                    PostTransactionCommand(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        account_id=a_id,
+                        txn_type="BUY",
+                        trade_date=date(2026, 5, 16),
+                        settlement_date=date(2026, 5, 16),
+                        settlement_status="CONFIRMED",
+                        effective_at=datetime(2026, 5, 16, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("10000.00"),
+                        net_amount=Decimal("10000.00"),
+                        source_type="manual",
+                        idempotency_key="rev7-buy-xc-mrg",
+                        legs=(
+                            JournalLegInput(
+                                "ASSET_POSITION", "DEBIT", Decimal("10000.00"), "INR",
+                                instrument_id=inst_xc_mrg.id, quantity=Decimal("1"), unit_price=Decimal("10000.00"),
+                            ),
+                            JournalLegInput("CASH", "CREDIT", Decimal("10000.00"), "INR"),
+                        ),
+                    )
+                )
+                xc_mrg_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_xc_mrg.id,
+                        target_instrument_id=inst_usd_id,
+                        action_type=CorporateActionType.MERGER,
+                        ex_date=date(2026, 5, 20),
+                        ratio_numerator=Decimal("1"),
+                        ratio_denominator=Decimal("1"),
+                        cash_per_unit=Decimal("50"),
+                        currency="USD",
+                        external_event_key="rev7-xc-mrg-boot",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                xc_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=xc_mrg_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=xc_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=xc_prev.preview_sha256 or ""),
+                )
+                xc_appl = await app_svc.apply_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=xc_prev.id,
+                    req=ApplyCorporateActionRequest(preview_sha256=xc_prev.preview_sha256 or ""),
+                )
+                assert len(xc_appl.generated_transaction_ids) == 1
+                # 50 USD * 86 (latest USD/INR) = 4300 INR boot -> target cost base = 10000 - 4300 = 5700 INR (66.279070 USD).
+                xc_snap = (
+                    await session.execute(
+                        select(PositionSnapshot)
+                        .where(
+                            PositionSnapshot.portfolio_id == p_id,
+                            PositionSnapshot.account_id == a_id,
+                            PositionSnapshot.instrument_id == inst_usd_id,
+                        )
+                        .order_by(PositionSnapshot.as_of_date.desc())
+                    )
+                ).scalars().first()
+                assert xc_snap is not None
+                assert xc_snap.cost_basis_native == Decimal("66.279070")
+                assert xc_snap.cost_basis_base == Decimal("5700.000020")
+
+                # Rev 7 Bug 2: Historical valuation refresh uses cash up to valuation_date, not later cash movements.
+                hist_val = PortfolioValuation(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    valuation_date=date(2026, 2, 15),
+                    base_currency="INR",
+                    total_market_value=Decimal("100000.000000"),
+                    valued_market_value=Decimal("95000.000000"),
+                    cash_value=Decimal("0.000000"),
+                    total_invested_net=Decimal("100000.000000"),
+                    total_cost_basis=Decimal("0.000000"),
+                    unrealized_pnl=Decimal("0.000000"),
+                    realized_pnl_cum=Decimal("0.000000"),
+                    dividends_cum=Decimal("0.000000"),
+                    fees_cum=Decimal("0.000000"),
+                    taxes_cum=Decimal("0.000000"),
+                    completeness_status="COMPLETE",
+                    computed_at=datetime.now(timezone.utc),
+                )
+                session.add(hist_val)
+                await session.flush()
+                # Deposit 50,000 INR on 2026-06-01 (well AFTER 2026-01-05).
+                await PostingService(session).post_transaction(
+                    PostTransactionCommand(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        account_id=a_id,
+                        txn_type="DEPOSIT",
+                        trade_date=date(2026, 6, 1),
+                        settlement_date=date(2026, 6, 1),
+                        settlement_status="CONFIRMED",
+                        effective_at=datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("50000.00"),
+                        net_amount=Decimal("50000.00"),
+                        is_external_cash_flow=True,
+                        source_type="manual",
+                        idempotency_key="rev7-later-deposit",
+                        legs=(
+                            JournalLegInput("CASH", "DEBIT", Decimal("50000.00"), "INR"),
+                            JournalLegInput("EXTERNAL_CAPITAL", "CREDIT", Decimal("50000.00"), "INR"),
+                        ),
+                    )
+                )
+                await app_svc._refresh_existing_valuation(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    valuation_date=date(2026, 2, 15),
+                )
+                await session.flush()
+                # As of 2026-02-15: 95,000 INR + (-985 USD * 84 = -82,740 INR) = 12,260 INR.
+                # The 50,000 INR deposit on 2026-06-01 MUST NOT be included.
+                assert hist_val.cash_value == Decimal("12260.000000")
 
                 assert (await verify_audit_chain(session)).valid is True
     finally:
