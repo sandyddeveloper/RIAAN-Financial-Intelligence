@@ -17,7 +17,7 @@ The **Portfolio Accounting Engine** (`backend/app/accounting/` in future Task 3.
 2. **Immutable Double-Entry Ledger:** Every financial event writes a balanced `transactions` header plus two or more `transaction_entries` legs (total debits = total credits per currency). Committed rows are **never silently updated or deleted**. Corrections use compensating `REVERSAL` and/or `ADJUSTMENT` transactions linking back to the original transaction ID.
 3. **LLM Isolation:** Future AI agents (Tasks 5–6) receive only **read-only, pre-computed snapshots and provenance-tagged metrics** produced by this engine. No LLM may calculate, mutate, or override authoritative portfolio balances, P&L, cost basis, or XIRR.
 4. **Strict Read-Only Safety:** Imported broker statements, CAS files, and future read-only broker API syncs are strictly for passive analysis. No trading, order placement, SIP modification, redemption, withdrawal, or fund-transfer capability exists anywhere in this architecture.
-5. **Local-First Resource Efficiency:** Runs inside the existing FastAPI modular monolith against PostgreSQL 16 (single-user local host, CPU-only, low RAM, zero Redis/Celery requirement). Client surfaces are the **native desktop app and mobile companion** (no browser-based web dashboard).
+5. **Local-First Resource Efficiency:** Runs inside the existing FastAPI modular monolith against PostgreSQL 18 (single-user local host, CPU-only, low RAM, zero Redis/Celery requirement). Client surfaces are the **native desktop app and mobile companion** (no browser-based web dashboard).
 
 ---
 
@@ -46,7 +46,7 @@ flowchart TB
     end
 
     subgraph Data["Local Persistence"]
-        PG[("PostgreSQL 16<br/>7 Foundation Tables (unchanged)<br/>+ 19 Core Accounting Tables")]
+        PG[("PostgreSQL 18<br/>7 Foundation Tables (unchanged)<br/>+ 19 Core Accounting Tables")]
         VAULT["Encrypted Document Vault<br/>(Fernet at rest — CAS/Broker files)"]
         PARQUET["Optional Parquet Archive<br/>(Multi-year OHLCV bars, future Task 4/7)"]
     end
@@ -170,7 +170,7 @@ Task 3.1 intentionally refines and supersedes specific draft details from Task 1
 | Area | Task 1 Draft | Task 2/2.2 Approved Reality | Task 3.1 Decision |
 |---|---|---|---|
 | **Client Surfaces** | React/Vite browser web app + mobile | Native desktop + mobile companion (**no browser dashboard**) | Accounting APIs designed for native clients (`/auth/native/*`, stringified Decimals, pagination, ETag/incremental sync). |
-| **Background Infrastructure** | Redis 7 + dedicated worker required | Redis optional & disabled by default; lean local footprint | Accounting runs purely in-process against PostgreSQL 16; no Redis/Celery dependency. |
+| **Background Infrastructure** | Redis 7 + dedicated worker required | Redis optional & disabled by default; lean local footprint | Accounting runs purely in-process against PostgreSQL 18; no Redis/Celery dependency. |
 | **Audit Table** | `audit_logs` (`BIGSERIAL PK`, actor includes `'agent'`) | `audit_events` (`UUID PK`, `seq BIGINT`, actor in `user/system/scheduler/security`) | Reuse `audit_events` unchanged; trusted import/reconcile/CA processes log as `'system'` or `'scheduler'`. |
 | **Ledger Shape** | Single flat `transactions` table | Not yet implemented | Upgrade to normalized double-entry: `portfolios` + `accounts` + `transactions` + `transaction_entries` + `transaction_fees` + `cash_balances`. |
 | **Entity Naming** | `instruments`, `market_prices`, `historical_prices`, `nav_history`, `fx_rates`, `cas_imports`, `reconciliation_runs`, `holdings`, `portfolio_snapshots` | Not yet implemented | Normalized names per Task 3.1 spec; full mapping table in [`ACCOUNTING_DATABASE_SCHEMA.md`](file:///home/antigravity/sandyddeveloper/RIAAN-Financial-Intelligence/docs/architecture/accounting/ACCOUNTING_DATABASE_SCHEMA.md). |

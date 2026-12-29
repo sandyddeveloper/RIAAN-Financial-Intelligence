@@ -61,7 +61,7 @@ Matches Task 2's verified offline execution pattern (`pytest-socket`):
      - `rebuild_from_scratch() == incremental_projection()`.
      - Reversing a transaction restores cash (trade-date, settled, unsettled, unconfirmed), quantity, net fees, and cost basis exactly.
 
-4. **PostgreSQL 16 Integration & Concurrency Tests**
+4. **PostgreSQL 18 Integration & Concurrency Tests**
    - Full Alembic migration upgrade (`0001` → `0002` → downgrade `0001` → upgrade `0002`).
    - Deferred triggers block unbalanced `transaction_entries` AND aggregate/classification/reversal fee mismatches at `COMMIT` (including raw SQL two-fee ₹40+₹40 vs ₹100 test!).
    - Immutability triggers block `UPDATE`/`DELETE` on `transactions`, `transaction_entries`, `transaction_fees`, `dividend_records`.

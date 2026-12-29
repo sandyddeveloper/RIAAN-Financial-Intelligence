@@ -1,7 +1,7 @@
 # RIAAN Wealth — Accounting Database Schema Blueprint
 
 > **Task:** 3.1 (Architecture, Domain Model & Database Design — Documentation Only)
-> **Database Target:** PostgreSQL 16 + SQLAlchemy 2.x + Alembic (single-user local deployment)
+> **Database Target:** PostgreSQL 18 + SQLAlchemy 2.x + Alembic (single-user local deployment)
 > **Naming Conventions:** Inherits [`backend/app/db/base.py`](file:///home/antigravity/sandyddeveloper/RIAAN-Financial-Intelligence/backend/app/db/base.py) (`ix_`, `uq_`, `ck_`, `fk_`, `pk_`) and `UtcTimestampMixin` (`created_at`, `updated_at` as `TIMESTAMPTZ` UTC).
 > **Strict Rule:** **NO migrations or ORM models created in Task 3.1.** The 7 existing foundation tables are **100% unchanged**.
 

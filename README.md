@@ -24,7 +24,7 @@ Connect your investment data, track your wealth across markets, understand portf
 
 RIAAN Wealth is built around three private, locally controlled components:
 
-- **Local Python Backend:** FastAPI modular monolith with PostgreSQL 16, strict read-only enforcement, and local AI orchestration.
+- **Local Python Backend:** FastAPI modular monolith with PostgreSQL 18, strict read-only enforcement, and local AI orchestration.
 - **Desktop Application:** Dedicated native desktop experience for deep portfolio monitoring, research, and analysis.
 - **Mobile Companion:** Private smartphone companion app for alerts, portfolio snapshots, and reviewing recommendations.
 
