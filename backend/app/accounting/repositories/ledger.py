@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from uuid import UUID
 
 from sqlalchemy import func, select
@@ -11,6 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models.accounting import (
     CorporateAction,
     CorporateActionApplication,
+    CurrencyExchangeRate,
+    DividendRecord,
+    InstrumentIdentifier,
+    ReconciliationRecord,
     Transaction,
     TransactionEntry,
     TransactionFee,
@@ -174,6 +178,82 @@ class TransactionRepository:
         await self._db.flush()
         return transaction
 
+    async def list_instrument_activity_before_date(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        account_id: UUID,
+        instrument_id: UUID,
+        before_date: date,
+    ) -> list[Transaction]:
+        """Return all transactions touching ``instrument_id`` strictly before ``before_date``."""
+        txn_ids_stmt = (
+            select(TransactionEntry.transaction_id)
+            .where(TransactionEntry.instrument_id == instrument_id)
+            .distinct()
+        )
+        stmt = (
+            select(Transaction)
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.portfolio_id == portfolio_id,
+                Transaction.account_id == account_id,
+                Transaction.trade_date < before_date,
+                Transaction.id.in_(txn_ids_stmt),
+            )
+            .order_by(Transaction.trade_date.asc(), Transaction.sequence_no.asc())
+        )
+        return list((await self._db.execute(stmt)).scalars().all())
+
+    async def find_external_ca_matches(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        account_id: UUID,
+        instrument_id: UUID,
+        txn_types: tuple[str, ...],
+        ex_date: date,
+        window_days: int = 3,
+    ) -> list[Transaction]:
+        """Find non-corporate-action transactions matching type & date window for dedup."""
+        start_d = ex_date - timedelta(days=window_days)
+        end_d = ex_date + timedelta(days=window_days)
+        reversed_ids_stmt = (
+            select(Transaction.reverses_txn_id)
+            .where(
+                Transaction.portfolio_id == portfolio_id,
+                Transaction.reverses_txn_id.is_not(None),
+            )
+        )
+        stmt = (
+            select(Transaction)
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.portfolio_id == portfolio_id,
+                Transaction.account_id == account_id,
+                Transaction.txn_type.in_(txn_types),
+                Transaction.is_reversal.is_(False),
+                Transaction.source_type.notin_(("corporate_action", "system_reversal")),
+                Transaction.trade_date >= start_d,
+                Transaction.trade_date <= end_d,
+                Transaction.id.notin_(reversed_ids_stmt),
+            )
+            .order_by(Transaction.trade_date.asc(), Transaction.sequence_no.asc())
+        )
+        candidates = list((await self._db.execute(stmt)).scalars().all())
+        if not candidates:
+            return []
+        # Require instrument-linked entries to match instrument_id (never match instrument-less txns).
+        matched: list[Transaction] = []
+        for cand in candidates:
+            entries = await self.list_entries(transaction_id=cand.id)
+            inst_ids = {e.instrument_id for e in entries if e.instrument_id is not None}
+            if instrument_id in inst_ids:
+                matched.append(cand)
+        return matched
+
 
 class CorporateActionRepository:
     """Controlled access for global ``CorporateAction`` events and per-account applications."""
@@ -189,11 +269,230 @@ class CorporateActionRepository:
         )
         return (await self._db.execute(stmt)).scalar_one_or_none()
 
+    async def get_for_update(self, *, corporate_action_id: UUID) -> CorporateAction | None:
+        stmt = (
+            select(CorporateAction)
+            .where(CorporateAction.id == corporate_action_id)
+            .with_for_update()
+        )
+        return (await self._db.execute(stmt)).scalar_one_or_none()
+
+    async def get_event(self, *, corporate_action_id: UUID) -> CorporateAction | None:
+        stmt = select(CorporateAction).where(CorporateAction.id == corporate_action_id)
+        return (await self._db.execute(stmt)).scalar_one_or_none()
+
+    async def create_event(self, ca: CorporateAction) -> CorporateAction:
+        self._db.add(ca)
+        await self._db.flush()
+        return ca
+
+    async def flush(self) -> None:
+        await self._db.flush()
+
+    async def list_events(
+        self,
+        *,
+        instrument_id: UUID | None = None,
+        action_type: str | None = None,
+        event_status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[CorporateAction], int]:
+        base = select(CorporateAction)
+        count_stmt = select(func.count()).select_from(CorporateAction)
+        if instrument_id is not None:
+            base = base.where(CorporateAction.instrument_id == instrument_id)
+            count_stmt = count_stmt.where(CorporateAction.instrument_id == instrument_id)
+        if action_type is not None:
+            base = base.where(CorporateAction.action_type == action_type)
+            count_stmt = count_stmt.where(CorporateAction.action_type == action_type)
+        if event_status is not None:
+            base = base.where(CorporateAction.event_status == event_status)
+            count_stmt = count_stmt.where(CorporateAction.event_status == event_status)
+        total = int((await self._db.execute(count_stmt)).scalar_one())
+        stmt = (
+            base.order_by(CorporateAction.ex_date.desc(), CorporateAction.id.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = list((await self._db.execute(stmt)).scalars().all())
+        return rows, total
+
+    async def has_applied_applications(self, *, corporate_action_id: UUID) -> bool:
+        stmt = (
+            select(CorporateActionApplication.id)
+            .where(
+                CorporateActionApplication.corporate_action_id == corporate_action_id,
+                CorporateActionApplication.application_status == "APPLIED",
+            )
+            .limit(1)
+        )
+        return (await self._db.execute(stmt)).scalar_one_or_none() is not None
+
     async def get_application_by_id(
-        self, *, user_id: UUID, application_id: UUID
+        self, *, user_id: UUID, application_id: UUID, portfolio_id: UUID | None = None
     ) -> CorporateActionApplication | None:
         stmt = select(CorporateActionApplication).where(
             CorporateActionApplication.id == application_id,
             CorporateActionApplication.user_id == user_id,
         )
+        if portfolio_id is not None:
+            stmt = stmt.where(CorporateActionApplication.portfolio_id == portfolio_id)
         return (await self._db.execute(stmt)).scalar_one_or_none()
+
+    async def get_active_application(
+        self, *, user_id: UUID, corporate_action_id: UUID, account_id: UUID
+    ) -> CorporateActionApplication | None:
+        stmt = select(CorporateActionApplication).where(
+            CorporateActionApplication.user_id == user_id,
+            CorporateActionApplication.corporate_action_id == corporate_action_id,
+            CorporateActionApplication.account_id == account_id,
+            CorporateActionApplication.application_status.notin_(("REVERSED", "FAILED")),
+        )
+        return (await self._db.execute(stmt)).scalar_one_or_none()
+
+    async def next_application_seq(
+        self, *, corporate_action_id: UUID, account_id: UUID
+    ) -> int:
+        stmt = select(func.coalesce(func.max(CorporateActionApplication.application_seq), 0)).where(
+            CorporateActionApplication.corporate_action_id == corporate_action_id,
+            CorporateActionApplication.account_id == account_id,
+        )
+        return int((await self._db.execute(stmt)).scalar_one()) + 1
+
+    async def save_application(
+        self, app: CorporateActionApplication
+    ) -> CorporateActionApplication:
+        self._db.add(app)
+        await self._db.flush()
+        return app
+
+    async def list_applications(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        corporate_action_id: UUID | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[CorporateActionApplication], int]:
+        base = select(CorporateActionApplication).where(
+            CorporateActionApplication.user_id == user_id,
+            CorporateActionApplication.portfolio_id == portfolio_id,
+        )
+        count_stmt = select(func.count()).select_from(CorporateActionApplication).where(
+            CorporateActionApplication.user_id == user_id,
+            CorporateActionApplication.portfolio_id == portfolio_id,
+        )
+        if corporate_action_id is not None:
+            base = base.where(
+                CorporateActionApplication.corporate_action_id == corporate_action_id
+            )
+            count_stmt = count_stmt.where(
+                CorporateActionApplication.corporate_action_id == corporate_action_id
+            )
+        if status is not None:
+            base = base.where(CorporateActionApplication.application_status == status)
+            count_stmt = count_stmt.where(CorporateActionApplication.application_status == status)
+
+        total = int((await self._db.execute(count_stmt)).scalar_one())
+        stmt = (
+            base.order_by(
+                CorporateActionApplication.created_at.desc(),
+                CorporateActionApplication.id.asc(),
+            )
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = list((await self._db.execute(stmt)).scalars().all())
+        return rows, total
+
+    async def list_generated_transactions(
+        self, *, user_id: UUID, portfolio_id: UUID, application_id: UUID
+    ) -> list[Transaction]:
+        stmt = (
+            select(Transaction)
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.portfolio_id == portfolio_id,
+                Transaction.corporate_action_application_id == application_id,
+                Transaction.is_reversal.is_(False),
+            )
+            .order_by(Transaction.trade_date.asc(), Transaction.sequence_no.asc())
+        )
+        return list((await self._db.execute(stmt)).scalars().all())
+
+    async def get_dividend_by_ca_account(
+        self, *, user_id: UUID, account_id: UUID, corporate_action_id: UUID
+    ) -> DividendRecord | None:
+        stmt = select(DividendRecord).where(
+            DividendRecord.user_id == user_id,
+            DividendRecord.account_id == account_id,
+            DividendRecord.corporate_action_id == corporate_action_id,
+        )
+        return (await self._db.execute(stmt)).scalar_one_or_none()
+
+    async def create_dividend_record(self, record: DividendRecord) -> DividendRecord:
+        self._db.add(record)
+        await self._db.flush()
+        return record
+
+    async def get_fx_rate(
+        self, *, base_currency: str, quote_currency: str, on_or_before: date
+    ) -> CurrencyExchangeRate | None:
+        stmt = (
+            select(CurrencyExchangeRate)
+            .where(
+                CurrencyExchangeRate.base_currency == base_currency,
+                CurrencyExchangeRate.quote_currency == quote_currency,
+                CurrencyExchangeRate.rate_date <= on_or_before,
+            )
+            .order_by(CurrencyExchangeRate.rate_date.desc(), CurrencyExchangeRate.rate_timestamp.desc())
+            .limit(1)
+        )
+        return (await self._db.execute(stmt)).scalar_one_or_none()
+
+    async def create_reconciliation_record(
+        self, record: ReconciliationRecord
+    ) -> ReconciliationRecord:
+        self._db.add(record)
+        await self._db.flush()
+        return record
+
+    async def rotate_instrument_identifier(
+        self,
+        *,
+        instrument_id: UUID,
+        id_type: str,
+        new_value: str,
+        effective_date: date,
+    ) -> InstrumentIdentifier:
+        """Close prior active identifier of ``id_type`` without mutating history and add new one."""
+        stmt = (
+            select(InstrumentIdentifier)
+            .where(
+                InstrumentIdentifier.instrument_id == instrument_id,
+                InstrumentIdentifier.id_type == id_type,
+                InstrumentIdentifier.effective_to.is_(None),
+            )
+            .order_by(InstrumentIdentifier.effective_from.desc())
+        )
+        active_rows = list((await self._db.execute(stmt)).scalars().all())
+        prior_end = effective_date - timedelta(days=1)
+        for row in active_rows:
+            if row.effective_from <= prior_end:
+                row.effective_to = prior_end
+            row.is_primary = False
+
+        new_ident = InstrumentIdentifier(
+            instrument_id=instrument_id,
+            id_type=id_type,
+            id_value=new_value,
+            effective_from=effective_date,
+            effective_to=None,
+            is_primary=True,
+        )
+        self._db.add(new_ident)
+        await self._db.flush()
+        return new_ident

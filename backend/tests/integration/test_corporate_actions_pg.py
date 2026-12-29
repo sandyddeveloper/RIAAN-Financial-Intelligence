@@ -1,0 +1,1069 @@
+"""PostgreSQL 18 integration tests for Task 3.2 Phase 4 Corporate Actions Engine."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import date
+from decimal import Decimal
+from uuid import UUID, uuid4
+
+import pytest
+from app.accounting.errors import InvalidFinancialValueError
+from app.accounting.schemas.corporate_actions import (
+    AmendCorporateActionRequest,
+    ApplyCorporateActionRequest,
+    ApproveCorporateActionRequest,
+    CreateCorporateActionRequest,
+    PreviewCorporateActionRequest,
+    ReverseCorporateActionRequest,
+)
+from app.accounting.services.corporate_action_service import (
+    CorporateActionApplicationService,
+    CorporateActionEventService,
+)
+from app.accounting.types import CorporateActionEventStatus, CorporateActionType
+from app.core.audit import verify_audit_chain
+from app.db.models.accounting import (
+    AssetCategory,
+    CashBalance,
+    CurrencyExchangeRate,
+    DividendRecord,
+    FinancialInstrument,
+    InstrumentIdentifier,
+    PositionSnapshot,
+    ReconciliationRecord,
+)
+from app.main import create_app
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from tests.conftest import DEFAULT_TEST_DB_URL, make_test_settings
+from tests.integration.test_accounting_api import _seed_owner_and_viewer
+
+pytestmark = pytest.mark.integration
+
+_PREFIX = "/api/v1"
+
+
+async def _setup_portfolio_and_position(
+    client: AsyncClient, owner_hdr: dict[str, str], inst_id: UUID
+) -> tuple[str, str, str]:
+    p_id = (
+        await client.post(
+            f"{_PREFIX}/portfolios",
+            headers=owner_hdr,
+            json={"name": "CAPort", "base_currency": "INR", "is_default": True},
+        )
+    ).json()["data"]["id"]
+    a1_id = (
+        await client.post(
+            f"{_PREFIX}/portfolios/{p_id}/accounts",
+            headers=owner_hdr,
+            json={"account_type": "demat_equity", "institution_name": "Groww", "label": "Groww1", "base_currency": "INR"},
+        )
+    ).json()["data"]["id"]
+    a2_id = (
+        await client.post(
+            f"{_PREFIX}/portfolios/{p_id}/accounts",
+            headers=owner_hdr,
+            json={"account_type": "demat_equity", "institution_name": "Zerodha", "label": "Zerodha1", "base_currency": "INR"},
+        )
+    ).json()["data"]["id"]
+
+    # Deposit 50,000 and buy 10 shares @ 1,000 = 10,000 on 2026-12-10 in a1.
+    for key, acct, txn_type, legs, gross in (
+        (
+            "dep-a1", a1_id, "DEPOSIT",
+            [
+                {"entry_account_type": "CASH", "direction": "DEBIT", "amount": "50000", "currency": "INR"},
+                {"entry_account_type": "EXTERNAL_CAPITAL", "direction": "CREDIT", "amount": "50000", "currency": "INR"},
+            ],
+            "50000",
+        ),
+        (
+            "buy-a1", a1_id, "BUY",
+            [
+                {"entry_account_type": "ASSET_POSITION", "direction": "DEBIT", "amount": "10000", "currency": "INR", "instrument_id": str(inst_id), "quantity": "10"},
+                {"entry_account_type": "CASH", "direction": "CREDIT", "amount": "10000", "currency": "INR"},
+            ],
+            "10000",
+        ),
+    ):
+        r = await client.post(
+            f"{_PREFIX}/portfolios/{p_id}/transactions",
+            headers=owner_hdr,
+            json={
+                "account_id": acct,
+                "txn_type": txn_type,
+                "trade_date": "2026-12-10",
+                "settlement_date": "2026-12-10",
+                "settlement_status": "CONFIRMED",
+                "effective_at": "2026-12-10T10:00:00Z",
+                "currency": "INR",
+                "gross_amount": gross,
+                "net_amount": gross,
+                "is_external_cash_flow": txn_type == "DEPOSIT",
+                "source_type": "manual",
+                "idempotency_key": key,
+                "legs": legs,
+            },
+        )
+        assert r.status_code == 201
+
+    return p_id, a1_id, a2_id
+
+
+async def test_corporate_action_api_split_dividend_demerger_and_reversal(
+    db_engine: AsyncEngine,
+) -> None:
+    owner_hdr, viewer_hdr, inst_id = await _seed_owner_and_viewer(db_engine)
+    app = create_app(make_test_settings())
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+
+    # Seed a resulting demerger instrument.
+    res_inst_id = uuid4()
+    async with factory() as session:
+        async with session.begin():
+            eq_cat = (await session.execute(select(AssetCategory).where(AssetCategory.code == "IN_EQUITY"))).scalar_one()
+            session.add(
+                FinancialInstrument(
+                    id=res_inst_id,
+                    category_id=eq_cat.id,
+                    canonical_symbol="INFY_NEW",
+                    name="Infosys SpinCo",
+                    exchange_code="NSE",
+                    currency="INR",
+                    allows_fractional=False,
+                    quantity_scale=0,
+                    valuation_basis="market_close",
+                    allows_short=False,
+                    is_active=True,
+                )
+            )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            p_id, a1_id, a2_id = await _setup_portfolio_and_position(client, owner_hdr, inst_id)
+
+            # 1. Viewer cannot create corporate action (403).
+            r_v = await client.post(
+                f"{_PREFIX}/corporate-actions",
+                headers=viewer_hdr,
+                json={
+                    "instrument_id": str(inst_id),
+                    "action_type": "SPLIT",
+                    "ex_date": "2026-12-20",
+                    "ratio_numerator": "5",
+                    "ratio_denominator": "1",
+                    "external_event_key": "viewer-split",
+                },
+            )
+            assert r_v.status_code == 403
+
+            # 2. Create 5:1 SPLIT, amend before apply (version 1 -> 2), then preview/approve/apply on a1.
+            ca_res = await client.post(
+                f"{_PREFIX}/corporate-actions",
+                headers=owner_hdr,
+                json={
+                    "instrument_id": str(inst_id),
+                    "action_type": "SPLIT",
+                    "ex_date": "2026-12-20",
+                    "ratio_numerator": "2",
+                    "ratio_denominator": "1",
+                    "external_event_key": "infy-split-2026",
+                    "event_status": "verified",
+                },
+            )
+            assert ca_res.status_code == 201
+            ca_id = ca_res.json()["data"]["id"]
+
+            amend_res = await client.patch(
+                f"{_PREFIX}/corporate-actions/{ca_id}",
+                headers=owner_hdr,
+                json={"ratio_numerator": "5"},
+            )
+            assert amend_res.status_code == 200
+            assert amend_res.json()["data"]["event_version"] == 2
+
+            # Zero-holding account a2 -> SKIPPED_INELIGIBLE.
+            skip_res = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/{ca_id}/preview",
+                headers=owner_hdr,
+                json={"account_id": a2_id},
+            )
+            assert skip_res.status_code == 200
+            assert skip_res.json()["data"]["application_status"] == "SKIPPED_INELIGIBLE"
+
+            # Preview a1 -> 10 * 5 = 50 shares.
+            prev = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/{ca_id}/preview",
+                headers=owner_hdr,
+                json={"account_id": a1_id},
+            )
+            assert prev.status_code == 200
+            app_id = prev.json()["data"]["id"]
+            sha = prev.json()["data"]["preview_sha256"]
+            assert prev.json()["data"]["calculated_new_qty"] == "50.000000000000"
+
+            # Cross-user read returns 404; viewer write returns 403.
+            assert (
+                await client.get(
+                    f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{app_id}",
+                    headers=viewer_hdr,
+                )
+            ).status_code == 404
+            assert (
+                await client.post(
+                    f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{app_id}/approve",
+                    headers=viewer_hdr,
+                    json={"preview_sha256": sha},
+                )
+            ).status_code == 403
+
+            # Wrong preview hash -> 409 STALE_CORPORATE_ACTION_PREVIEW.
+            stale = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{app_id}/approve",
+                headers=owner_hdr,
+                json={"preview_sha256": "0" * 64},
+            )
+            assert stale.status_code == 409
+            assert stale.json()["error"]["code"] == "STALE_CORPORATE_ACTION_PREVIEW"
+
+            # Approve & Apply.
+            appr = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{app_id}/approve",
+                headers=owner_hdr,
+                json={"preview_sha256": sha},
+            )
+            assert appr.status_code == 200
+            assert appr.json()["data"]["application_status"] == "APPROVED"
+
+            appl = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{app_id}/apply",
+                headers=owner_hdr,
+                json={"preview_sha256": sha},
+            )
+            assert appl.status_code == 200
+            assert appl.json()["data"]["application_status"] == "APPLIED"
+
+            # Amending after APPLIED is blocked (409); supersede succeeds.
+            assert (
+                await client.patch(
+                    f"{_PREFIX}/corporate-actions/{ca_id}",
+                    headers=owner_hdr,
+                    json={"ratio_numerator": "10"},
+                )
+            ).status_code == 409
+
+            pos = (await client.get(f"{_PREFIX}/portfolios/{p_id}/positions", headers=owner_hdr)).json()["data"]
+            assert pos[0]["quantity"] == "50.000000000000"
+            assert pos[0]["cost_basis_base"] == "10000.000000"
+
+            # 3. Reverse SPLIT -> position returns to 10 shares, 10,000 cost basis; duplicate reversal -> 409.
+            rev = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{app_id}/reverse",
+                headers=owner_hdr,
+                json={"notes": "Revert split"},
+            )
+            assert rev.status_code == 200
+            assert rev.json()["data"]["application_status"] == "REVERSED"
+
+            assert (
+                await client.post(
+                    f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{app_id}/reverse",
+                    headers=owner_hdr,
+                    json={"notes": "Again"},
+                )
+            ).status_code == 409
+
+            pos_rev = (await client.get(f"{_PREFIX}/portfolios/{p_id}/positions", headers=owner_hdr)).json()["data"]
+            assert pos_rev[0]["quantity"] == "10.000000000000"
+            assert pos_rev[0]["cost_basis_base"] == "10000.000000"
+
+            # 4. Cash DIVIDEND with TDS -> creates DividendRecord and updates cash.
+            div_ca = (
+                await client.post(
+                    f"{_PREFIX}/corporate-actions",
+                    headers=owner_hdr,
+                    json={
+                        "instrument_id": str(inst_id),
+                        "action_type": "DIVIDEND",
+                        "ex_date": "2026-12-22",
+                        "pay_date": "2026-12-24",
+                        "cash_per_unit": "10",
+                        "currency": "INR",
+                        "external_event_key": "infy-div-2026",
+                        "event_status": "verified",
+                    },
+                )
+            ).json()["data"]["id"]
+            div_prev = (
+                await client.post(
+                    f"{_PREFIX}/portfolios/{p_id}/corporate-actions/{div_ca}/preview",
+                    headers=owner_hdr,
+                    json={"account_id": a1_id, "tax_withheld": "10"},
+                )
+            ).json()["data"]
+            await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_prev['id']}/approve",
+                headers=owner_hdr,
+                json={"preview_sha256": div_prev["preview_sha256"]},
+            )
+            div_appl = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_prev['id']}/apply",
+                headers=owner_hdr,
+                json={"preview_sha256": div_prev["preview_sha256"], "tax_withheld": "10"},
+            )
+            assert div_appl.status_code == 200
+
+            # 5. 70:30 DEMERGER -> preserves total 10,000 cost basis across parent (7,000) and SpinCo (3,000).
+            dem_ca = (
+                await client.post(
+                    f"{_PREFIX}/corporate-actions",
+                    headers=owner_hdr,
+                    json={
+                        "instrument_id": str(inst_id),
+                        "target_instrument_id": str(res_inst_id),
+                        "action_type": "DEMERGER",
+                        "ex_date": "2026-12-26",
+                        "ratio_numerator": "1",
+                        "ratio_denominator": "1",
+                        "cost_allocation_ratio": "0.30",
+                        "external_event_key": "infy-demerger-2026",
+                        "event_status": "verified",
+                    },
+                )
+            ).json()["data"]["id"]
+            dem_prev = (
+                await client.post(
+                    f"{_PREFIX}/portfolios/{p_id}/corporate-actions/{dem_ca}/preview",
+                    headers=owner_hdr,
+                    json={"account_id": a1_id},
+                )
+            ).json()["data"]
+            await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{dem_prev['id']}/approve",
+                headers=owner_hdr,
+                json={"preview_sha256": dem_prev["preview_sha256"]},
+            )
+            dem_appl = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{dem_prev['id']}/apply",
+                headers=owner_hdr,
+                json={"preview_sha256": dem_prev["preview_sha256"]},
+            )
+            assert dem_appl.status_code == 200
+
+            pos_dem = (await client.get(f"{_PREFIX}/portfolios/{p_id}/positions", headers=owner_hdr)).json()["data"]
+            costs_by_inst = {UUID(p["instrument_id"]): Decimal(p["cost_basis_base"]) for p in pos_dem}
+            assert costs_by_inst[inst_id] == Decimal("7000.000000")
+            assert costs_by_inst[res_inst_id] == Decimal("3000.000000")
+
+    async with factory() as session:
+        divs = (await session.execute(select(DividendRecord))).scalars().all()
+        assert len(divs) == 1
+        assert divs[0].gross_amount == Decimal("100.000000")
+        assert divs[0].net_amount == Decimal("90.000000")
+        assert (await verify_audit_chain(session)).valid is True
+
+
+async def test_ca_concurrent_for_share_lock_duplicate_skip_failure_retry_and_symbol_change(
+    db_engine: AsyncEngine,
+) -> None:
+    """Verify real PG18 FOR SHARE vs FOR UPDATE lock order, SKIPPED_DUPLICATE, FAILED/retry, and identifier rotation."""
+    owner_hdr, _viewer_hdr, inst_id = await _seed_owner_and_viewer(db_engine)
+    app = create_app(make_test_settings())
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            p_id_s, a1_id_s, _ = await _setup_portfolio_and_position(client, owner_hdr, inst_id)
+            p_id, a1_id = UUID(p_id_s), UUID(a1_id_s)
+
+            # Seed an existing external BONUS on 2026-12-20 -> matching BONUS CA must be SKIPPED_DUPLICATE.
+            r_ext_bonus = await client.post(
+                f"{_PREFIX}/portfolios/{p_id_s}/transactions",
+                headers=owner_hdr,
+                json={
+                    "account_id": a1_id_s,
+                    "txn_type": "BONUS",
+                    "trade_date": "2026-12-20",
+                    "settlement_date": "2026-12-20",
+                    "settlement_status": "CONFIRMED",
+                    "effective_at": "2026-12-20T10:00:00Z",
+                    "currency": "INR",
+                    "gross_amount": "0",
+                    "net_amount": "0",
+                    "source_type": "groww_csv",
+                    "idempotency_key": "ext-bonus-1",
+                    "legs": [
+                        {"entry_account_type": "ASSET_POSITION", "direction": "CREDIT", "amount": "10000", "currency": "INR", "instrument_id": str(inst_id), "quantity": "10"},
+                        {"entry_account_type": "ASSET_POSITION", "direction": "DEBIT", "amount": "10000", "currency": "INR", "instrument_id": str(inst_id), "quantity": "20"},
+                    ],
+                },
+            )
+            assert r_ext_bonus.status_code == 201, r_ext_bonus.text
+
+    async with factory() as session:
+        async with session.begin():
+            owner_id = (await session.execute(text("SELECT user_id FROM portfolios WHERE id = :pid"), {"pid": p_id})).scalar_one()
+            evt_svc = CorporateActionEventService(session)
+            dup_ca = await evt_svc.create_event(
+                user_id=owner_id,
+                req=CreateCorporateActionRequest(
+                    instrument_id=inst_id,
+                    action_type=CorporateActionType.BONUS,
+                    ex_date=date(2026, 12, 20),
+                    ratio_numerator=Decimal("1"),
+                    ratio_denominator=Decimal("1"),
+                    external_event_key="dup-bonus-evt",
+                    event_status=CorporateActionEventStatus.VERIFIED,
+                ),
+            )
+            app_svc = CorporateActionApplicationService(session)
+            dup_app = await app_svc.preview_application(
+                user_id=owner_id,
+                portfolio_id=p_id,
+                corporate_action_id=dup_ca.id,
+                req=PreviewCorporateActionRequest(account_id=a1_id),
+            )
+            assert dup_app.application_status == "SKIPPED_DUPLICATE"
+
+            # Reverse split 1:3 with flag_manual_review -> creates DISCREPANCY_OPEN ReconciliationRecord.
+            rev_split_ca = await evt_svc.create_event(
+                user_id=owner_id,
+                req=CreateCorporateActionRequest(
+                    instrument_id=inst_id,
+                    action_type=CorporateActionType.REVERSE_SPLIT,
+                    ex_date=date(2026, 12, 25),
+                    ratio_numerator=Decimal("1"),
+                    ratio_denominator=Decimal("3"),
+                    cash_in_lieu_policy="flag_manual_review",
+                    external_event_key="rev-split-flag",
+                    event_status=CorporateActionEventStatus.VERIFIED,
+                ),
+            )
+
+    # Concurrent FOR SHARE lock held during preview/approve blocks concurrent FOR UPDATE event edit.
+    eng2 = db_engine
+    ready = asyncio.Event()
+    release = asyncio.Event()
+
+    async def holder() -> None:
+        async with factory() as c1:
+            async with c1.begin():
+                svc = CorporateActionApplicationService(c1)
+                await svc._lock_event_and_portfolio(
+                    user_id=owner_id, portfolio_id=p_id, corporate_action_id=rev_split_ca.id
+                )
+                ready.set()
+                await release.wait()
+
+    task = asyncio.create_task(holder())
+    await ready.wait()
+
+    async with factory() as c2:
+        async with c2.begin():
+            await c2.execute(text("SET LOCAL lock_timeout = '200ms'"))
+            with pytest.raises(DBAPIError, match="lock timeout"):
+                await CorporateActionEventService(c2).amend_event(
+                    user_id=owner_id,
+                    corporate_action_id=rev_split_ca.id,
+                    req=AmendCorporateActionRequest(notes="blocked"),
+                )
+
+    release.set()
+    await task
+
+    # Test FAILED -> Retry -> APPLIED + manual_review ReconciliationRecord, plus SYMBOL_CHANGE identifier rotation.
+    async with factory() as session:
+        async with session.begin():
+            app_svc = CorporateActionApplicationService(session)
+            prev = await app_svc.preview_application(
+                user_id=owner_id,
+                portfolio_id=p_id,
+                corporate_action_id=rev_split_ca.id,
+                req=PreviewCorporateActionRequest(account_id=a1_id),
+            )
+            await app_svc.approve_application(
+                user_id=owner_id,
+                portfolio_id=p_id,
+                application_id=prev.id,
+                req=ApproveCorporateActionRequest(preview_sha256=prev.preview_sha256 or ""),
+            )
+            failed = await app_svc.mark_application_failed(
+                user_id=owner_id,
+                portfolio_id=p_id,
+                application_id=prev.id,
+                error_summary="Simulated transient failure",
+            )
+            assert failed.application_status == "FAILED"
+            assert failed.attempt_count == 1
+
+            retried = await app_svc.apply_application(
+                user_id=owner_id,
+                portfolio_id=p_id,
+                application_id=prev.id,
+                req=ApplyCorporateActionRequest(preview_sha256=prev.preview_sha256 or ""),
+            )
+            assert retried.application_status == "APPLIED"
+
+            recon = (await session.execute(select(ReconciliationRecord))).scalars().all()
+            assert len(recon) == 1
+            assert recon[0].status == "DISCREPANCY_OPEN"
+
+            # SYMBOL_CHANGE rotates InstrumentIdentifier without creating ledger transactions.
+            sym_ca = await CorporateActionEventService(session).create_event(
+                user_id=owner_id,
+                req=CreateCorporateActionRequest(
+                    instrument_id=inst_id,
+                    action_type=CorporateActionType.SYMBOL_CHANGE,
+                    ex_date=date(2026, 12, 28),
+                    external_event_key="infy-rename-2026",
+                    event_status=CorporateActionEventStatus.VERIFIED,
+                ),
+            )
+            sym_prev = await app_svc.preview_application(
+                user_id=owner_id,
+                portfolio_id=p_id,
+                corporate_action_id=sym_ca.id,
+                req=PreviewCorporateActionRequest(
+                    account_id=a1_id,
+                    new_identifier_type="nse_symbol",
+                    new_identifier_value="INFY_RENAMED",
+                ),
+            )
+            await app_svc.approve_application(
+                user_id=owner_id,
+                portfolio_id=p_id,
+                application_id=sym_prev.id,
+                req=ApproveCorporateActionRequest(preview_sha256=sym_prev.preview_sha256 or ""),
+            )
+            sym_appl = await app_svc.apply_application(
+                user_id=owner_id,
+                portfolio_id=p_id,
+                application_id=sym_prev.id,
+                req=ApplyCorporateActionRequest(
+                    preview_sha256=sym_prev.preview_sha256 or "",
+                    new_identifier_type="nse_symbol",
+                    new_identifier_value="INFY_RENAMED",
+                ),
+            )
+            assert sym_appl.generated_transaction_ids == []
+            idents = (
+                await session.execute(
+                    select(InstrumentIdentifier).where(InstrumentIdentifier.instrument_id == inst_id)
+                )
+            ).scalars().all()
+            assert len(idents) == 1
+            assert idents[0].id_value == "INFY_RENAMED"
+            assert (await verify_audit_chain(session)).valid is True
+
+    _ = DEFAULT_TEST_DB_URL, eng2, PositionSnapshot, ReverseCorporateActionRequest
+
+
+@pytest.mark.asyncio
+async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> None:
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+    app = create_app(make_test_settings())
+    from app.db.session import dispose_db, init_db
+    init_db(make_test_settings())
+    try:
+        owner_hdr, _viewer_hdr, inst_inr_id = await _seed_owner_and_viewer(db_engine)
+        async with factory() as session:
+            async with session.begin():
+                eq_cat = (await session.execute(select(AssetCategory).where(AssetCategory.code == "IN_EQUITY"))).scalar_one()
+                inst_usd = FinancialInstrument(
+                    category_id=eq_cat.id,
+                    canonical_symbol="REV_USD",
+                    name="Rev Equity USD",
+                    exchange_code="NASDAQ",
+                    currency="USD",
+                    quantity_scale=0,
+                    allows_fractional=False,
+                    valuation_basis="market_close",
+                    allows_short=False,
+                )
+                inst_tgt = FinancialInstrument(
+                    category_id=eq_cat.id,
+                    canonical_symbol="REV_TGT",
+                    name="Rev Target INR",
+                    exchange_code="NSE",
+                    currency="INR",
+                    quantity_scale=0,
+                    allows_fractional=False,
+                    valuation_basis="market_close",
+                    allows_short=False,
+                )
+                session.add_all([inst_usd, inst_tgt])
+                await session.flush()
+                inst_usd_id, inst_tgt_id = inst_usd.id, inst_tgt.id
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            # Create INR portfolio & account.
+            p_resp = await client.post(
+                f"{_PREFIX}/portfolios",
+                json={"name": "Rev Portfolio", "base_currency": "INR", "is_default": True},
+                headers=owner_hdr,
+            )
+            assert p_resp.status_code == 201
+            p_id = UUID(p_resp.json()["data"]["id"])
+
+            a_resp = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/accounts",
+                json={"account_type": "demat_equity", "institution_name": "Groww", "label": "Rev Demat", "base_currency": "INR"},
+                headers=owner_hdr,
+            )
+            assert a_resp.status_code == 201
+            a_id = UUID(a_resp.json()["data"]["id"])
+
+            # Seed INR cash + 5 shares of inst_inr + 10 shares of inst_usd.
+            dep = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/transactions",
+                json={
+                    "account_id": str(a_id),
+                    "txn_type": "DEPOSIT",
+                    "trade_date": "2026-01-01",
+                    "settlement_date": "2026-01-01",
+                    "settlement_status": "CONFIRMED",
+                    "effective_at": "2026-01-01T10:00:00Z",
+                    "currency": "INR",
+                    "gross_amount": "100000.00",
+                    "net_amount": "100000.00",
+                    "is_external_cash_flow": True,
+                    "source_type": "manual",
+                    "idempotency_key": "rev-dep-inr",
+                    "legs": [
+                        {"entry_account_type": "CASH", "direction": "DEBIT", "amount": "100000.00", "currency": "INR"},
+                        {"entry_account_type": "EXTERNAL_CAPITAL", "direction": "CREDIT", "amount": "100000.00", "currency": "INR"},
+                    ],
+                },
+                headers=owner_hdr,
+            )
+            assert dep.status_code == 201
+
+            buy_inr = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/transactions",
+                json={
+                    "account_id": str(a_id),
+                    "txn_type": "BUY",
+                    "trade_date": "2026-01-02",
+                    "settlement_date": "2026-01-02",
+                    "settlement_status": "CONFIRMED",
+                    "effective_at": "2026-01-02T10:00:00Z",
+                    "currency": "INR",
+                    "gross_amount": "5000.00",
+                    "net_amount": "5000.00",
+                    "source_type": "manual",
+                    "idempotency_key": "rev-buy-inr",
+                    "legs": [
+                        {
+                            "entry_account_type": "ASSET_POSITION",
+                            "direction": "DEBIT",
+                            "amount": "5000.00",
+                            "currency": "INR",
+                            "instrument_id": str(inst_inr_id),
+                            "quantity": "5",
+                            "unit_price": "1000.00",
+                        },
+                        {"entry_account_type": "CASH", "direction": "CREDIT", "amount": "5000.00", "currency": "INR"},
+                    ],
+                },
+                headers=owner_hdr,
+            )
+            assert buy_inr.status_code == 201
+
+            buy_usd = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/transactions",
+                json={
+                    "account_id": str(a_id),
+                    "txn_type": "BUY",
+                    "trade_date": "2026-01-02",
+                    "settlement_date": "2026-01-02",
+                    "settlement_status": "CONFIRMED",
+                    "effective_at": "2026-01-02T10:05:00Z",
+                    "currency": "USD",
+                    "fx_rate_to_base": "84.00",
+                    "gross_amount": "1000.00",
+                    "net_amount": "1000.00",
+                    "source_type": "manual",
+                    "idempotency_key": "rev-buy-usd",
+                    "legs": [
+                        {
+                            "entry_account_type": "ASSET_POSITION",
+                            "direction": "DEBIT",
+                            "amount": "1000.00",
+                            "currency": "USD",
+                            "instrument_id": str(inst_usd_id),
+                            "quantity": "10",
+                            "unit_price": "100.00",
+                        },
+                        {"entry_account_type": "CASH", "direction": "CREDIT", "amount": "1000.00", "currency": "USD"},
+                    ],
+                },
+                headers=owner_hdr,
+            )
+            assert buy_usd.status_code == 201
+
+            # 1. Preview input tampering (tax_withheld changed at apply -> 409).
+            # 4. Cross-currency dividend without FX rate -> apply fails & persists FAILED; after FX added, retry succeeds.
+            div_usd_ca = await client.post(
+                f"{_PREFIX}/corporate-actions",
+                json={
+                    "instrument_id": str(inst_usd_id),
+                    "action_type": "DIVIDEND",
+                    "ex_date": "2026-02-01",
+                    "pay_date": "2026-02-10",
+                    "cash_per_unit": "2.00",
+                    "currency": "USD",
+                    "external_event_key": "rev-usd-div-2026",
+                    "event_status": "verified",
+                },
+                headers=owner_hdr,
+            )
+            assert div_usd_ca.status_code == 201, div_usd_ca.json()
+            div_usd_ca_id = UUID(div_usd_ca.json()["data"]["id"])
+
+            prev_div = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/{div_usd_ca_id}/preview",
+                json={"account_id": str(a_id), "tax_withheld": "5.00"},
+                headers=owner_hdr,
+            )
+            assert prev_div.status_code == 200
+            div_app_id = UUID(prev_div.json()["data"]["id"])
+            div_sha = prev_div.json()["data"]["preview_sha256"]
+
+            appr_div = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}/approve",
+                json={"preview_sha256": div_sha},
+                headers=owner_hdr,
+            )
+            assert appr_div.status_code == 200
+
+            # Tampered tax_withheld -> 409 STALE_CORPORATE_ACTION_PREVIEW
+            tamper_resp = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}/apply",
+                json={"preview_sha256": div_sha, "tax_withheld": "1.00"},
+                headers=owner_hdr,
+            )
+            assert tamper_resp.status_code == 409
+
+            # Now apply with matching tax_withheld="5.00" WITHOUT FX rate -> fails (422) & persists FAILED.
+            fail_resp = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}/apply",
+                json={"preview_sha256": div_sha, "tax_withheld": "5.00"},
+                headers=owner_hdr,
+            )
+            assert fail_resp.status_code == 422
+
+            get_failed = await client.get(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}",
+                headers=owner_hdr,
+            )
+            assert get_failed.status_code == 200
+            assert get_failed.json()["data"]["application_status"] == "FAILED"
+            assert get_failed.json()["data"]["attempt_count"] >= 1
+            assert "Missing verified FX rate" in (get_failed.json()["data"]["last_error_summary"] or "")
+
+            # Insert CurrencyExchangeRate USD->INR = 84.00 and retry -> APPLIED with fx_rate=84.
+            async with factory() as s_fx:
+                async with s_fx.begin():
+                    from datetime import datetime, timezone
+                    prov_id = (await s_fx.execute(text("SELECT id FROM data_providers LIMIT 1"))).scalar_one_or_none()
+                    if prov_id is None:
+                        prov_id = uuid4()
+                        await s_fx.execute(
+                            text(
+                                "INSERT INTO data_providers (id, code, name, provider_type, is_active) "
+                                "VALUES (:id, 'rbi_ref_test', 'RBI Reference Test', 'fx_rates', true)"
+                            ),
+                            {"id": prov_id},
+                        )
+                    now_utc = datetime.now(timezone.utc)
+                    s_fx.add(
+                        CurrencyExchangeRate(
+                            base_currency="USD",
+                            quote_currency="INR",
+                            rate_date=date(2026, 2, 10),
+                            rate=Decimal("84.0000000000"),
+                            rate_timestamp=now_utc,
+                            rate_type="REFERENCE_EOD",
+                            provider_id=prov_id,
+                            is_latest=True,
+                            fetched_at=now_utc,
+                        )
+                    )
+            # Re-preview & re-approve now that verified FX rate exists, then apply -> APPLIED with fx_rate=84.
+            prev_div_fx = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/{div_usd_ca_id}/preview",
+                json={"account_id": str(a_id), "tax_withheld": "5.00"},
+                headers=owner_hdr,
+            )
+            assert prev_div_fx.status_code == 200
+            div_app_id_fx = UUID(prev_div_fx.json()["data"]["id"])
+            div_sha_fx = prev_div_fx.json()["data"]["preview_sha256"]
+            appr_div_fx = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id_fx}/approve",
+                json={"preview_sha256": div_sha_fx},
+                headers=owner_hdr,
+            )
+            assert appr_div_fx.status_code == 200
+            retry_resp = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id_fx}/apply",
+                json={"preview_sha256": div_sha_fx, "tax_withheld": "5.00"},
+                headers=owner_hdr,
+            )
+            assert retry_resp.status_code == 200
+            assert retry_resp.json()["data"]["application_status"] == "APPLIED"
+
+            async with factory() as s_chk:
+                div_rec = (
+                    await s_chk.execute(
+                        select(DividendRecord).where(DividendRecord.corporate_action_id == div_usd_ca_id)
+                    )
+                ).scalar_one()
+                assert div_rec.fx_rate_to_base == Decimal("84.0000000000")
+                assert div_rec.net_amount == Decimal("15.000000")
+                assert div_rec.net_amount_base == Decimal("1260.000000")
+
+        # 2, 3, 5, 6, 7: Service-level checks inside PostgreSQL session.
+        async with factory() as session:
+            async with session.begin():
+                from app.db.models.accounting import Portfolio
+                owner_id = (
+                    await session.execute(select(Portfolio.user_id).where(Portfolio.id == p_id))
+                ).scalar_one()
+                ev_svc = CorporateActionEventService(session)
+                app_svc = CorporateActionApplicationService(session)
+
+                # 2. SYMBOL_CHANGE without new_identifier_value rejected at preview.
+                sym_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_inr_id,
+                        action_type=CorporateActionType.SYMBOL_CHANGE,
+                        ex_date=date(2026, 3, 1),
+                        external_event_key="rev-sym-no-val",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                with pytest.raises(InvalidFinancialValueError):
+                    await app_svc.preview_application(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        corporate_action_id=sym_ca.id,
+                        req=PreviewCorporateActionRequest(account_id=a_id),
+                    )
+
+                # 3. amend_event with invalid ratio rejected (isolated session rolls back on error).
+                bad_amend_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_inr_id,
+                        action_type=CorporateActionType.SPLIT,
+                        ex_date=date(2026, 3, 2),
+                        ratio_numerator=Decimal("2"),
+                        ratio_denominator=Decimal("1"),
+                        external_event_key="rev-split-amend-check",
+                        event_status=CorporateActionEventStatus.ANNOUNCED,
+                    ),
+                )
+        async with factory() as s_bad:
+            with pytest.raises(InvalidFinancialValueError):
+                async with s_bad.begin():
+                    await CorporateActionEventService(s_bad).amend_event(
+                        user_id=owner_id,
+                        corporate_action_id=bad_amend_ca.id,
+                        req=AmendCorporateActionRequest(ratio_numerator=Decimal("0")),
+                    )
+        async with factory() as session:
+            async with session.begin():
+                ev_svc = CorporateActionEventService(session)
+                app_svc = CorporateActionApplicationService(session)
+
+                # 5. Linked cash_in_lieu SELL (UNCONFIRMED) for reverse split 5 -> 2.5 (2 whole + 0.5 residual @ 1200 = 600).
+                cil_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_inr_id,
+                        action_type=CorporateActionType.REVERSE_SPLIT,
+                        ex_date=date(2026, 3, 10),
+                        ratio_numerator=Decimal("1"),
+                        ratio_denominator=Decimal("2"),
+                        cash_per_unit=Decimal("1200"),
+                        cash_in_lieu_policy="book_cash",
+                        external_event_key="rev-cil-split-2026",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                cil_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=cil_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=cil_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=cil_prev.preview_sha256 or ""),
+                )
+                cil_appl = await app_svc.apply_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=cil_prev.id,
+                    req=ApplyCorporateActionRequest(preview_sha256=cil_prev.preview_sha256 or ""),
+                )
+                assert len(cil_appl.generated_transaction_ids) == 2
+
+                snap = (
+                    await session.execute(
+                        select(PositionSnapshot)
+                        .where(
+                            PositionSnapshot.portfolio_id == p_id,
+                            PositionSnapshot.account_id == a_id,
+                            PositionSnapshot.instrument_id == inst_inr_id,
+                        )
+                        .order_by(PositionSnapshot.as_of_date.desc())
+                    )
+                ).scalars().first()
+                assert snap is not None
+                assert snap.quantity == Decimal("2.000000000000")
+                assert snap.cost_basis_base == Decimal("4000.000000")
+
+                cash_inr = (
+                    await session.execute(
+                        select(CashBalance).where(
+                            CashBalance.portfolio_id == p_id,
+                            CashBalance.account_id == a_id,
+                            CashBalance.currency == "INR",
+                        )
+                    )
+                ).scalar_one()
+                assert cash_inr.unconfirmed_receivable == Decimal("600.000000")
+                assert cash_inr.settled_balance == Decimal("95000.000000")
+
+                # 7. MERGER with cash boot creates CASH DEBIT (UNCONFIRMED) + ReconciliationRecord.
+                mrg_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_inr_id,
+                        target_instrument_id=inst_tgt_id,
+                        action_type=CorporateActionType.MERGER,
+                        ex_date=date(2026, 4, 1),
+                        ratio_numerator=Decimal("2"),
+                        ratio_denominator=Decimal("1"),
+                        cash_per_unit=Decimal("50"),
+                        currency="INR",
+                        external_event_key="rev-merger-boot-2026",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                mrg_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=mrg_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=mrg_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=mrg_prev.preview_sha256 or ""),
+                )
+                mrg_appl = await app_svc.apply_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=mrg_prev.id,
+                    req=ApplyCorporateActionRequest(preview_sha256=mrg_prev.preview_sha256 or ""),
+                )
+                assert len(mrg_appl.generated_transaction_ids) == 1
+                mrg_recons = (
+                    await session.execute(
+                        select(ReconciliationRecord).where(
+                            ReconciliationRecord.portfolio_id == p_id,
+                            ReconciliationRecord.reconciliation_scope == "COST_BASIS",
+                            ReconciliationRecord.status == "DISCREPANCY_OPEN",
+                        )
+                    )
+                ).scalars().all()
+                assert len(mrg_recons) == 1
+
+                # 6. Tolerance duplicate detection on external dividend (exact vs ambiguous).
+                # External dividend of 20.00 INR on 2026-04-10 for inst_tgt_id (4 shares).
+                # CA with cash_per_unit=5.00 -> 20.00 -> MATCHED_EXTERNAL_TXN (SKIPPED_DUPLICATE).
+                # CA with cash_per_unit=10.00 -> 40.00 -> AMBIGUOUS_REVIEW (PREVIEWED).
+                from datetime import datetime, timezone
+
+                from app.accounting.services.commands import JournalLegInput, PostTransactionCommand
+                from app.accounting.services.posting_service import PostingService
+                await PostingService(session).post_transaction(
+                    PostTransactionCommand(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        account_id=a_id,
+                        txn_type="DIVIDEND",
+                        trade_date=date(2026, 4, 10),
+                        settlement_date=date(2026, 4, 10),
+                        settlement_status="CONFIRMED",
+                        effective_at=datetime(2026, 4, 10, 12, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("20.00"),
+                        net_amount=Decimal("20.00"),
+                        source_type="manual",
+                        idempotency_key="ext-div-tgt-2026",
+                        legs=(
+                            JournalLegInput("CASH", "DEBIT", Decimal("20.00"), "INR"),
+                            JournalLegInput(
+                                "INCOME_DIVIDEND", "CREDIT", Decimal("20.00"), "INR",
+                                instrument_id=inst_tgt_id,
+                            ),
+                        ),
+                    )
+                )
+                dup_exact_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_tgt_id,
+                        action_type=CorporateActionType.DIVIDEND,
+                        ex_date=date(2026, 4, 10),
+                        pay_date=date(2026, 4, 10),
+                        cash_per_unit=Decimal("5.00"),
+                        currency="INR",
+                        external_event_key="rev-dup-exact",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                dup_exact_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=dup_exact_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id),
+                )
+                assert dup_exact_prev.duplicate_check_status == "MATCHED_EXTERNAL_TXN"
+                assert dup_exact_prev.application_status == "SKIPPED_DUPLICATE"
+
+                dup_ambig_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_tgt_id,
+                        action_type=CorporateActionType.DIVIDEND,
+                        ex_date=date(2026, 4, 10),
+                        pay_date=date(2026, 4, 10),
+                        cash_per_unit=Decimal("10.00"),
+                        currency="INR",
+                        external_event_key="rev-dup-ambig",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                dup_ambig_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=dup_ambig_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id),
+                )
+                assert dup_ambig_prev.duplicate_check_status == "AMBIGUOUS_REVIEW"
+                assert dup_ambig_prev.application_status == "PREVIEWED"
+                assert (await verify_audit_chain(session)).valid is True
+    finally:
+        await dispose_db()

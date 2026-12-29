@@ -12,6 +12,10 @@ from app.accounting.services.container_service import (
     InstrumentQueryService,
     PortfolioService,
 )
+from app.accounting.services.corporate_action_service import (
+    CorporateActionApplicationService,
+    CorporateActionEventService,
+)
 from app.accounting.services.posting_service import PostingService
 from app.accounting.services.query_service import (
     ProjectionQueryService,
@@ -21,6 +25,8 @@ from app.accounting.services.reversal_service import ReversalService
 
 __all__ = [
     "AccountService",
+    "CorporateActionApplicationService",
+    "CorporateActionEventService",
     "FeeInput",
     "InstrumentQueryService",
     "JournalLegInput",

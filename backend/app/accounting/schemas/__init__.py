@@ -6,6 +6,17 @@ from app.accounting.schemas.accounts import (
     InstrumentOutput,
 )
 from app.accounting.schemas.common import StrictDecimal, StrictRequestModel
+from app.accounting.schemas.corporate_actions import (
+    AmendCorporateActionRequest,
+    ApplyCorporateActionRequest,
+    ApproveCorporateActionRequest,
+    CorporateActionApplicationOutput,
+    CorporateActionOutput,
+    CreateCorporateActionRequest,
+    PreviewCorporateActionRequest,
+    ReverseCorporateActionRequest,
+    SupersedeCorporateActionRequest,
+)
 from app.accounting.schemas.portfolios import (
     CreatePortfolioRequest,
     PortfolioOutput,
@@ -33,8 +44,14 @@ from app.accounting.schemas.transactions import (
 
 __all__ = [
     "AccountOutput",
+    "AmendCorporateActionRequest",
+    "ApplyCorporateActionRequest",
+    "ApproveCorporateActionRequest",
     "CashBalanceOutput",
+    "CorporateActionApplicationOutput",
+    "CorporateActionOutput",
     "CreateAccountRequest",
+    "CreateCorporateActionRequest",
     "CreatePortfolioRequest",
     "ExternalImportOutput",
     "FeeRequest",
@@ -44,11 +61,14 @@ __all__ = [
     "PortfolioValuationOutput",
     "PositionSnapshotOutput",
     "PostTransactionRequest",
+    "PreviewCorporateActionRequest",
     "PreviewLegOutput",
     "ReconciliationRecordOutput",
+    "ReverseCorporateActionRequest",
     "ReverseTransactionRequest",
     "StrictDecimal",
     "StrictRequestModel",
+    "SupersedeCorporateActionRequest",
     "TransactionDetailOutput",
     "TransactionEntryOutput",
     "TransactionFeeOutput",

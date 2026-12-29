@@ -334,7 +334,12 @@ def _validate_legs(
                 raise CurrencyMismatchError(
                     f"legs[{idx}].currency {leg_ccy} does not match instrument currency {inst.currency}."
                 )
-            scale = 0 if not inst.allows_fractional else inst.quantity_scale
+            if cmd.txn_subtype in ("cash_in_lieu", "bonus_fractional") or (
+                cmd.source_type == "corporate_action" and cmd.txn_type in ("SPLIT", "BONUS")
+            ):
+                scale = 12
+            else:
+                scale = 0 if not inst.allows_fractional else inst.quantity_scale
             qty_obj = Quantity(qty_dec, precision_scale=scale)
             qty_dec = qty_obj.units
         else:
