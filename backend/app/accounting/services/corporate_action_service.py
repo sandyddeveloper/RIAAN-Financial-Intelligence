@@ -775,6 +775,10 @@ class CorporateActionApplicationService:
                         target_instrument_id=ca.target_instrument_id,
                         expected_currency=ca.currency or inst.currency,
                         issue_price_per_unit=ca.issue_price_per_unit,
+                        sub_fx_to_base=resolved_fx if resolved_fx is not None else Decimal("1"),
+                        inst_fx_to_base=(
+                            resolved_reinv_fx if resolved_reinv_fx is not None else Decimal("1")
+                        ),
                         calc=calc,
                     ):
                         exact_matches.append(cand.id)
@@ -846,6 +850,8 @@ class CorporateActionApplicationService:
         target_instrument_id: UUID | None,
         expected_currency: str,
         issue_price_per_unit: Decimal | None,
+        sub_fx_to_base: Decimal = Decimal("1"),
+        inst_fx_to_base: Decimal = Decimal("1"),
         calc: CorporateActionCalcResult,
     ) -> bool:
         qty_tol = Decimal("0.001")
@@ -929,15 +935,35 @@ class CorporateActionApplicationService:
                     return False
             elif cand.currency != expected_currency or abs(cand.net_amount - calc.net_cash_amount) > amt_tol:
                 return False
-            if (
-                issue_price_per_unit is not None
-                and cand.currency == expected_currency
-                and any(
-                    e.unit_price is not None and abs(e.unit_price - issue_price_per_unit) > amt_tol
-                    for e in asset_debits
+            if issue_price_per_unit is not None:
+                expected_inst_price = (
+                    issue_price_per_unit
+                    if sub_fx_to_base == inst_fx_to_base
+                    else quantize_price(
+                        CALC_CONTEXT.divide(
+                            CALC_CONTEXT.multiply(issue_price_per_unit, sub_fx_to_base),
+                            inst_fx_to_base,
+                        )
+                    )
                 )
-            ):
-                return False
+                price_tol = (
+                    amt_tol
+                    if sub_fx_to_base == inst_fx_to_base
+                    else max(
+                        Decimal("0.01"),
+                        quantize_price(
+                            CALC_CONTEXT.divide(
+                                CALC_CONTEXT.multiply(amt_tol, sub_fx_to_base),
+                                inst_fx_to_base,
+                            )
+                        ),
+                    )
+                )
+                if any(
+                    e.unit_price is not None and abs(e.unit_price - expected_inst_price) > price_tol
+                    for e in asset_debits
+                ):
+                    return False
             return True
 
         return False

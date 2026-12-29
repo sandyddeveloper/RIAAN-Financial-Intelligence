@@ -2296,6 +2296,73 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                 )
                 assert final9.application_status == "APPLIED"
 
+            # Rev 10 (P2): Cross-currency RIGHTS_ISSUE external duplicate matching converts issue price
+            # into instrument currency using the FX snapshot (INR 4,200 / 86 = USD 48.8372093023).
+            async with factory() as s_xc_dup:
+                async with s_xc_dup.begin():
+                    ext_xc_rights = await PostingService(s_xc_dup).post_transaction(
+                        PostTransactionCommand(
+                            user_id=owner_id,
+                            portfolio_id=p_id,
+                            account_id=a_id,
+                            txn_type="BUY",
+                            trade_date=date(2026, 7, 2),
+                            settlement_date=date(2026, 7, 2),
+                            settlement_status="CONFIRMED",
+                            effective_at=datetime(2026, 7, 2, 10, 0, tzinfo=timezone.utc),
+                            currency="USD",
+                            fx_rate_to_base=Decimal("86.0000000000"),
+                            gross_amount=Decimal("97.674419"),
+                            net_amount=Decimal("97.674419"),
+                            source_type="broker_sync",
+                            idempotency_key="rev10-ext-xc-rights-buy",
+                            legs=(
+                                JournalLegInput(
+                                    "ASSET_POSITION", "DEBIT", Decimal("97.674419"), "USD",
+                                    fx_rate_to_base=Decimal("86.0000000000"),
+                                    instrument_id=inst_rights_usd.id,
+                                    quantity=Decimal("2"),
+                                    unit_price=Decimal("48.8372095000"),
+                                ),
+                                JournalLegInput(
+                                    "FX_GAIN_LOSS", "CREDIT", Decimal("97.674419"), "USD",
+                                    fx_rate_to_base=Decimal("86.0000000000"),
+                                ),
+                                JournalLegInput(
+                                    "FX_GAIN_LOSS", "DEBIT", Decimal("8400.00"), "INR",
+                                    fx_rate_to_base=Decimal("1.0000000000"),
+                                ),
+                                JournalLegInput(
+                                    "CASH", "CREDIT", Decimal("8400.00"), "INR",
+                                    fx_rate_to_base=Decimal("1.0000000000"),
+                                ),
+                            ),
+                        )
+                    )
+                    xc_dup_ca = await CorporateActionEventService(s_xc_dup).create_event(
+                        user_id=owner_id,
+                        req=CreateCorporateActionRequest(
+                            instrument_id=inst_rights_usd.id,
+                            action_type=CorporateActionType.RIGHTS_ISSUE,
+                            ex_date=date(2026, 7, 2),
+                            ratio_numerator=Decimal("1"),
+                            ratio_denominator=Decimal("2"),
+                            issue_price_per_unit=Decimal("4200"),
+                            currency="INR",
+                            external_event_key="rev10-xc-rights-dup-match",
+                            event_status=CorporateActionEventStatus.VERIFIED,
+                        ),
+                    )
+                    xc_dup_prev = await CorporateActionApplicationService(s_xc_dup).preview_application(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        corporate_action_id=xc_dup_ca.id,
+                        req=PreviewCorporateActionRequest(account_id=a_id, subscribed_quantity=Decimal("2")),
+                    )
+                    assert xc_dup_prev.duplicate_check_status == "MATCHED_EXTERNAL_TXN"
+                    assert xc_dup_prev.application_status == "SKIPPED_DUPLICATE"
+                    assert xc_dup_prev.matched_external_txn_id == ext_xc_rights.transaction_id
+
             async with factory() as session:
                 assert (await verify_audit_chain(session)).valid is True
     finally:

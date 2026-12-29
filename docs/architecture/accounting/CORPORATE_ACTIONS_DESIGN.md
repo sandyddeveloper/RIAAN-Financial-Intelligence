@@ -111,3 +111,7 @@ Every preview, approval, and commit operation MUST acquire locks in this **stric
 ## 4. Assumptions Flagged for Human / CA Verification
 - Indian demerger `cost_allocation_ratio` must come from the issuer's official Section `47(vid)` / Income-tax Act 2025 disclosure notice — never estimated from day-1 open prices silently.
 - Cash-in-lieu taxation on mergers/reverse splits and bonus stripping rules (`Sec 94(8)` / 2025 Act equivalent) require CA confirmation.
+
+### Historical Valuation Policy on Reversals
+
+- Reversals inherit the original transaction's `trade_date`, so refreshing an existing `portfolio_valuations` snapshot on or after that `trade_date` restates economic history (cash, cost basis, realized P&L, dividends, fees, and taxes) to the corrected ledger state rather than preserving an uncorrected as-of-date snapshot.
