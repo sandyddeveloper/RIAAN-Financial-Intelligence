@@ -241,3 +241,36 @@ def test_preview_hash_changes_with_execution_inputs() -> None:
     p3["execution_inputs"] = {**p1["execution_inputs"], "new_identifier_value": "NEW_SYM"}
     assert compute_preview_sha256(p1) != compute_preview_sha256(p2)
     assert compute_preview_sha256(p1) != compute_preview_sha256(p3)
+
+
+def test_merger_cash_boot_cost_basis_allocation() -> None:
+    # 1) Boot <= original cost basis: boot recovers cost first, remaining basis carries over.
+    m1 = calculate_corporate_action(
+        action_type=CorporateActionType.MERGER,
+        eligible_quantity=Decimal("100"),
+        eligible_cost_basis_base=Decimal("10000"),
+        quantity_scale=0,
+        allows_fractional=False,
+        ratio_numerator=Decimal("2"),
+        ratio_denominator=Decimal("1"),
+        cash_per_unit=Decimal("25"),
+        target_instrument_id=UUID("55555555-5555-5555-5555-555555555555"),
+    )
+    assert m1.gross_cash_amount == Decimal("2500.000000")
+    assert m1.allocated_target_cost_base == Decimal("7500.000000")
+
+    # 2) Explicit cost_allocation_ratio splits original cost between target shares and cash boot.
+    m2 = calculate_corporate_action(
+        action_type=CorporateActionType.MERGER,
+        eligible_quantity=Decimal("100"),
+        eligible_cost_basis_base=Decimal("10000"),
+        quantity_scale=0,
+        allows_fractional=False,
+        ratio_numerator=Decimal("2"),
+        ratio_denominator=Decimal("1"),
+        cost_allocation_ratio=Decimal("0.80"),
+        cash_per_unit=Decimal("25"),
+        target_instrument_id=UUID("55555555-5555-5555-5555-555555555555"),
+    )
+    assert m2.gross_cash_amount == Decimal("2500.000000")
+    assert m2.allocated_target_cost_base == Decimal("8000.000000")

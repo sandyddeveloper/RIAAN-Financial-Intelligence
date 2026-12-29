@@ -724,48 +724,15 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
             assert div_usd_ca.status_code == 201, div_usd_ca.json()
             div_usd_ca_id = UUID(div_usd_ca.json()["data"]["id"])
 
-            prev_div = await client.post(
+            # Finding 3: Preview rejects missing FX rate for cross-currency dividend (422).
+            prev_no_fx = await client.post(
                 f"{_PREFIX}/portfolios/{p_id}/corporate-actions/{div_usd_ca_id}/preview",
                 json={"account_id": str(a_id), "tax_withheld": "5.00"},
                 headers=owner_hdr,
             )
-            assert prev_div.status_code == 200
-            div_app_id = UUID(prev_div.json()["data"]["id"])
-            div_sha = prev_div.json()["data"]["preview_sha256"]
+            assert prev_no_fx.status_code == 422
 
-            appr_div = await client.post(
-                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}/approve",
-                json={"preview_sha256": div_sha},
-                headers=owner_hdr,
-            )
-            assert appr_div.status_code == 200
-
-            # Tampered tax_withheld -> 409 STALE_CORPORATE_ACTION_PREVIEW
-            tamper_resp = await client.post(
-                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}/apply",
-                json={"preview_sha256": div_sha, "tax_withheld": "1.00"},
-                headers=owner_hdr,
-            )
-            assert tamper_resp.status_code == 409
-
-            # Now apply with matching tax_withheld="5.00" WITHOUT FX rate -> fails (422) & persists FAILED.
-            fail_resp = await client.post(
-                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}/apply",
-                json={"preview_sha256": div_sha, "tax_withheld": "5.00"},
-                headers=owner_hdr,
-            )
-            assert fail_resp.status_code == 422
-
-            get_failed = await client.get(
-                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}",
-                headers=owner_hdr,
-            )
-            assert get_failed.status_code == 200
-            assert get_failed.json()["data"]["application_status"] == "FAILED"
-            assert get_failed.json()["data"]["attempt_count"] >= 1
-            assert "Missing verified FX rate" in (get_failed.json()["data"]["last_error_summary"] or "")
-
-            # Insert CurrencyExchangeRate USD->INR = 84.00 and retry -> APPLIED with fx_rate=84.
+            # Insert CurrencyExchangeRate USD->INR = 84.00, then preview & approve.
             async with factory() as s_fx:
                 async with s_fx.begin():
                     from datetime import datetime, timezone
@@ -793,24 +760,80 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                             fetched_at=now_utc,
                         )
                     )
-            # Re-preview & re-approve now that verified FX rate exists, then apply -> APPLIED with fx_rate=84.
-            prev_div_fx = await client.post(
+
+            prev_div = await client.post(
                 f"{_PREFIX}/portfolios/{p_id}/corporate-actions/{div_usd_ca_id}/preview",
                 json={"account_id": str(a_id), "tax_withheld": "5.00"},
                 headers=owner_hdr,
             )
-            assert prev_div_fx.status_code == 200
-            div_app_id_fx = UUID(prev_div_fx.json()["data"]["id"])
-            div_sha_fx = prev_div_fx.json()["data"]["preview_sha256"]
-            appr_div_fx = await client.post(
-                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id_fx}/approve",
-                json={"preview_sha256": div_sha_fx},
+            assert prev_div.status_code == 200
+            div_app_id = UUID(prev_div.json()["data"]["id"])
+            div_sha = prev_div.json()["data"]["preview_sha256"]
+
+            appr_div = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}/approve",
+                json={"preview_sha256": div_sha},
                 headers=owner_hdr,
             )
-            assert appr_div_fx.status_code == 200
+            assert appr_div.status_code == 200
+
+            # Finding 2 & 4: Tampered tax_withheld -> 409 STALE_CORPORATE_ACTION_PREVIEW and does NOT mark FAILED.
+            tamper_resp = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}/apply",
+                json={"preview_sha256": div_sha, "tax_withheld": "1.00"},
+                headers=owner_hdr,
+            )
+            assert tamper_resp.status_code == 409
+            still_approved = await client.get(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}",
+                headers=owner_hdr,
+            )
+            assert still_approved.status_code == 200
+            assert still_approved.json()["data"]["application_status"] == "APPROVED"
+
+            # Finding 4: Delete FX rate after approval -> apply hits MissingPriceError (422) and persists FAILED.
+            async with factory() as s_del_fx:
+                async with s_del_fx.begin():
+                    await s_del_fx.execute(
+                        text("DELETE FROM currency_exchange_rates WHERE base_currency='USD' AND quote_currency='INR'")
+                    )
+            fail_resp = await client.post(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}/apply",
+                json={"preview_sha256": div_sha},
+                headers=owner_hdr,
+            )
+            assert fail_resp.status_code == 422
+            get_failed = await client.get(
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}",
+                headers=owner_hdr,
+            )
+            assert get_failed.status_code == 200
+            assert get_failed.json()["data"]["application_status"] == "FAILED"
+            assert get_failed.json()["data"]["attempt_count"] == 1
+            assert "Missing verified FX rate" in (get_failed.json()["data"]["last_error_summary"] or "")
+
+            # Restore FX rate and /retry WITHOUT repeating tax_withheld (Finding 2: replays approved tax_withheld=5.00).
+            async with factory() as s_fx2:
+                async with s_fx2.begin():
+                    from datetime import datetime, timezone
+                    prov_id = (await s_fx2.execute(text("SELECT id FROM data_providers LIMIT 1"))).scalar_one()
+                    now_utc = datetime.now(timezone.utc)
+                    s_fx2.add(
+                        CurrencyExchangeRate(
+                            base_currency="USD",
+                            quote_currency="INR",
+                            rate_date=date(2026, 2, 10),
+                            rate=Decimal("84.0000000000"),
+                            rate_timestamp=now_utc,
+                            rate_type="REFERENCE_EOD",
+                            provider_id=prov_id,
+                            is_latest=True,
+                            fetched_at=now_utc,
+                        )
+                    )
             retry_resp = await client.post(
-                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id_fx}/apply",
-                json={"preview_sha256": div_sha_fx, "tax_withheld": "5.00"},
+                f"{_PREFIX}/portfolios/{p_id}/corporate-actions/applications/{div_app_id}/retry",
+                json={"preview_sha256": div_sha},
                 headers=owner_hdr,
             )
             assert retry_resp.status_code == 200
@@ -988,6 +1011,76 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                     )
                 ).scalars().all()
                 assert len(mrg_recons) == 1
+                # Finding 1: Target position cost basis is 4000 - 100 (boot) = 3900.000000.
+                tgt_snap = (
+                    await session.execute(
+                        select(PositionSnapshot)
+                        .where(
+                            PositionSnapshot.portfolio_id == p_id,
+                            PositionSnapshot.account_id == a_id,
+                            PositionSnapshot.instrument_id == inst_tgt_id,
+                        )
+                        .order_by(PositionSnapshot.as_of_date.desc())
+                    )
+                ).scalars().first()
+                assert tgt_snap is not None
+                assert tgt_snap.quantity == Decimal("4.000000000000")
+                assert tgt_snap.cost_basis_base == Decimal("3900.000000")
+
+                # Finding 6: Refreshing an existing PortfolioValuation clears stale cash_value when FX is missing or converts when present.
+                from datetime import datetime, timezone
+
+                from app.db.models.accounting import PortfolioValuation
+                pv = PortfolioValuation(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    valuation_date=date(2026, 4, 1),
+                    base_currency="INR",
+                    total_market_value=Decimal("100000.00"),
+                    valued_market_value=Decimal("100000.00"),
+                    cash_value=Decimal("99999.00"),
+                    total_invested_net=Decimal("100000.00"),
+                    total_cost_basis=Decimal("10000.00"),
+                    unrealized_pnl=Decimal("0.00"),
+                    completeness_status="COMPLETE",
+                    missing_price_count=0,
+                    stale_price_count=0,
+                    missing_fx_count=0,
+                    computed_at=datetime.now(timezone.utc),
+                )
+                session.add(pv)
+                await session.flush()
+                # Portfolio has INR and USD cash, and USD/INR FX rate is on 2026-02-10 -> converts!
+                await app_svc._refresh_existing_valuation(
+                    user_id=owner_id, portfolio_id=p_id, valuation_date=date(2026, 4, 1)
+                )
+                assert pv.completeness_status == "COMPLETE"
+                assert pv.cash_value != Decimal("99999.000000")
+                # If USD/INR FX is absent on 2026-01-15, stale cash_value is cleared to 0 and marked INCOMPLETE.
+                pv_stale = PortfolioValuation(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    valuation_date=date(2026, 1, 15),
+                    base_currency="INR",
+                    total_market_value=Decimal("50000.00"),
+                    valued_market_value=Decimal("50000.00"),
+                    cash_value=Decimal("88888.00"),
+                    total_invested_net=Decimal("100000.00"),
+                    total_cost_basis=Decimal("10000.00"),
+                    unrealized_pnl=Decimal("0.00"),
+                    completeness_status="COMPLETE",
+                    missing_price_count=0,
+                    stale_price_count=0,
+                    missing_fx_count=0,
+                    computed_at=datetime.now(timezone.utc),
+                )
+                session.add(pv_stale)
+                await session.flush()
+                await app_svc._refresh_existing_valuation(
+                    user_id=owner_id, portfolio_id=p_id, valuation_date=date(2026, 1, 15)
+                )
+                assert pv_stale.completeness_status == "INCOMPLETE"
+                assert pv_stale.cash_value == Decimal("0.000000")
 
                 # 6. Tolerance duplicate detection on external dividend (exact vs ambiguous).
                 # External dividend of 20.00 INR on 2026-04-10 for inst_tgt_id (4 shares).

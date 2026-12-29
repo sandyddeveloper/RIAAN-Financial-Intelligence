@@ -73,7 +73,7 @@ class ApproveCorporateActionRequest(StrictRequestModel):
 
 class ApplyCorporateActionRequest(StrictRequestModel):
     preview_sha256: str = Field(min_length=64, max_length=64)
-    tax_withheld: StrictDecimal = Decimal("0")
+    tax_withheld: StrictDecimal | None = None
     reinvestment_price: StrictDecimal | None = None
     subscribed_quantity: StrictDecimal | None = None
     new_identifier_type: str | None = Field(default=None, min_length=2, max_length=24)

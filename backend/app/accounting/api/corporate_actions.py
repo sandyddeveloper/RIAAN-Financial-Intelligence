@@ -8,7 +8,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.accounting.errors import StaleCorporateActionPreviewError
+from app.accounting.errors import (
+    ConflictError,
+    InvalidFinancialValueError,
+    StaleCorporateActionPreviewError,
+)
 from app.accounting.schemas.corporate_actions import (
     AmendCorporateActionRequest,
     ApplyCorporateActionRequest,
@@ -25,6 +29,7 @@ from app.accounting.services.corporate_action_service import (
     CorporateActionEventService,
 )
 from app.api.deps import AuthenticatedContext, get_auth_context, require_owner
+from app.core.exceptions import NotFoundError
 from app.core.responses import ApiResponse, PaginationMeta, ok
 from app.db.session import get_db_session, get_session_factory
 
@@ -205,7 +210,12 @@ async def apply_corporate_action_application(
             req=payload,
         )
         return ok(out)
-    except StaleCorporateActionPreviewError:
+    except (
+        NotFoundError,
+        ConflictError,
+        StaleCorporateActionPreviewError,
+        InvalidFinancialValueError,
+    ):
         await db.rollback()
         raise
     except Exception as exc:
@@ -247,7 +257,12 @@ async def retry_corporate_action_application(
             req=payload,
         )
         return ok(out)
-    except StaleCorporateActionPreviewError:
+    except (
+        NotFoundError,
+        ConflictError,
+        StaleCorporateActionPreviewError,
+        InvalidFinancialValueError,
+    ):
         await db.rollback()
         raise
     except Exception as exc:

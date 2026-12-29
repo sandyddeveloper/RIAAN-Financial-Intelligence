@@ -224,17 +224,34 @@ def calculate_corporate_action(
             if (cash_per_unit is not None and cash_per_unit > Decimal("0"))
             else _ZERO_FIAT
         )
+        orig_cost = quantize_fiat(eligible_cost_basis_base)
+        if boot_cash > _ZERO_FIAT:
+            if cost_allocation_ratio is not None:
+                if cost_allocation_ratio <= Decimal("0") or cost_allocation_ratio >= Decimal("1"):
+                    raise InvalidFinancialValueError(
+                        "MERGER cost_allocation_ratio must be strictly in (0, 1) when provided."
+                    )
+                target_cost = round_half_even_6(
+                    CALC_CONTEXT.multiply(orig_cost, cost_allocation_ratio)
+                )
+            else:
+                # Boot-first cost recovery: allocate original cost up to boot_cash,
+                # remaining basis carries over to target shares.
+                boot_cost = min(orig_cost, boot_cash)
+                target_cost = quantize_fiat(orig_cost - boot_cost)
+        else:
+            target_cost = orig_cost
         return CorporateActionCalcResult(
             action_type=action_type,
             eligible_quantity=quantize_qty(eligible_quantity),
-            eligible_cost_basis_base=quantize_fiat(eligible_cost_basis_base),
+            eligible_cost_basis_base=orig_cost,
             calculated_new_qty=floored,
             fractional_qty_residual=residual,
             cash_in_lieu_expected=boot_cash if boot_cash > _ZERO_FIAT else (_ZERO_FIAT if residual == _ZERO_QTY else None),
             gross_cash_amount=boot_cash,
             tax_withheld=_ZERO_FIAT,
             net_cash_amount=boot_cash,
-            allocated_target_cost_base=quantize_fiat(eligible_cost_basis_base),
+            allocated_target_cost_base=target_cost,
             retained_parent_cost_base=_ZERO_FIAT,
             reinvested_units=None,
             requires_manual_review=manual_review,

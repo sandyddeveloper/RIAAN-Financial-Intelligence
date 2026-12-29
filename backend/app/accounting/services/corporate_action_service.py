@@ -597,6 +597,7 @@ class CorporateActionApplicationService:
                         cand=cand,
                         instrument_id=ca.instrument_id,
                         target_instrument_id=ca.target_instrument_id,
+                        expected_currency=ca.currency or inst.currency,
                         calc=calc,
                     ):
                         exact_matches.append(cand.id)
@@ -610,16 +611,34 @@ class CorporateActionApplicationService:
         resolved_fx: Decimal | None = None
         if action_enum in (CorporateActionType.DIVIDEND, CorporateActionType.DIVIDEND_REINVEST):
             div_ccy = ca.currency or inst.currency
+            pay_date = ca.pay_date or ca.ex_date
             if div_ccy == portfolio_base_currency:
                 resolved_fx = Decimal("1.0000000000")
             else:
                 fx_row = await self._ca_repo.get_fx_rate(
                     base_currency=div_ccy,
                     quote_currency=portfolio_base_currency,
-                    on_or_before=ca.pay_date or ca.ex_date,
+                    on_or_before=pay_date,
                 )
-                if fx_row is not None:
-                    resolved_fx = quantize_rate(fx_row.rate)
+                if fx_row is None:
+                    raise MissingPriceError(
+                        f"Missing verified FX rate {div_ccy}/{portfolio_base_currency} on or before {pay_date}."
+                    )
+                resolved_fx = quantize_rate(fx_row.rate)
+            if (
+                action_enum == CorporateActionType.DIVIDEND_REINVEST
+                and inst.currency != div_ccy
+                and inst.currency != portfolio_base_currency
+            ):
+                rfx_row = await self._ca_repo.get_fx_rate(
+                    base_currency=inst.currency,
+                    quote_currency=portfolio_base_currency,
+                    on_or_before=pay_date,
+                )
+                if rfx_row is None:
+                    raise MissingPriceError(
+                        f"Missing verified FX rate {inst.currency}/{portfolio_base_currency} on or before {pay_date}."
+                    )
 
         payload = canonical_preview_payload(
             corporate_action_id=ca.id,
@@ -679,15 +698,20 @@ class CorporateActionApplicationService:
         cand: Any,
         instrument_id: UUID,
         target_instrument_id: UUID | None,
+        expected_currency: str,
         calc: CorporateActionCalcResult,
     ) -> bool:
         qty_tol = Decimal("0.001")
         amt_tol = Decimal("1.00")
         if action in (CorporateActionType.DIVIDEND, CorporateActionType.DIVIDEND_REINVEST):
-            return (
-                abs(cand.net_amount - calc.net_cash_amount) <= amt_tol
-                or abs(cand.gross_amount - calc.gross_cash_amount) <= amt_tol
-            )
+            if cand.currency != expected_currency:
+                return False
+            if calc.tax_withheld > _ZERO_FIAT:
+                return (
+                    abs(cand.net_amount - calc.net_cash_amount) <= amt_tol
+                    and abs(cand.gross_amount - calc.gross_cash_amount) <= amt_tol
+                )
+            return abs(cand.gross_amount - calc.gross_cash_amount) <= amt_tol
 
         entries = await self._txn_repo.list_entries(transaction_id=cand.id)
         if action in (CorporateActionType.SPLIT, CorporateActionType.REVERSE_SPLIT):
@@ -986,6 +1010,43 @@ class CorporateActionApplicationService:
                 f"Cannot apply application in status {app.application_status}; must be APPROVED or FAILED."
             )
 
+        exec_inputs = (app.preview_snapshot_json or {}).get("execution_inputs") or {}
+        eff_tax = quantize_fiat(Decimal(exec_inputs.get("tax_withheld", "0")))
+        eff_reinv_price = (
+            quantize_price(Decimal(exec_inputs["reinvestment_price"]))
+            if exec_inputs.get("reinvestment_price") is not None
+            else None
+        )
+        eff_sub_qty = (
+            quantize_qty(Decimal(exec_inputs["subscribed_quantity"]))
+            if exec_inputs.get("subscribed_quantity") is not None
+            else None
+        )
+        eff_id_type: str | None = exec_inputs.get("new_identifier_type")
+        eff_id_value: str | None = exec_inputs.get("new_identifier_value")
+
+        # Validate that any caller-supplied execution inputs match the approved snapshot.
+        if req.tax_withheld is not None and quantize_fiat(req.tax_withheld) != eff_tax:
+            raise StaleCorporateActionPreviewError(
+                "Submitted tax_withheld does not match the approved preview."
+            )
+        if req.reinvestment_price is not None and quantize_price(req.reinvestment_price) != eff_reinv_price:
+            raise StaleCorporateActionPreviewError(
+                "Submitted reinvestment_price does not match the approved preview."
+            )
+        if req.subscribed_quantity is not None and quantize_qty(req.subscribed_quantity) != eff_sub_qty:
+            raise StaleCorporateActionPreviewError(
+                "Submitted subscribed_quantity does not match the approved preview."
+            )
+        if req.new_identifier_type is not None and req.new_identifier_type.strip() != eff_id_type:
+            raise StaleCorporateActionPreviewError(
+                "Submitted new_identifier_type does not match the approved preview."
+            )
+        if req.new_identifier_value is not None and req.new_identifier_value.strip() != eff_id_value:
+            raise StaleCorporateActionPreviewError(
+                "Submitted new_identifier_value does not match the approved preview."
+            )
+
         _payload, live_hash, calc, dup_status, _matched = await self._build_live_preview(
             ca=ca,
             user_id=user_id,
@@ -993,11 +1054,11 @@ class CorporateActionApplicationService:
             portfolio_base_currency=portfolio.base_currency,
             cost_basis_method=portfolio.cost_basis_method,
             account_id=app.account_id,
-            tax_withheld=quantize_fiat(req.tax_withheld),
-            reinvestment_price=req.reinvestment_price,
-            subscribed_quantity=req.subscribed_quantity,
-            new_identifier_type=req.new_identifier_type,
-            new_identifier_value=req.new_identifier_value,
+            tax_withheld=eff_tax,
+            reinvestment_price=eff_reinv_price,
+            subscribed_quantity=eff_sub_qty,
+            new_identifier_type=eff_id_type,
+            new_identifier_value=eff_id_value,
         )
         if (
             req.preview_sha256 != app.preview_sha256
@@ -1013,13 +1074,21 @@ class CorporateActionApplicationService:
         if inst is None:
             raise NotFoundError("Instrument not found.")
 
+        approved_req = ApplyCorporateActionRequest(
+            preview_sha256=req.preview_sha256,
+            tax_withheld=eff_tax,
+            reinvestment_price=eff_reinv_price,
+            subscribed_quantity=eff_sub_qty,
+            new_identifier_type=eff_id_type,
+            new_identifier_value=eff_id_value,
+        )
         generated_ids = await self._execute_ledger_for_action(
             ca=ca,
             app=app,
             calc=calc,
             portfolio_base_currency=portfolio.base_currency,
             inst_currency=inst.currency,
-            req=req,
+            req=approved_req,
         )
 
         if calc.requires_manual_review and calc.fractional_qty_residual:
@@ -1380,24 +1449,35 @@ class CorporateActionApplicationService:
                 raise NotFoundError("Target instrument not found.")
             has_boot = calc.gross_cash_amount > _ZERO_FIAT
             boot_ccy = ca.currency or inst_currency
+            target_cost = calc.allocated_target_cost_base
+            boot_cost = quantize_fiat(calc.eligible_cost_basis_base - target_cost)
+            boot_pnl = quantize_fiat(calc.gross_cash_amount - boot_cost) if has_boot else _ZERO_FIAT
+            # Keep target_cost > 0 so transaction_entries positive_entry_amount check is satisfied.
+            if has_boot and target_cost <= _ZERO_FIAT and calc.eligible_cost_basis_base > _ZERO_FIAT:
+                target_cost = FIAT_QUANT
+                boot_cost = quantize_fiat(calc.eligible_cost_basis_base - target_cost)
+                boot_pnl = quantize_fiat(calc.gross_cash_amount - boot_cost)
             legs = [
                 JournalLegInput(
                     "ASSET_POSITION", "CREDIT", calc.eligible_cost_basis_base, inst_currency,
                     instrument_id=ca.instrument_id, quantity=calc.eligible_quantity,
                 ),
                 JournalLegInput(
-                    "ASSET_POSITION", "DEBIT", calc.allocated_target_cost_base, tgt.currency,
+                    "ASSET_POSITION", "DEBIT", target_cost, tgt.currency,
                     instrument_id=tgt.id, quantity=calc.calculated_new_qty or _ZERO_QTY,
                 ),
             ]
             if has_boot:
-                legs.extend(
-                    [
-                        JournalLegInput("CASH", "DEBIT", calc.gross_cash_amount, boot_ccy),
-                        JournalLegInput("REALIZED_GAIN_LOSS", "CREDIT", calc.gross_cash_amount, boot_ccy),
-                    ]
-                )
-            total_amt = quantize_fiat(calc.eligible_cost_basis_base + calc.gross_cash_amount)
+                legs.append(JournalLegInput("CASH", "DEBIT", calc.gross_cash_amount, boot_ccy))
+                if boot_pnl > _ZERO_FIAT:
+                    legs.append(JournalLegInput("REALIZED_GAIN_LOSS", "CREDIT", boot_pnl, boot_ccy))
+                elif boot_pnl < _ZERO_FIAT:
+                    legs.append(JournalLegInput("REALIZED_GAIN_LOSS", "DEBIT", abs(boot_pnl), boot_ccy))
+            total_amt = quantize_fiat(
+                target_cost
+                + (calc.gross_cash_amount if has_boot else _ZERO_FIAT)
+                + (abs(boot_pnl) if boot_pnl < _ZERO_FIAT else _ZERO_FIAT)
+            )
             res = await posting.post_transaction(
                 PostTransactionCommand(
                     user_id=app.user_id,
@@ -1431,15 +1511,16 @@ class CorporateActionApplicationService:
                         as_of_date=eff_date,
                         reconciliation_scope="COST_BASIS",
                         source_side="manual_check",
-                        ledger_value=calc.allocated_target_cost_base,
-                        external_value=calc.allocated_target_cost_base,
+                        ledger_value=target_cost,
+                        external_value=target_cost,
                         difference=_ZERO_FIAT,
                         tolerance_used=_ZERO_FIAT,
                         unit_or_currency=portfolio_base_currency,
                         status="DISCREPANCY_OPEN",
                         resolution_notes=(
-                            f"Merger cash boot {calc.gross_cash_amount} {boot_ccy} from CA {ca.id}; "
-                            "review boot tax/cost-basis treatment."
+                            f"Merger cash boot {calc.gross_cash_amount} {boot_ccy} "
+                            f"(allocated boot cost {boot_cost}, realized PnL {boot_pnl}) "
+                            f"from CA {ca.id}; review boot tax/cost-basis treatment."
                         ),
                     )
                 )
@@ -1635,18 +1716,29 @@ class CorporateActionApplicationService:
             CashBalance.portfolio_id == portfolio_id,
         )
         cash_rows = list((await self._db.execute(cash_stmt)).scalars().all())
-        if all(c.currency == val.base_currency for c in cash_rows):
-            val.cash_value = quantize_fiat(
-                sum(
-                    (
-                        c.settled_balance + c.unsettled_receivable + c.unconfirmed_receivable
-                        for c in cash_rows
-                    ),
-                    _ZERO_FIAT,
+        converted_cash = _ZERO_FIAT
+        missing_cash_fx = False
+        for c in cash_rows:
+            row_total = c.settled_balance + c.unsettled_receivable + c.unconfirmed_receivable
+            if c.currency == val.base_currency:
+                converted_cash = quantize_fiat(converted_cash + row_total)
+            else:
+                fx_row = await self._ca_repo.get_fx_rate(
+                    base_currency=c.currency,
+                    quote_currency=val.base_currency,
+                    on_or_before=valuation_date,
                 )
-            )
-        else:
+                if fx_row is None:
+                    missing_cash_fx = True
+                    break
+                converted_cash = quantize_fiat(
+                    converted_cash + round_half_even_6(CALC_CONTEXT.multiply(row_total, fx_row.rate))
+                )
+        if missing_cash_fx:
+            val.cash_value = _ZERO_FIAT
             val.completeness_status = "INCOMPLETE"
+        else:
+            val.cash_value = converted_cash
         val.total_cost_basis = total_cost
         val.total_market_value = None
         val.unrealized_pnl = None
