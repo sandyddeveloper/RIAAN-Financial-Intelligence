@@ -8,9 +8,10 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, func, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.accounting.decimal_ctx import (
     CALC_CONTEXT,
@@ -773,6 +774,7 @@ class CorporateActionApplicationService:
                         instrument_id=ca.instrument_id,
                         target_instrument_id=ca.target_instrument_id,
                         expected_currency=ca.currency or inst.currency,
+                        issue_price_per_unit=ca.issue_price_per_unit,
                         calc=calc,
                     ):
                         exact_matches.append(cand.id)
@@ -843,6 +845,7 @@ class CorporateActionApplicationService:
         instrument_id: UUID,
         target_instrument_id: UUID | None,
         expected_currency: str,
+        issue_price_per_unit: Decimal | None,
         calc: CorporateActionCalcResult,
     ) -> bool:
         qty_tol = Decimal("0.001")
@@ -905,17 +908,37 @@ class CorporateActionApplicationService:
         if action == CorporateActionType.RIGHTS_ISSUE:
             if not calc.reinvested_units or calc.reinvested_units <= _ZERO_QTY:
                 return False
-            debit_qty = sum(
-                (
-                    e.quantity or _ZERO_QTY
-                    for e in entries
-                    if e.entry_account_type == "ASSET_POSITION"
-                    and e.direction == "DEBIT"
-                    and e.instrument_id == instrument_id
-                ),
-                _ZERO_QTY,
-            )
-            return abs(debit_qty - calc.reinvested_units) <= qty_tol
+            asset_debits = [
+                e
+                for e in entries
+                if e.entry_account_type == "ASSET_POSITION"
+                and e.direction == "DEBIT"
+                and e.instrument_id == instrument_id
+            ]
+            debit_qty = sum((e.quantity or _ZERO_QTY for e in asset_debits), _ZERO_QTY)
+            if abs(debit_qty - calc.reinvested_units) > qty_tol:
+                return False
+            cash_credits = [
+                e for e in entries if e.entry_account_type == "CASH" and e.direction == "CREDIT"
+            ]
+            if cash_credits:
+                if any(e.currency != expected_currency for e in cash_credits):
+                    return False
+                cash_amt = sum((e.amount for e in cash_credits), _ZERO_FIAT)
+                if abs(cash_amt - calc.net_cash_amount) > amt_tol:
+                    return False
+            elif cand.currency != expected_currency or abs(cand.net_amount - calc.net_cash_amount) > amt_tol:
+                return False
+            if (
+                issue_price_per_unit is not None
+                and cand.currency == expected_currency
+                and any(
+                    e.unit_price is not None and abs(e.unit_price - issue_price_per_unit) > amt_tol
+                    for e in asset_debits
+                )
+            ):
+                return False
+            return True
 
         return False
 
@@ -1050,6 +1073,7 @@ class CorporateActionApplicationService:
             portfolio_id=portfolio_id,
             corporate_action_id=app.corporate_action_id,
         )
+        await self._db.refresh(app)
         if ca.event_status in (
             CorporateActionEventStatus.CANCELLED.value,
             CorporateActionEventStatus.SUPERSEDED.value,
@@ -1134,6 +1158,7 @@ class CorporateActionApplicationService:
             portfolio_id=portfolio_id,
             corporate_action_id=app.corporate_action_id,
         )
+        await self._db.refresh(app)
         if ca.event_status in (
             CorporateActionEventStatus.CANCELLED.value,
             CorporateActionEventStatus.SUPERSEDED.value,
@@ -2295,25 +2320,48 @@ class CorporateActionApplicationService:
                 converted_cash = quantize_fiat(
                     converted_cash + round_half_even_6(CALC_CONTEXT.multiply(row_total, fx_row.rate))
                 )
-        txn_stmt = select(Transaction).where(
-            Transaction.user_id == user_id,
-            Transaction.portfolio_id == portfolio_id,
-            Transaction.trade_date <= valuation_date,
-            Transaction.is_reversal.is_(False),
-            Transaction.status != "reversed",
-        )
-        active_txns = list((await self._db.execute(txn_stmt)).scalars().all())
-        fees_cum = quantize_fiat(sum((t.total_fees_base for t in active_txns), _ZERO_FIAT))
-        taxes_cum = quantize_fiat(sum((t.total_taxes_base for t in active_txns), _ZERO_FIAT))
-        div_stmt = (
-            select(TransactionEntry.base_amount)
-            .join(Transaction, TransactionEntry.transaction_id == Transaction.id)
+        rev_txn = aliased(Transaction)
+        txn_stmt = (
+            select(Transaction)
+            .outerjoin(
+                rev_txn,
+                and_(
+                    rev_txn.reverses_txn_id == Transaction.id,
+                    rev_txn.is_reversal.is_(True),
+                    rev_txn.status == "posted",
+                ),
+            )
             .where(
                 Transaction.user_id == user_id,
                 Transaction.portfolio_id == portfolio_id,
                 Transaction.trade_date <= valuation_date,
                 Transaction.is_reversal.is_(False),
-                Transaction.status != "reversed",
+                Transaction.status == "posted",
+                rev_txn.id.is_(None),
+            )
+        )
+        active_txns = list((await self._db.execute(txn_stmt)).scalars().all())
+        fees_cum = quantize_fiat(sum((t.total_fees_base for t in active_txns), _ZERO_FIAT))
+        taxes_cum = quantize_fiat(sum((t.total_taxes_base for t in active_txns), _ZERO_FIAT))
+        rev_div_txn = aliased(Transaction)
+        div_stmt = (
+            select(TransactionEntry.base_amount)
+            .join(Transaction, TransactionEntry.transaction_id == Transaction.id)
+            .outerjoin(
+                rev_div_txn,
+                and_(
+                    rev_div_txn.reverses_txn_id == Transaction.id,
+                    rev_div_txn.is_reversal.is_(True),
+                    rev_div_txn.status == "posted",
+                ),
+            )
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.portfolio_id == portfolio_id,
+                Transaction.trade_date <= valuation_date,
+                Transaction.is_reversal.is_(False),
+                Transaction.status == "posted",
+                rev_div_txn.id.is_(None),
                 TransactionEntry.entry_account_type == "INCOME_DIVIDEND",
                 TransactionEntry.direction == "CREDIT",
             )
@@ -2355,6 +2403,7 @@ class CorporateActionApplicationService:
             portfolio_id=portfolio_id,
             corporate_action_id=app.corporate_action_id,
         )
+        await self._db.refresh(app)
         if app.application_status == CorporateActionAppStatus.REVERSED.value:
             raise ImmutableRecordError("Corporate action application has already been reversed.")
         if app.application_status != CorporateActionAppStatus.APPLIED.value:

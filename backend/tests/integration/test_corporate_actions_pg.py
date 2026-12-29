@@ -8,11 +8,16 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
-from app.accounting.errors import InvalidFinancialValueError, StaleCorporateActionPreviewError
+from app.accounting.errors import (
+    ImmutableRecordError,
+    InvalidFinancialValueError,
+    StaleCorporateActionPreviewError,
+)
 from app.accounting.schemas.corporate_actions import (
     AmendCorporateActionRequest,
     ApplyCorporateActionRequest,
     ApproveCorporateActionRequest,
+    CorporateActionApplicationOutput,
     CreateCorporateActionRequest,
     PreviewCorporateActionRequest,
     ReverseCorporateActionRequest,
@@ -1921,6 +1926,299 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                 # The 50,000 INR deposit on 2026-06-01 MUST NOT be included.
                 assert hist_val.cash_value == Decimal("12260.000000")
 
+                # Rev 8 Finding 1 (P1): Ordinary purchase matching rights qty (5) but NOT issue price (1000 vs 400)
+                # must NOT be auto-skipped as SKIPPED_DUPLICATE (flags AMBIGUOUS_REVIEW in PREVIEWED).
+                inst_rights_dup = FinancialInstrument(
+                    category_id=eq_cat.id,
+                    canonical_symbol="REV8_RIGHTS_DUP",
+                    name="Rev8 Rights Dup Check",
+                    exchange_code="NSE",
+                    currency="INR",
+                    quantity_scale=0,
+                    allows_fractional=False,
+                    valuation_basis="market_close",
+                    allows_short=False,
+                )
+                session.add(inst_rights_dup)
+                await session.flush()
+                await PostingService(session).post_transaction(
+                    PostTransactionCommand(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        account_id=a_id,
+                        txn_type="BUY",
+                        trade_date=date(2026, 6, 5),
+                        settlement_date=date(2026, 6, 5),
+                        settlement_status="CONFIRMED",
+                        effective_at=datetime(2026, 6, 5, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("10000.00"),
+                        net_amount=Decimal("10000.00"),
+                        source_type="manual",
+                        idempotency_key="rev8-buy-rights-base",
+                        legs=(
+                            JournalLegInput(
+                                "ASSET_POSITION", "DEBIT", Decimal("10000.00"), "INR",
+                                instrument_id=inst_rights_dup.id, quantity=Decimal("10"), unit_price=Decimal("1000.00"),
+                            ),
+                            JournalLegInput("CASH", "CREDIT", Decimal("10000.00"), "INR"),
+                        ),
+                    )
+                )
+                # Independent market BUY for 5 shares @ 1000 = 5000 INR on ex_date (rights issue price is 400 -> 2000 INR).
+                await PostingService(session).post_transaction(
+                    PostTransactionCommand(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        account_id=a_id,
+                        txn_type="BUY",
+                        trade_date=date(2026, 6, 10),
+                        settlement_date=date(2026, 6, 10),
+                        settlement_status="CONFIRMED",
+                        effective_at=datetime(2026, 6, 10, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("5000.00"),
+                        net_amount=Decimal("5000.00"),
+                        source_type="manual",
+                        idempotency_key="rev8-ordinary-buy-5",
+                        legs=(
+                            JournalLegInput(
+                                "ASSET_POSITION", "DEBIT", Decimal("5000.00"), "INR",
+                                instrument_id=inst_rights_dup.id, quantity=Decimal("5"), unit_price=Decimal("1000.00"),
+                            ),
+                            JournalLegInput("CASH", "CREDIT", Decimal("5000.00"), "INR"),
+                        ),
+                    )
+                )
+                rights_dup_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_rights_dup.id,
+                        action_type=CorporateActionType.RIGHTS_ISSUE,
+                        ex_date=date(2026, 6, 10),
+                        ratio_numerator=Decimal("1"),
+                        ratio_denominator=Decimal("2"),
+                        issue_price_per_unit=Decimal("400"),
+                        currency="INR",
+                        external_event_key="rev8-rights-no-false-skip",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                rd_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=rights_dup_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id, subscribed_quantity=Decimal("5")),
+                )
+                assert rd_prev.application_status == "PREVIEWED"
+                assert rd_prev.duplicate_check_status == "AMBIGUOUS_REVIEW"
+
+                # Rev 8 Finding 2 (P2): Reversed dividend with tax must NOT remain in valuation dividends_cum / taxes_cum.
+                div_tax_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_rights_dup.id,
+                        action_type=CorporateActionType.DIVIDEND,
+                        ex_date=date(2026, 6, 15),
+                        pay_date=date(2026, 6, 15),
+                        cash_per_unit=Decimal("20"),
+                        currency="INR",
+                        external_event_key="rev8-div-tax-val-refresh",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                val_div_date = PortfolioValuation(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    valuation_date=date(2026, 6, 15),
+                    base_currency="INR",
+                    total_market_value=Decimal("100000.000000"),
+                    valued_market_value=Decimal("95000.000000"),
+                    cash_value=Decimal("0.000000"),
+                    total_invested_net=Decimal("100000.000000"),
+                    total_cost_basis=Decimal("0.000000"),
+                    unrealized_pnl=Decimal("0.000000"),
+                    realized_pnl_cum=Decimal("0.000000"),
+                    dividends_cum=Decimal("0.000000"),
+                    fees_cum=Decimal("0.000000"),
+                    taxes_cum=Decimal("0.000000"),
+                    completeness_status="COMPLETE",
+                    computed_at=datetime.now(timezone.utc),
+                )
+                session.add(val_div_date)
+                await session.flush()
+
+                dt_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=div_tax_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id, tax_withheld=Decimal("30.00")),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=dt_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=dt_prev.preview_sha256 or ""),
+                )
+                dt_appl = await app_svc.apply_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=dt_prev.id,
+                    req=ApplyCorporateActionRequest(preview_sha256=dt_prev.preview_sha256 or ""),
+                )
+                await session.refresh(val_div_date)
+                div_before_rev = val_div_date.dividends_cum
+                tax_before_rev = val_div_date.taxes_cum
+                assert tax_before_rev >= Decimal("30.000000")
+
+                await app_svc.reverse_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=dt_appl.id,
+                    req=ReverseCorporateActionRequest(notes="Rev8 dividend tax valuation refresh"),
+                )
+                await session.refresh(val_div_date)
+                # Gross dividend on 15 shares @ 20 = 300 INR, tax = 30 INR -> both must be removed after reversal.
+                assert val_div_date.dividends_cum == div_before_rev - Decimal("300.000000")
+                assert val_div_date.taxes_cum == tax_before_rev - Decimal("30.000000")
+
+                # Rev 8 Additional: Cross-currency fractional CIL on MERGER (INR source -> USD target, INR CIL).
+                inst_xc_cil = FinancialInstrument(
+                    category_id=eq_cat.id,
+                    canonical_symbol="REV8_XC_CIL",
+                    name="Rev8 Cross-Ccy CIL Src",
+                    exchange_code="NSE",
+                    currency="INR",
+                    quantity_scale=0,
+                    allows_fractional=False,
+                    valuation_basis="market_close",
+                    allows_short=False,
+                )
+                session.add(inst_xc_cil)
+                await session.flush()
+                await PostingService(session).post_transaction(
+                    PostTransactionCommand(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        account_id=a_id,
+                        txn_type="BUY",
+                        trade_date=date(2026, 6, 18),
+                        settlement_date=date(2026, 6, 18),
+                        settlement_status="CONFIRMED",
+                        effective_at=datetime(2026, 6, 18, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("2000.00"),
+                        net_amount=Decimal("2000.00"),
+                        source_type="manual",
+                        idempotency_key="rev8-buy-xc-cil",
+                        legs=(
+                            JournalLegInput(
+                                "ASSET_POSITION", "DEBIT", Decimal("2000.00"), "INR",
+                                instrument_id=inst_xc_cil.id, quantity=Decimal("1"), unit_price=Decimal("2000.00"),
+                            ),
+                            JournalLegInput("CASH", "CREDIT", Decimal("2000.00"), "INR"),
+                        ),
+                    )
+                )
+                xc_cil_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_xc_cil.id,
+                        target_instrument_id=inst_usd_id,
+                        action_type=CorporateActionType.MERGER,
+                        ex_date=date(2026, 6, 20),
+                        ratio_numerator=Decimal("1"),
+                        ratio_denominator=Decimal("2"),
+                        issue_price_per_unit=Decimal("1500"),
+                        currency="INR",
+                        cash_in_lieu_policy="book_cash",
+                        external_event_key="rev8-xc-mrg-cil",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                xcc_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=xc_cil_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=xcc_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=xcc_prev.preview_sha256 or ""),
+                )
+                xcc_appl = await app_svc.apply_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=xcc_prev.id,
+                    req=ApplyCorporateActionRequest(preview_sha256=xcc_prev.preview_sha256 or ""),
+                )
+                assert len(xcc_appl.generated_transaction_ids) == 2
+
+                # Prepare an APPROVED application for concurrent apply/reversal testing in separate sessions.
+                conc_split_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_rights_dup.id,
+                        action_type=CorporateActionType.SPLIT,
+                        ex_date=date(2026, 6, 25),
+                        ratio_numerator=Decimal("2"),
+                        ratio_denominator=Decimal("1"),
+                        external_event_key="rev8-conc-split",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                cs_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=conc_split_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=cs_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=cs_prev.preview_sha256 or ""),
+                )
+                cs_app_id = cs_prev.id
+                cs_sha = cs_prev.preview_sha256 or ""
+
+            # Rev 8 Finding 3 (P2): Two concurrent apply requests & two concurrent reversal requests.
+            async def _run_conc_apply() -> CorporateActionApplicationOutput:
+                async with factory() as s_c:
+                    async with s_c.begin():
+                        return await CorporateActionApplicationService(s_c).apply_application(
+                            user_id=owner_id,
+                            portfolio_id=p_id,
+                            application_id=cs_app_id,
+                            req=ApplyCorporateActionRequest(preview_sha256=cs_sha),
+                        )
+
+            res_a1, res_a2 = await asyncio.gather(_run_conc_apply(), _run_conc_apply())
+            assert res_a1.application_status == "APPLIED"
+            assert res_a2.application_status == "APPLIED"
+            assert res_a1.generated_transaction_ids == res_a2.generated_transaction_ids
+            assert len(res_a1.generated_transaction_ids) == 1
+
+            async def _run_conc_rev() -> str:
+                async with factory() as s_r:
+                    try:
+                        async with s_r.begin():
+                            out = await CorporateActionApplicationService(s_r).reverse_application(
+                                user_id=owner_id,
+                                portfolio_id=p_id,
+                                application_id=cs_app_id,
+                                req=ReverseCorporateActionRequest(notes="Rev8 concurrent reversal"),
+                            )
+                            return out.application_status
+                    except ImmutableRecordError:
+                        return "ALREADY_REVERSED"
+
+            rev_r1, rev_r2 = await asyncio.gather(_run_conc_rev(), _run_conc_rev())
+            assert sorted([rev_r1, rev_r2]) == ["ALREADY_REVERSED", "REVERSED"]
+
+            async with factory() as session:
                 assert (await verify_audit_chain(session)).valid is True
     finally:
         await dispose_db()
