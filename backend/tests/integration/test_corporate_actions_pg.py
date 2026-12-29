@@ -694,11 +694,18 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                             "direction": "DEBIT",
                             "amount": "1000.00",
                             "currency": "USD",
+                            "fx_rate_to_base": "84.00",
                             "instrument_id": str(inst_usd_id),
                             "quantity": "10",
                             "unit_price": "100.00",
                         },
-                        {"entry_account_type": "CASH", "direction": "CREDIT", "amount": "1000.00", "currency": "USD"},
+                        {
+                            "entry_account_type": "CASH",
+                            "direction": "CREDIT",
+                            "amount": "1000.00",
+                            "currency": "USD",
+                            "fx_rate_to_base": "84.00",
+                        },
                     ],
                 },
                 headers=owner_hdr,
@@ -1304,7 +1311,8 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                 assert asset_leg.quantity == Decimal("1.000000000000")
                 assert asset_leg.amount == Decimal("100.000000")
                 assert asset_leg.base_amount == Decimal("8400.000000")
-                assert cash_leg.amount == Decimal("100.000000")
+                assert cash_leg.currency == "INR"
+                assert cash_leg.amount == Decimal("8400.000000")
                 assert cash_leg.base_amount == Decimal("8400.000000")
 
                 cash_inr_after = (
@@ -1325,8 +1333,8 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                         )
                     )
                 ).scalar_one()
-                assert cash_inr_after - cash_inr_before == Decimal("10000.000000")
-                assert cash_usd_after - cash_usd_before == Decimal("-100.000000")
+                assert cash_inr_after - cash_inr_before == Decimal("1600.000000")
+                assert cash_usd_after - cash_usd_before == Decimal("0.000000")
 
                 reinv_ca = await ev_svc.create_event(
                     user_id=owner_id,
@@ -1377,6 +1385,173 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                         application_id=reinv_prev.id,
                         req=ApplyCorporateActionRequest(preview_sha256=reinv_prev.preview_sha256 or ""),
                     )
+
+                # Bugs #3, #4, #5, #7, #8, #9:
+                # 1) Bonus fractional CIL on inst_inr_id (2:1? No, 1:4 on 2 shares -> 0.5 residual) preserves 100% original cost basis!
+                # First buy 3 shares of inst_zero2 (INR, 1000/share = 3000 cost) -> 1:2 bonus = 1.5 bonus -> 1 whole + 0.5 CIL @ 1200 = 600.
+                # Retained position: 4 shares, cost basis MUST remain 3000.000000 (0 cost consumed by bonus CIL).
+                inst_b = FinancialInstrument(
+                    category_id=eq_cat.id,
+                    canonical_symbol="REV_BONUS_CIL",
+                    name="Rev Bonus CIL",
+                    exchange_code="NSE",
+                    currency="INR",
+                    quantity_scale=0,
+                    allows_fractional=False,
+                    valuation_basis="market_close",
+                    allows_short=False,
+                )
+                session.add(inst_b)
+                await session.flush()
+                await PostingService(session).post_transaction(
+                    PostTransactionCommand(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        account_id=a_id,
+                        txn_type="BUY",
+                        trade_date=date(2026, 4, 26),
+                        settlement_date=date(2026, 4, 26),
+                        settlement_status="CONFIRMED",
+                        effective_at=datetime(2026, 4, 26, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("3000.00"),
+                        net_amount=Decimal("3000.00"),
+                        source_type="manual",
+                        idempotency_key="rev-buy-bonus-cil",
+                        legs=(
+                            JournalLegInput(
+                                "ASSET_POSITION", "DEBIT", Decimal("3000.00"), "INR",
+                                instrument_id=inst_b.id, quantity=Decimal("3"), unit_price=Decimal("1000.00"),
+                            ),
+                            JournalLegInput("CASH", "CREDIT", Decimal("3000.00"), "INR"),
+                        ),
+                    )
+                )
+                bonus_cil_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_b.id,
+                        action_type=CorporateActionType.BONUS,
+                        ex_date=date(2026, 4, 28),
+                        ratio_numerator=Decimal("1"),
+                        ratio_denominator=Decimal("2"),
+                        cash_per_unit=Decimal("1200"),
+                        currency="INR",
+                        cash_in_lieu_policy="book_cash",
+                        external_event_key="rev-bonus-cil-2026",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                bc_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=bonus_cil_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=bc_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=bc_prev.preview_sha256 or ""),
+                )
+                bc_appl = await app_svc.apply_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=bc_prev.id,
+                    req=ApplyCorporateActionRequest(preview_sha256=bc_prev.preview_sha256 or ""),
+                )
+                assert len(bc_appl.generated_transaction_ids) == 2
+                bc_snap = (
+                    await session.execute(
+                        select(PositionSnapshot)
+                        .where(
+                            PositionSnapshot.portfolio_id == p_id,
+                            PositionSnapshot.account_id == a_id,
+                            PositionSnapshot.instrument_id == inst_b.id,
+                        )
+                        .order_by(PositionSnapshot.as_of_date.desc())
+                    )
+                ).scalars().first()
+                assert bc_snap is not None
+                assert bc_snap.quantity == Decimal("4.000000000000")
+                assert bc_snap.cost_basis_base == Decimal("3000.000000")
+
+                # Bug #9: Reversing bonus_cil_ca refreshes existing PortfolioValuation for 2026-04-28.
+                pv_rev = PortfolioValuation(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    valuation_date=date(2026, 4, 28),
+                    base_currency="INR",
+                    total_market_value=Decimal("100000.00"),
+                    valued_market_value=Decimal("100000.00"),
+                    cash_value=Decimal("77777.00"),
+                    total_invested_net=Decimal("100000.00"),
+                    total_cost_basis=Decimal("10000.00"),
+                    unrealized_pnl=Decimal("0.00"),
+                    completeness_status="COMPLETE",
+                    missing_price_count=0,
+                    stale_price_count=0,
+                    missing_fx_count=0,
+                    computed_at=datetime.now(timezone.utc),
+                )
+                session.add(pv_rev)
+                await session.flush()
+                await app_svc.reverse_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=bc_appl.id,
+                    req=ReverseCorporateActionRequest(notes="Rev5 valuation refresh check"),
+                )
+                assert pv_rev.total_market_value is None
+                assert pv_rev.cash_value != Decimal("77777.000000")
+
+                # Bug #3 & #4: Cross-currency MERGER (inst_usd -> inst_tgt INR) records native USD cost on credit leg & INR on debit leg.
+                ccy_mrg_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_usd_id,
+                        target_instrument_id=inst_tgt_id,
+                        action_type=CorporateActionType.MERGER,
+                        ex_date=date(2026, 4, 29),
+                        ratio_numerator=Decimal("1"),
+                        ratio_denominator=Decimal("1"),
+                        external_event_key="rev-ccy-merger-usd-inr",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                cm_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=ccy_mrg_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=cm_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=cm_prev.preview_sha256 or ""),
+                )
+                cm_appl = await app_svc.apply_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=cm_prev.id,
+                    req=ApplyCorporateActionRequest(preview_sha256=cm_prev.preview_sha256 or ""),
+                )
+                assert len(cm_appl.generated_transaction_ids) == 1
+                cm_entries = (
+                    await session.execute(
+                        select(TransactionEntry).where(
+                            TransactionEntry.transaction_id == cm_appl.generated_transaction_ids[0]
+                        )
+                    )
+                ).scalars().all()
+                usd_credit = next(
+                    e for e in cm_entries
+                    if e.entry_account_type == "ASSET_POSITION" and e.direction == "CREDIT"
+                )
+                assert usd_credit.currency == "USD"
+                assert usd_credit.amount == Decimal("1100.000000")
+                assert usd_credit.base_amount == Decimal("92400.000000")
 
                 assert (await verify_audit_chain(session)).valid is True
     finally:

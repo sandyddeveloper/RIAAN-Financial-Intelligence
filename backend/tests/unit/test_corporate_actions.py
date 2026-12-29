@@ -318,8 +318,65 @@ def test_cross_currency_dividend_reinvestment_calculation() -> None:
         reinvestment_price=Decimal("100"),
         dividend_fx_to_base=Decimal("1"),
         reinvestment_fx_to_base=Decimal("84"),
+        same_currency_reinvestment=False,
     )
     assert res.net_cash_amount == Decimal("10000.000000")
     assert res.reinvestment_amount_inst == Decimal("100.000000")
     assert res.reinvested_units == Decimal("1.000000000000")
     assert res.calculated_new_qty == Decimal("11.000000000000")
+
+    # Distinct currencies with equal FX rates (e.g. EUR->INR 90 and GBP->INR 90) still run conversion path.
+    eq_fx = calculate_corporate_action(
+        action_type=CorporateActionType.DIVIDEND_REINVEST,
+        eligible_quantity=Decimal("10"),
+        eligible_cost_basis_base=Decimal("90000"),
+        quantity_scale=0,
+        allows_fractional=False,
+        cash_per_unit=Decimal("100"),
+        reinvestment_price=Decimal("100"),
+        dividend_fx_to_base=Decimal("90"),
+        reinvestment_fx_to_base=Decimal("90"),
+        same_currency_reinvestment=False,
+    )
+    assert eq_fx.reinvested_units == Decimal("10.000000000000")
+    assert eq_fx.reinvestment_amount_inst == Decimal("1000.000000")
+
+
+def test_missing_cil_price_flags_manual_review_and_demerger_cil() -> None:
+    # Bug #6: book_cash with missing cash_per_unit flags requires_manual_review=True instead of silently dropping.
+    no_price = calculate_corporate_action(
+        action_type=CorporateActionType.REVERSE_SPLIT,
+        eligible_quantity=Decimal("5"),
+        eligible_cost_basis_base=Decimal("5000"),
+        quantity_scale=0,
+        allows_fractional=False,
+        ratio_numerator=Decimal("1"),
+        ratio_denominator=Decimal("2"),
+        cash_per_unit=None,
+        cash_in_lieu_policy="book_cash",
+    )
+    assert no_price.fractional_qty_residual == Decimal("0.500000000000")
+    assert no_price.cash_in_lieu_expected is None
+    assert no_price.requires_manual_review is True
+
+    # Bug #8: DEMERGER computes fractional cash_in_lieu_expected and native/base cost allocation.
+    dem = calculate_corporate_action(
+        action_type=CorporateActionType.DEMERGER,
+        eligible_quantity=Decimal("5"),
+        eligible_cost_basis_base=Decimal("84000"),
+        eligible_cost_basis_native=Decimal("1000"),
+        quantity_scale=0,
+        allows_fractional=False,
+        ratio_numerator=Decimal("1"),
+        ratio_denominator=Decimal("2"),
+        cost_allocation_ratio=Decimal("0.25"),
+        cash_per_unit=Decimal("200"),
+        target_instrument_id=UUID("66666666-6666-6666-6666-666666666666"),
+        cash_in_lieu_policy="book_cash",
+    )
+    assert dem.calculated_new_qty == Decimal("2.000000000000")
+    assert dem.fractional_qty_residual == Decimal("0.500000000000")
+    assert dem.cash_in_lieu_expected == Decimal("100.000000")
+    assert dem.allocated_target_cost_base == Decimal("21000.000000")
+    assert dem.allocated_target_cost_native == Decimal("250.000000")
+    assert dem.retained_parent_cost_native == Decimal("750.000000")

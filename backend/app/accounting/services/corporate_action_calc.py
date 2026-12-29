@@ -45,6 +45,9 @@ class CorporateActionCalcResult:
     reinvested_units: Decimal | None
     requires_manual_review: bool
     reinvestment_amount_inst: Decimal | None = None
+    eligible_cost_basis_native: Decimal = _ZERO_FIAT
+    allocated_target_cost_native: Decimal = _ZERO_FIAT
+    retained_parent_cost_native: Decimal = _ZERO_FIAT
 
 
 def _floor_to_scale(value: Decimal, scale: int) -> Decimal:
@@ -80,6 +83,8 @@ def calculate_corporate_action(
     ex_date: date | None = None,
     dividend_fx_to_base: Decimal = Decimal("1"),
     reinvestment_fx_to_base: Decimal = Decimal("1"),
+    same_currency_reinvestment: bool = True,
+    eligible_cost_basis_native: Decimal | None = None,
 ) -> CorporateActionCalcResult:
     """Compute exact deterministic quantities, cost basis, and cash effects for an event."""
     if eligible_quantity < _ZERO_QTY or eligible_cost_basis_base < _ZERO_FIAT:
@@ -90,6 +95,12 @@ def calculate_corporate_action(
         )
 
     eff_scale = 0 if not allows_fractional else quantity_scale
+    orig_cost_base = quantize_fiat(eligible_cost_basis_base)
+    orig_cost_native = (
+        quantize_fiat(eligible_cost_basis_native)
+        if eligible_cost_basis_native is not None
+        else orig_cost_base
+    )
 
     if action_type in (CorporateActionType.SPLIT, CorporateActionType.REVERSE_SPLIT):
         num, den = _require_positive_ratio(ratio_numerator, ratio_denominator, label=action_type.value)
@@ -103,16 +114,20 @@ def calculate_corporate_action(
         residual = quantize_qty(raw_new - floored)
         if residual < _ZERO_QTY:
             residual = _ZERO_QTY
-        manual_review = residual > _ZERO_QTY and cash_in_lieu_policy == "flag_manual_review"
+        has_cil_price = cash_per_unit is not None and cash_per_unit > Decimal("0")
+        manual_review = residual > _ZERO_QTY and (
+            cash_in_lieu_policy == "flag_manual_review"
+            or (cash_in_lieu_policy == "book_cash" and not has_cil_price)
+        )
         cil_expected = (
             round_half_even_6(CALC_CONTEXT.multiply(residual, cash_per_unit))
-            if (residual > _ZERO_QTY and cash_per_unit is not None and cash_in_lieu_policy == "book_cash")
+            if (residual > _ZERO_QTY and has_cil_price and cash_in_lieu_policy == "book_cash")
             else (_ZERO_FIAT if residual == _ZERO_QTY else None)
         )
         return CorporateActionCalcResult(
             action_type=action_type,
             eligible_quantity=quantize_qty(eligible_quantity),
-            eligible_cost_basis_base=quantize_fiat(eligible_cost_basis_base),
+            eligible_cost_basis_base=orig_cost_base,
             calculated_new_qty=floored,
             fractional_qty_residual=residual,
             cash_in_lieu_expected=cil_expected,
@@ -120,9 +135,12 @@ def calculate_corporate_action(
             tax_withheld=_ZERO_FIAT,
             net_cash_amount=_ZERO_FIAT,
             allocated_target_cost_base=_ZERO_FIAT,
-            retained_parent_cost_base=quantize_fiat(eligible_cost_basis_base),
+            retained_parent_cost_base=orig_cost_base,
             reinvested_units=None,
             requires_manual_review=manual_review,
+            eligible_cost_basis_native=orig_cost_native,
+            allocated_target_cost_native=_ZERO_FIAT,
+            retained_parent_cost_native=orig_cost_native,
         )
 
     if action_type == CorporateActionType.BONUS:
@@ -132,16 +150,20 @@ def calculate_corporate_action(
         residual = quantize_qty(raw_bonus - floored_bonus)
         if residual < _ZERO_QTY:
             residual = _ZERO_QTY
-        manual_review = residual > _ZERO_QTY and cash_in_lieu_policy == "flag_manual_review"
+        has_cil_price = cash_per_unit is not None and cash_per_unit > Decimal("0")
+        manual_review = residual > _ZERO_QTY and (
+            cash_in_lieu_policy == "flag_manual_review"
+            or (cash_in_lieu_policy == "book_cash" and not has_cil_price)
+        )
         cil_expected = (
             round_half_even_6(CALC_CONTEXT.multiply(residual, cash_per_unit))
-            if (residual > _ZERO_QTY and cash_per_unit is not None and cash_in_lieu_policy == "book_cash")
+            if (residual > _ZERO_QTY and has_cil_price and cash_in_lieu_policy == "book_cash")
             else (_ZERO_FIAT if residual == _ZERO_QTY else None)
         )
         return CorporateActionCalcResult(
             action_type=action_type,
             eligible_quantity=quantize_qty(eligible_quantity),
-            eligible_cost_basis_base=quantize_fiat(eligible_cost_basis_base),
+            eligible_cost_basis_base=orig_cost_base,
             calculated_new_qty=quantize_qty(eligible_quantity + floored_bonus),
             fractional_qty_residual=residual,
             cash_in_lieu_expected=cil_expected,
@@ -149,9 +171,12 @@ def calculate_corporate_action(
             tax_withheld=_ZERO_FIAT,
             net_cash_amount=_ZERO_FIAT,
             allocated_target_cost_base=_ZERO_FIAT,
-            retained_parent_cost_base=quantize_fiat(eligible_cost_basis_base),
+            retained_parent_cost_base=orig_cost_base,
             reinvested_units=None,
             requires_manual_review=manual_review,
+            eligible_cost_basis_native=orig_cost_native,
+            allocated_target_cost_native=_ZERO_FIAT,
+            retained_parent_cost_native=orig_cost_native,
         )
 
     if action_type == CorporateActionType.DIVIDEND:
@@ -195,7 +220,7 @@ def calculate_corporate_action(
             raise InvalidFinancialValueError("tax_withheld cannot exceed gross dividend amount.")
         net = quantize_fiat(gross - tax_dec)
         net_base = round_half_even_6(CALC_CONTEXT.multiply(net, dividend_fx_to_base))
-        if dividend_fx_to_base == reinvestment_fx_to_base:
+        if same_currency_reinvestment:
             reinv_amt_inst = net
         else:
             if reinvestment_fx_to_base <= Decimal("0"):
@@ -235,13 +260,12 @@ def calculate_corporate_action(
         raw_new = CALC_CONTEXT.divide(CALC_CONTEXT.multiply(eligible_quantity, num), den)
         floored = quantize_qty(_floor_to_scale(raw_new, eff_scale))
         residual = quantize_qty(raw_new - floored)
-        manual_review = residual > _ZERO_QTY and cash_in_lieu_policy == "flag_manual_review"
+        manual_review = residual > _ZERO_QTY
         boot_cash = (
             round_half_even_6(CALC_CONTEXT.multiply(eligible_quantity, cash_per_unit))
             if (cash_per_unit is not None and cash_per_unit > Decimal("0"))
             else _ZERO_FIAT
         )
-        orig_cost = quantize_fiat(eligible_cost_basis_base)
         if boot_cash > _ZERO_FIAT:
             if cost_allocation_ratio is not None:
                 if cost_allocation_ratio <= Decimal("0") or cost_allocation_ratio >= Decimal("1"):
@@ -249,19 +273,17 @@ def calculate_corporate_action(
                         "MERGER cost_allocation_ratio must be strictly in (0, 1) when provided."
                     )
                 target_cost = round_half_even_6(
-                    CALC_CONTEXT.multiply(orig_cost, cost_allocation_ratio)
+                    CALC_CONTEXT.multiply(orig_cost_base, cost_allocation_ratio)
                 )
             else:
-                # Boot-first cost recovery: allocate original cost up to boot_cash,
-                # remaining basis carries over to target shares.
-                boot_cost = min(orig_cost, boot_cash)
-                target_cost = quantize_fiat(orig_cost - boot_cost)
+                boot_cost = min(orig_cost_base, boot_cash)
+                target_cost = quantize_fiat(orig_cost_base - boot_cost)
         else:
-            target_cost = orig_cost
+            target_cost = orig_cost_base
         return CorporateActionCalcResult(
             action_type=action_type,
             eligible_quantity=quantize_qty(eligible_quantity),
-            eligible_cost_basis_base=orig_cost,
+            eligible_cost_basis_base=orig_cost_base,
             calculated_new_qty=floored,
             fractional_qty_residual=residual,
             cash_in_lieu_expected=boot_cash if boot_cash > _ZERO_FIAT else (_ZERO_FIAT if residual == _ZERO_QTY else None),
@@ -272,6 +294,9 @@ def calculate_corporate_action(
             retained_parent_cost_base=_ZERO_FIAT,
             reinvested_units=None,
             requires_manual_review=manual_review,
+            eligible_cost_basis_native=orig_cost_native,
+            allocated_target_cost_native=target_cost,
+            retained_parent_cost_native=_ZERO_FIAT,
         )
 
     if action_type == CorporateActionType.DEMERGER:
@@ -289,25 +314,41 @@ def calculate_corporate_action(
         raw_new = CALC_CONTEXT.divide(CALC_CONTEXT.multiply(eligible_quantity, num), den)
         floored = quantize_qty(_floor_to_scale(raw_new, eff_scale))
         residual = quantize_qty(raw_new - floored)
-        manual_review = residual > _ZERO_QTY and cash_in_lieu_policy == "flag_manual_review"
-        target_cost = round_half_even_6(
-            CALC_CONTEXT.multiply(eligible_cost_basis_base, cost_allocation_ratio)
+        has_cil_price = cash_per_unit is not None and cash_per_unit > Decimal("0")
+        manual_review = residual > _ZERO_QTY and (
+            cash_in_lieu_policy == "flag_manual_review"
+            or (cash_in_lieu_policy == "book_cash" and not has_cil_price)
         )
-        parent_cost = quantize_fiat(eligible_cost_basis_base - target_cost)
+        cil_expected = (
+            round_half_even_6(CALC_CONTEXT.multiply(residual, cash_per_unit))
+            if (residual > _ZERO_QTY and has_cil_price and cash_in_lieu_policy == "book_cash")
+            else (_ZERO_FIAT if residual == _ZERO_QTY else None)
+        )
+        target_cost_base = round_half_even_6(
+            CALC_CONTEXT.multiply(orig_cost_base, cost_allocation_ratio)
+        )
+        parent_cost_base = quantize_fiat(orig_cost_base - target_cost_base)
+        target_cost_native = round_half_even_6(
+            CALC_CONTEXT.multiply(orig_cost_native, cost_allocation_ratio)
+        )
+        parent_cost_native = quantize_fiat(orig_cost_native - target_cost_native)
         return CorporateActionCalcResult(
             action_type=action_type,
             eligible_quantity=quantize_qty(eligible_quantity),
-            eligible_cost_basis_base=quantize_fiat(eligible_cost_basis_base),
+            eligible_cost_basis_base=orig_cost_base,
             calculated_new_qty=floored,
             fractional_qty_residual=residual,
-            cash_in_lieu_expected=_ZERO_FIAT if residual == _ZERO_QTY else None,
+            cash_in_lieu_expected=cil_expected,
             gross_cash_amount=_ZERO_FIAT,
             tax_withheld=_ZERO_FIAT,
             net_cash_amount=_ZERO_FIAT,
-            allocated_target_cost_base=target_cost,
-            retained_parent_cost_base=parent_cost,
+            allocated_target_cost_base=target_cost_base,
+            retained_parent_cost_base=parent_cost_base,
             reinvested_units=None,
             requires_manual_review=manual_review,
+            eligible_cost_basis_native=orig_cost_native,
+            allocated_target_cost_native=target_cost_native,
+            retained_parent_cost_native=parent_cost_native,
         )
 
     if action_type == CorporateActionType.RIGHTS_ISSUE:

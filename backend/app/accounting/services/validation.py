@@ -486,6 +486,8 @@ _ALLOWED_LEGS: dict[TxnType, frozenset[tuple[EntryAccountType, EntryDirection]]]
             (EntryAccountType.CASH, EntryDirection.DEBIT),
             (EntryAccountType.REALIZED_GAIN_LOSS, EntryDirection.DEBIT),
             (EntryAccountType.REALIZED_GAIN_LOSS, EntryDirection.CREDIT),
+            (EntryAccountType.FX_GAIN_LOSS, EntryDirection.DEBIT),
+            (EntryAccountType.FX_GAIN_LOSS, EntryDirection.CREDIT),
         }
     ),
     TxnType.TRANSFER_IN: frozenset(
