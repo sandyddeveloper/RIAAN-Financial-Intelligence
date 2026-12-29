@@ -274,3 +274,32 @@ def test_merger_cash_boot_cost_basis_allocation() -> None:
     )
     assert m2.gross_cash_amount == Decimal("2500.000000")
     assert m2.allocated_target_cost_base == Decimal("8000.000000")
+
+    # 3) Boot >= original cost basis & zero-cost original position: target_cost is exactly 0 (never artificial 0.000001).
+    m3 = calculate_corporate_action(
+        action_type=CorporateActionType.MERGER,
+        eligible_quantity=Decimal("100"),
+        eligible_cost_basis_base=Decimal("1000"),
+        quantity_scale=0,
+        allows_fractional=False,
+        ratio_numerator=Decimal("2"),
+        ratio_denominator=Decimal("1"),
+        cash_per_unit=Decimal("25"),
+        target_instrument_id=UUID("55555555-5555-5555-5555-555555555555"),
+    )
+    assert m3.gross_cash_amount == Decimal("2500.000000")
+    assert m3.allocated_target_cost_base == Decimal("0.000000")
+
+    m4 = calculate_corporate_action(
+        action_type=CorporateActionType.MERGER,
+        eligible_quantity=Decimal("100"),
+        eligible_cost_basis_base=Decimal("0"),
+        quantity_scale=0,
+        allows_fractional=False,
+        ratio_numerator=Decimal("1"),
+        ratio_denominator=Decimal("1"),
+        cash_per_unit=Decimal("10"),
+        target_instrument_id=UUID("55555555-5555-5555-5555-555555555555"),
+    )
+    assert m4.gross_cash_amount == Decimal("1000.000000")
+    assert m4.allocated_target_cost_base == Decimal("0.000000")

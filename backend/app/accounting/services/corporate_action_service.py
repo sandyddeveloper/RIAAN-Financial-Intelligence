@@ -609,6 +609,7 @@ class CorporateActionApplicationService:
                     matched_txn_id = matches[0].id if len(matches) == 1 else None
 
         resolved_fx: Decimal | None = None
+        resolved_reinv_fx: Decimal | None = None
         if action_enum in (CorporateActionType.DIVIDEND, CorporateActionType.DIVIDEND_REINVEST):
             div_ccy = ca.currency or inst.currency
             pay_date = ca.pay_date or ca.ex_date
@@ -625,20 +626,22 @@ class CorporateActionApplicationService:
                         f"Missing verified FX rate {div_ccy}/{portfolio_base_currency} on or before {pay_date}."
                     )
                 resolved_fx = quantize_rate(fx_row.rate)
-            if (
-                action_enum == CorporateActionType.DIVIDEND_REINVEST
-                and inst.currency != div_ccy
-                and inst.currency != portfolio_base_currency
-            ):
-                rfx_row = await self._ca_repo.get_fx_rate(
-                    base_currency=inst.currency,
-                    quote_currency=portfolio_base_currency,
-                    on_or_before=pay_date,
-                )
-                if rfx_row is None:
-                    raise MissingPriceError(
-                        f"Missing verified FX rate {inst.currency}/{portfolio_base_currency} on or before {pay_date}."
+            if action_enum == CorporateActionType.DIVIDEND_REINVEST:
+                if inst.currency == div_ccy:
+                    resolved_reinv_fx = resolved_fx
+                elif inst.currency == portfolio_base_currency:
+                    resolved_reinv_fx = Decimal("1.0000000000")
+                else:
+                    rfx_row = await self._ca_repo.get_fx_rate(
+                        base_currency=inst.currency,
+                        quote_currency=portfolio_base_currency,
+                        on_or_before=pay_date,
                     )
+                    if rfx_row is None:
+                        raise MissingPriceError(
+                            f"Missing verified FX rate {inst.currency}/{portfolio_base_currency} on or before {pay_date}."
+                        )
+                    resolved_reinv_fx = quantize_rate(rfx_row.rate)
 
         payload = canonical_preview_payload(
             corporate_action_id=ca.id,
@@ -687,6 +690,7 @@ class CorporateActionApplicationService:
             "new_identifier_type": new_identifier_type.strip() if new_identifier_type else None,
             "new_identifier_value": new_identifier_value.strip() if new_identifier_value else None,
             "fx_rate_to_base": _fmt_opt(resolved_fx, RATIO_QUANT),
+            "reinvestment_fx_rate_to_base": _fmt_opt(resolved_reinv_fx, RATIO_QUANT),
         }
         preview_hash = compute_preview_sha256(payload)
         return payload, preview_hash, calc, dup_status, matched_txn_id
@@ -1024,6 +1028,16 @@ class CorporateActionApplicationService:
         )
         eff_id_type: str | None = exec_inputs.get("new_identifier_type")
         eff_id_value: str | None = exec_inputs.get("new_identifier_value")
+        eff_fx_rate = (
+            quantize_rate(Decimal(exec_inputs["fx_rate_to_base"]))
+            if exec_inputs.get("fx_rate_to_base") is not None
+            else None
+        )
+        eff_reinv_fx_rate = (
+            quantize_rate(Decimal(exec_inputs["reinvestment_fx_rate_to_base"]))
+            if exec_inputs.get("reinvestment_fx_rate_to_base") is not None
+            else None
+        )
 
         # Validate that any caller-supplied execution inputs match the approved snapshot.
         if req.tax_withheld is not None and quantize_fiat(req.tax_withheld) != eff_tax:
@@ -1089,6 +1103,8 @@ class CorporateActionApplicationService:
             portfolio_base_currency=portfolio.base_currency,
             inst_currency=inst.currency,
             req=approved_req,
+            approved_fx_rate_to_base=eff_fx_rate,
+            approved_reinv_fx_rate_to_base=eff_reinv_fx_rate,
         )
 
         if calc.requires_manual_review and calc.fractional_qty_residual:
@@ -1173,6 +1189,8 @@ class CorporateActionApplicationService:
         portfolio_base_currency: str,
         inst_currency: str,
         req: ApplyCorporateActionRequest,
+        approved_fx_rate_to_base: Decimal | None = None,
+        approved_reinv_fx_rate_to_base: Decimal | None = None,
     ) -> list[UUID]:
         posting = PostingService(self._db)
         action = CorporateActionType(ca.action_type)
@@ -1312,7 +1330,9 @@ class CorporateActionApplicationService:
                 raise ConflictError("DividendRecord already exists for this corporate action and account.")
             div_ccy = ca.currency or inst_currency
             pay_date = ca.pay_date or ca.ex_date
-            if div_ccy == portfolio_base_currency:
+            if approved_fx_rate_to_base is not None:
+                fx_rate = approved_fx_rate_to_base
+            elif div_ccy == portfolio_base_currency:
                 fx_rate = Decimal("1.0000000000")
             else:
                 fx_row = await self._ca_repo.get_fx_rate(
@@ -1365,21 +1385,23 @@ class CorporateActionApplicationService:
             reinvested_units = calc.reinvested_units
             reinv_nav = quantize_price(req.reinvestment_price) if req.reinvestment_price is not None else None
             if action == CorporateActionType.DIVIDEND_REINVEST and reinvested_units and reinvested_units > _ZERO_QTY:
-                reinv_fx = fx_rate
-                if inst_currency != div_ccy:
-                    if inst_currency == portfolio_base_currency:
-                        reinv_fx = Decimal("1.0000000000")
-                    else:
-                        rfx_row = await self._ca_repo.get_fx_rate(
-                            base_currency=inst_currency,
-                            quote_currency=portfolio_base_currency,
-                            on_or_before=pay_date,
+                if approved_reinv_fx_rate_to_base is not None:
+                    reinv_fx = approved_reinv_fx_rate_to_base
+                elif inst_currency == div_ccy:
+                    reinv_fx = fx_rate
+                elif inst_currency == portfolio_base_currency:
+                    reinv_fx = Decimal("1.0000000000")
+                else:
+                    rfx_row = await self._ca_repo.get_fx_rate(
+                        base_currency=inst_currency,
+                        quote_currency=portfolio_base_currency,
+                        on_or_before=pay_date,
+                    )
+                    if rfx_row is None:
+                        raise MissingPriceError(
+                            f"Missing verified FX rate {inst_currency}/{portfolio_base_currency} on or before {pay_date}."
                         )
-                        if rfx_row is None:
-                            raise MissingPriceError(
-                                f"Missing verified FX rate {inst_currency}/{portfolio_base_currency} on or before {pay_date}."
-                            )
-                        reinv_fx = quantize_rate(rfx_row.rate)
+                    reinv_fx = quantize_rate(rfx_row.rate)
                 reinv_res = await posting.post_transaction(
                     PostTransactionCommand(
                         user_id=app.user_id,
@@ -1452,11 +1474,6 @@ class CorporateActionApplicationService:
             target_cost = calc.allocated_target_cost_base
             boot_cost = quantize_fiat(calc.eligible_cost_basis_base - target_cost)
             boot_pnl = quantize_fiat(calc.gross_cash_amount - boot_cost) if has_boot else _ZERO_FIAT
-            # Keep target_cost > 0 so transaction_entries positive_entry_amount check is satisfied.
-            if has_boot and target_cost <= _ZERO_FIAT and calc.eligible_cost_basis_base > _ZERO_FIAT:
-                target_cost = FIAT_QUANT
-                boot_cost = quantize_fiat(calc.eligible_cost_basis_base - target_cost)
-                boot_pnl = quantize_fiat(calc.gross_cash_amount - boot_cost)
             legs = [
                 JournalLegInput(
                     "ASSET_POSITION", "CREDIT", calc.eligible_cost_basis_base, inst_currency,

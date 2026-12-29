@@ -8,7 +8,7 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
-from app.accounting.errors import InvalidFinancialValueError
+from app.accounting.errors import InvalidFinancialValueError, StaleCorporateActionPreviewError
 from app.accounting.schemas.corporate_actions import (
     AmendCorporateActionRequest,
     ApplyCorporateActionRequest,
@@ -1157,6 +1157,133 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                 )
                 assert dup_ambig_prev.duplicate_check_status == "AMBIGUOUS_REVIEW"
                 assert dup_ambig_prev.application_status == "PREVIEWED"
+
+                # Rev 2 Finding 1: Zero-cost merger position with cash boot posts cleanly with 0 target cost (no artificial 0.000001).
+                inst_zero = FinancialInstrument(
+                    category_id=eq_cat.id,
+                    canonical_symbol="REV_ZERO",
+                    name="Rev Zero Cost",
+                    exchange_code="NSE",
+                    currency="INR",
+                    quantity_scale=0,
+                    allows_fractional=False,
+                    valuation_basis="market_close",
+                    allows_short=False,
+                )
+                session.add(inst_zero)
+                await session.flush()
+                await PostingService(session).post_transaction(
+                    PostTransactionCommand(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        account_id=a_id,
+                        txn_type="TRANSFER_IN",
+                        trade_date=date(2026, 4, 15),
+                        settlement_date=date(2026, 4, 15),
+                        settlement_status="CONFIRMED",
+                        effective_at=datetime(2026, 4, 15, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("0.00"),
+                        net_amount=Decimal("0.00"),
+                        is_external_cash_flow=True,
+                        source_type="manual",
+                        idempotency_key="rev-zero-cost-transfer",
+                        legs=(
+                            JournalLegInput(
+                                "ASSET_POSITION", "DEBIT", Decimal("0.00"), "INR",
+                                instrument_id=inst_zero.id, quantity=Decimal("10"),
+                            ),
+                            JournalLegInput("EXTERNAL_CAPITAL", "CREDIT", Decimal("0.00"), "INR"),
+                        ),
+                    )
+                )
+                zero_mrg_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_zero.id,
+                        target_instrument_id=inst_tgt_id,
+                        action_type=CorporateActionType.MERGER,
+                        ex_date=date(2026, 4, 20),
+                        ratio_numerator=Decimal("1"),
+                        ratio_denominator=Decimal("1"),
+                        cash_per_unit=Decimal("15"),
+                        currency="INR",
+                        external_event_key="rev-zero-cost-merger",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                zm_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=zero_mrg_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=zm_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=zm_prev.preview_sha256 or ""),
+                )
+                zm_appl = await app_svc.apply_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=zm_prev.id,
+                    req=ApplyCorporateActionRequest(preview_sha256=zm_prev.preview_sha256 or ""),
+                )
+                assert len(zm_appl.generated_transaction_ids) == 1
+
+                # Rev 2 Finding 2: Dividend reinvestment FX rate is bound into preview hash & invalidates on FX drift.
+                # inst_usd is USD; dividend currency is INR (portfolio base INR) so reinvestment_fx_rate_to_base = USD/INR.
+                reinv_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_usd_id,
+                        action_type=CorporateActionType.DIVIDEND_REINVEST,
+                        ex_date=date(2026, 4, 25),
+                        pay_date=date(2026, 4, 25),
+                        cash_per_unit=Decimal("10"),
+                        currency="INR",
+                        external_event_key="rev-reinv-fx-hash",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                reinv_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=reinv_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id, reinvestment_price=Decimal("100")),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=reinv_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=reinv_prev.preview_sha256 or ""),
+                )
+                # Mutate USD/INR FX rate after approval -> apply MUST reject with StaleCorporateActionPreviewError.
+                prov_id = (await session.execute(text("SELECT id FROM data_providers LIMIT 1"))).scalar_one()
+                now_utc = datetime.now(timezone.utc)
+                session.add(
+                    CurrencyExchangeRate(
+                        base_currency="USD",
+                        quote_currency="INR",
+                        rate_date=date(2026, 4, 25),
+                        rate=Decimal("86.0000000000"),
+                        rate_timestamp=now_utc,
+                        rate_type="REFERENCE_EOD",
+                        provider_id=prov_id,
+                        is_latest=True,
+                        fetched_at=now_utc,
+                    )
+                )
+                await session.flush()
+                with pytest.raises(StaleCorporateActionPreviewError):
+                    await app_svc.apply_application(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        application_id=reinv_prev.id,
+                        req=ApplyCorporateActionRequest(preview_sha256=reinv_prev.preview_sha256 or ""),
+                    )
+
                 assert (await verify_audit_chain(session)).valid is True
     finally:
         await dispose_db()
