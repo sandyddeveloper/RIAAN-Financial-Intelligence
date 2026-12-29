@@ -2218,6 +2218,84 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
             rev_r1, rev_r2 = await asyncio.gather(_run_conc_rev(), _run_conc_rev())
             assert sorted([rev_r1, rev_r2]) == ["ALREADY_REVERSED", "REVERSED"]
 
+            # Rev 9 (P2): mark_application_failed() acquires portfolio lock, refreshes state,
+            # and never overwrites APPLIED or REVERSED (including under concurrent race).
+            from app.core.exceptions import ConflictError as CoreConflictError
+
+            async with factory() as s_chk_rev:
+                with pytest.raises(CoreConflictError):
+                    async with s_chk_rev.begin():
+                        await CorporateActionApplicationService(s_chk_rev).mark_application_failed(
+                            user_id=owner_id,
+                            portfolio_id=p_id,
+                            application_id=cs_app_id,
+                            error_summary="Should not overwrite REVERSED",
+                        )
+
+            # Race apply_application() vs mark_application_failed() on a fresh APPROVED application.
+            async with factory() as s_prep9:
+                async with s_prep9.begin():
+                    ev9_ca = await CorporateActionEventService(s_prep9).create_event(
+                        user_id=owner_id,
+                        req=CreateCorporateActionRequest(
+                            instrument_id=inst_rights_dup.id,
+                            action_type=CorporateActionType.SPLIT,
+                            ex_date=date(2026, 6, 28),
+                            ratio_numerator=Decimal("2"),
+                            ratio_denominator=Decimal("1"),
+                            external_event_key="rev9-race-apply-fail",
+                            event_status=CorporateActionEventStatus.VERIFIED,
+                        ),
+                    )
+                    p9 = await CorporateActionApplicationService(s_prep9).preview_application(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        corporate_action_id=ev9_ca.id,
+                        req=PreviewCorporateActionRequest(account_id=a_id),
+                    )
+                    await CorporateActionApplicationService(s_prep9).approve_application(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        application_id=p9.id,
+                        req=ApproveCorporateActionRequest(preview_sha256=p9.preview_sha256 or ""),
+                    )
+                    app9_id = p9.id
+                    app9_sha = p9.preview_sha256 or ""
+
+            async def _race_apply9() -> str:
+                async with factory() as s_a9:
+                    async with s_a9.begin():
+                        out = await CorporateActionApplicationService(s_a9).apply_application(
+                            user_id=owner_id,
+                            portfolio_id=p_id,
+                            application_id=app9_id,
+                            req=ApplyCorporateActionRequest(preview_sha256=app9_sha),
+                        )
+                        return out.application_status
+
+            async def _race_fail9() -> str:
+                async with factory() as s_f9:
+                    try:
+                        async with s_f9.begin():
+                            out = await CorporateActionApplicationService(s_f9).mark_application_failed(
+                                user_id=owner_id,
+                                portfolio_id=p_id,
+                                application_id=app9_id,
+                                error_summary="Simulated racing failure",
+                            )
+                            return out.application_status
+                    except CoreConflictError:
+                        return "CONFLICT_BLOCKED"
+
+            r9_apply, r9_fail = await asyncio.gather(_race_apply9(), _race_fail9())
+            assert r9_apply == "APPLIED"
+            assert r9_fail in ("FAILED", "CONFLICT_BLOCKED")
+            async with factory() as s_verify9:
+                final9 = await CorporateActionApplicationService(s_verify9).get_application(
+                    user_id=owner_id, portfolio_id=p_id, application_id=app9_id
+                )
+                assert final9.application_status == "APPLIED"
+
             async with factory() as session:
                 assert (await verify_audit_chain(session)).valid is True
     finally:

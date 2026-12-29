@@ -1328,8 +1328,19 @@ class CorporateActionApplicationService:
         )
         if app is None:
             raise NotFoundError("Corporate action application not found.")
-        if app.application_status == CorporateActionAppStatus.APPLIED.value:
-            raise ConflictError("Cannot mark an APPLIED application as FAILED.")
+        await self._lock_event_and_portfolio(
+            user_id=user_id,
+            portfolio_id=portfolio_id,
+            corporate_action_id=app.corporate_action_id,
+        )
+        await self._db.refresh(app)
+        if app.application_status not in (
+            CorporateActionAppStatus.APPROVED.value,
+            CorporateActionAppStatus.FAILED.value,
+        ):
+            raise ConflictError(
+                f"Cannot mark application in status {app.application_status} as FAILED."
+            )
         app.application_status = CorporateActionAppStatus.FAILED.value
         app.attempt_count = int(app.attempt_count) + 1
         app.last_error_summary = redact_text(error_summary)[:500]
