@@ -303,3 +303,23 @@ def test_merger_cash_boot_cost_basis_allocation() -> None:
     )
     assert m4.gross_cash_amount == Decimal("1000.000000")
     assert m4.allocated_target_cost_base == Decimal("0.000000")
+
+
+def test_cross_currency_dividend_reinvestment_calculation() -> None:
+    # 10 shares, INR 1,000/share dividend -> INR 10,000 net.
+    # USD/INR = 84.00 -> USD 119.047619 reinvestment amount. At $100 USD NAV -> 1 whole USD share.
+    res = calculate_corporate_action(
+        action_type=CorporateActionType.DIVIDEND_REINVEST,
+        eligible_quantity=Decimal("10"),
+        eligible_cost_basis_base=Decimal("84000"),
+        quantity_scale=0,
+        allows_fractional=False,
+        cash_per_unit=Decimal("1000"),
+        reinvestment_price=Decimal("100"),
+        dividend_fx_to_base=Decimal("1"),
+        reinvestment_fx_to_base=Decimal("84"),
+    )
+    assert res.net_cash_amount == Decimal("10000.000000")
+    assert res.reinvestment_amount_inst == Decimal("119.047619")
+    assert res.reinvested_units == Decimal("1.000000000000")
+    assert res.calculated_new_qty == Decimal("11.000000000000")

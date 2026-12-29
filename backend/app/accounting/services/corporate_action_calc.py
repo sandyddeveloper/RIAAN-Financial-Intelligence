@@ -44,6 +44,7 @@ class CorporateActionCalcResult:
     retained_parent_cost_base: Decimal
     reinvested_units: Decimal | None
     requires_manual_review: bool
+    reinvestment_amount_inst: Decimal | None = None
 
 
 def _floor_to_scale(value: Decimal, scale: int) -> Decimal:
@@ -77,6 +78,8 @@ def calculate_corporate_action(
     reinvestment_price: Decimal | None = None,
     subscribed_quantity: Decimal | None = None,
     ex_date: date | None = None,
+    dividend_fx_to_base: Decimal = Decimal("1"),
+    reinvestment_fx_to_base: Decimal = Decimal("1"),
 ) -> CorporateActionCalcResult:
     """Compute exact deterministic quantities, cost basis, and cash effects for an event."""
     if eligible_quantity < _ZERO_QTY or eligible_cost_basis_base < _ZERO_FIAT:
@@ -191,8 +194,17 @@ def calculate_corporate_action(
         if tax_dec > gross:
             raise InvalidFinancialValueError("tax_withheld cannot exceed gross dividend amount.")
         net = quantize_fiat(gross - tax_dec)
+        net_base = round_half_even_6(CALC_CONTEXT.multiply(net, dividend_fx_to_base))
+        if dividend_fx_to_base == reinvestment_fx_to_base:
+            reinv_amt_inst = net
+        else:
+            if reinvestment_fx_to_base <= Decimal("0"):
+                raise InvalidFinancialValueError("reinvestment_fx_to_base must be strictly positive.")
+            reinv_amt_inst = round_half_even_6(
+                CALC_CONTEXT.divide(net_base, reinvestment_fx_to_base)
+            )
         price_dec = quantize_price(reinvestment_price)
-        raw_units = CALC_CONTEXT.divide(net, price_dec)
+        raw_units = CALC_CONTEXT.divide(reinv_amt_inst, price_dec)
         reinvested = quantize_qty(_floor_to_scale(raw_units, eff_scale))
         residual = quantize_qty(raw_units - reinvested)
         return CorporateActionCalcResult(
@@ -206,9 +218,10 @@ def calculate_corporate_action(
             tax_withheld=tax_dec,
             net_cash_amount=net,
             allocated_target_cost_base=_ZERO_FIAT,
-            retained_parent_cost_base=quantize_fiat(eligible_cost_basis_base + net),
+            retained_parent_cost_base=quantize_fiat(eligible_cost_basis_base + net_base),
             reinvested_units=reinvested,
             requires_manual_review=False,
+            reinvestment_amount_inst=reinv_amt_inst,
         )
 
     if action_type == CorporateActionType.MERGER:

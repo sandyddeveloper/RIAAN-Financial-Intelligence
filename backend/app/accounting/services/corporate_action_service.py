@@ -545,69 +545,6 @@ class CorporateActionApplicationService:
                     "new_identifier_value is required for symbol/ISIN change corporate actions."
                 )
 
-        (
-            elig_qty,
-            elig_cost_base,
-            affecting_cnt,
-            last_txn_id,
-            last_seq_no,
-        ) = await self._compute_eligibility_before_ex(
-            user_id=user_id,
-            portfolio_id=portfolio_id,
-            account_id=account_id,
-            instrument_id=ca.instrument_id,
-            ex_date=ca.ex_date,
-        )
-
-        calc = calculate_corporate_action(
-            action_type=action_enum,
-            eligible_quantity=elig_qty,
-            eligible_cost_basis_base=elig_cost_base,
-            quantity_scale=inst.quantity_scale,
-            allows_fractional=inst.allows_fractional,
-            ratio_numerator=ca.ratio_numerator,
-            ratio_denominator=ca.ratio_denominator,
-            cost_allocation_ratio=ca.cost_allocation_ratio,
-            cash_per_unit=ca.cash_per_unit,
-            issue_price_per_unit=ca.issue_price_per_unit,
-            target_instrument_id=ca.target_instrument_id,
-            cash_in_lieu_policy=ca.cash_in_lieu_policy,
-            tax_withheld=tax_withheld,
-            reinvestment_price=reinvestment_price,
-            subscribed_quantity=subscribed_quantity,
-            ex_date=ca.ex_date,
-        )
-
-        dup_status = DuplicateCheckStatus.NO_MATCH.value
-        matched_txn_id: UUID | None = None
-        if action_enum in _CA_DUP_TXN_TYPES:
-            matches = await self._txn_repo.find_external_ca_matches(
-                user_id=user_id,
-                portfolio_id=portfolio_id,
-                account_id=account_id,
-                instrument_id=ca.instrument_id,
-                txn_types=_CA_DUP_TXN_TYPES[action_enum],
-                ex_date=ca.ex_date,
-            )
-            if matches:
-                exact_matches: list[UUID] = []
-                for cand in matches:
-                    if await self._is_exact_external_ca_match(
-                        action=action_enum,
-                        cand=cand,
-                        instrument_id=ca.instrument_id,
-                        target_instrument_id=ca.target_instrument_id,
-                        expected_currency=ca.currency or inst.currency,
-                        calc=calc,
-                    ):
-                        exact_matches.append(cand.id)
-                if len(matches) == 1 and len(exact_matches) == 1:
-                    dup_status = DuplicateCheckStatus.MATCHED_EXTERNAL_TXN.value
-                    matched_txn_id = exact_matches[0]
-                else:
-                    dup_status = DuplicateCheckStatus.AMBIGUOUS_REVIEW.value
-                    matched_txn_id = matches[0].id if len(matches) == 1 else None
-
         resolved_fx: Decimal | None = None
         resolved_reinv_fx: Decimal | None = None
         if action_enum in (CorporateActionType.DIVIDEND, CorporateActionType.DIVIDEND_REINVEST):
@@ -642,6 +579,73 @@ class CorporateActionApplicationService:
                             f"Missing verified FX rate {inst.currency}/{portfolio_base_currency} on or before {pay_date}."
                         )
                     resolved_reinv_fx = quantize_rate(rfx_row.rate)
+
+        (
+            elig_qty,
+            elig_cost_base,
+            affecting_cnt,
+            last_txn_id,
+            last_seq_no,
+        ) = await self._compute_eligibility_before_ex(
+            user_id=user_id,
+            portfolio_id=portfolio_id,
+            account_id=account_id,
+            instrument_id=ca.instrument_id,
+            ex_date=ca.ex_date,
+        )
+
+        calc = calculate_corporate_action(
+            action_type=action_enum,
+            eligible_quantity=elig_qty,
+            eligible_cost_basis_base=elig_cost_base,
+            quantity_scale=inst.quantity_scale,
+            allows_fractional=inst.allows_fractional,
+            ratio_numerator=ca.ratio_numerator,
+            ratio_denominator=ca.ratio_denominator,
+            cost_allocation_ratio=ca.cost_allocation_ratio,
+            cash_per_unit=ca.cash_per_unit,
+            issue_price_per_unit=ca.issue_price_per_unit,
+            target_instrument_id=ca.target_instrument_id,
+            cash_in_lieu_policy=ca.cash_in_lieu_policy,
+            tax_withheld=tax_withheld,
+            reinvestment_price=reinvestment_price,
+            subscribed_quantity=subscribed_quantity,
+            ex_date=ca.ex_date,
+            dividend_fx_to_base=resolved_fx if resolved_fx is not None else Decimal("1"),
+            reinvestment_fx_to_base=(
+                resolved_reinv_fx if resolved_reinv_fx is not None else Decimal("1")
+            ),
+        )
+
+        dup_status = DuplicateCheckStatus.NO_MATCH.value
+        matched_txn_id: UUID | None = None
+        if action_enum in _CA_DUP_TXN_TYPES:
+            matches = await self._txn_repo.find_external_ca_matches(
+                user_id=user_id,
+                portfolio_id=portfolio_id,
+                account_id=account_id,
+                instrument_id=ca.instrument_id,
+                txn_types=_CA_DUP_TXN_TYPES[action_enum],
+                ex_date=ca.ex_date,
+            )
+            if matches:
+                exact_matches: list[UUID] = []
+                for cand in matches:
+                    if await self._is_exact_external_ca_match(
+                        action=action_enum,
+                        cand=cand,
+                        instrument_id=ca.instrument_id,
+                        target_instrument_id=ca.target_instrument_id,
+                        expected_currency=ca.currency or inst.currency,
+                        calc=calc,
+                    ):
+                        exact_matches.append(cand.id)
+                if len(matches) == 1 and len(exact_matches) == 1:
+                    dup_status = DuplicateCheckStatus.MATCHED_EXTERNAL_TXN.value
+                    matched_txn_id = exact_matches[0]
+                else:
+                    dup_status = DuplicateCheckStatus.AMBIGUOUS_REVIEW.value
+                    matched_txn_id = matches[0].id if len(matches) == 1 else None
 
         payload = canonical_preview_payload(
             corporate_action_id=ca.id,
@@ -1347,14 +1351,17 @@ class CorporateActionApplicationService:
                 fx_rate = quantize_rate(fx_row.rate)
             net_base = round_half_even_6(CALC_CONTEXT.multiply(calc.net_cash_amount, fx_rate))
             legs = [
-                JournalLegInput("CASH", "DEBIT", calc.net_cash_amount, div_ccy),
-                JournalLegInput("INCOME_DIVIDEND", "CREDIT", calc.gross_cash_amount, div_ccy),
+                JournalLegInput("CASH", "DEBIT", calc.net_cash_amount, div_ccy, fx_rate_to_base=fx_rate),
+                JournalLegInput("INCOME_DIVIDEND", "CREDIT", calc.gross_cash_amount, div_ccy, fx_rate_to_base=fx_rate),
             ]
             fees: list[FeeInput] = []
             if calc.tax_withheld > _ZERO_FIAT:
-                legs.insert(1, JournalLegInput("EXPENSE_TAX", "DEBIT", calc.tax_withheld, div_ccy))
+                legs.insert(1, JournalLegInput("EXPENSE_TAX", "DEBIT", calc.tax_withheld, div_ccy, fx_rate_to_base=fx_rate))
                 fees.append(
-                    FeeInput("TDS", True, False, calc.tax_withheld, div_ccy, journal_entry_line_no=2)
+                    FeeInput(
+                        "TDS", True, False, calc.tax_withheld, div_ccy,
+                        journal_entry_line_no=2, fx_rate_to_base=fx_rate,
+                    )
                 )
             div_res = await posting.post_transaction(
                 PostTransactionCommand(
@@ -1402,6 +1409,11 @@ class CorporateActionApplicationService:
                             f"Missing verified FX rate {inst_currency}/{portfolio_base_currency} on or before {pay_date}."
                         )
                     reinv_fx = quantize_rate(rfx_row.rate)
+                reinv_amt = (
+                    calc.reinvestment_amount_inst
+                    if calc.reinvestment_amount_inst is not None
+                    else calc.net_cash_amount
+                )
                 reinv_res = await posting.post_transaction(
                     PostTransactionCommand(
                         user_id=app.user_id,
@@ -1415,8 +1427,8 @@ class CorporateActionApplicationService:
                         effective_at=eff_ts,
                         currency=inst_currency,
                         fx_rate_to_base=reinv_fx,
-                        gross_amount=calc.net_cash_amount,
-                        net_amount=calc.net_cash_amount,
+                        gross_amount=reinv_amt,
+                        net_amount=reinv_amt,
                         source_type="corporate_action",
                         corporate_action_id=ca.id,
                         corporate_action_application_id=app.id,
@@ -1424,11 +1436,15 @@ class CorporateActionApplicationService:
                         idempotency_key=f"ca:{app.id}:reinvest",
                         legs=(
                             JournalLegInput(
-                                "ASSET_POSITION", "DEBIT", calc.net_cash_amount, inst_currency,
+                                "ASSET_POSITION", "DEBIT", reinv_amt, inst_currency,
+                                fx_rate_to_base=reinv_fx,
                                 instrument_id=ca.instrument_id, quantity=reinvested_units,
                                 unit_price=reinv_nav,
                             ),
-                            JournalLegInput("CASH", "CREDIT", calc.net_cash_amount, inst_currency),
+                            JournalLegInput(
+                                "CASH", "CREDIT", reinv_amt, inst_currency,
+                                fx_rate_to_base=reinv_fx,
+                            ),
                         ),
                     )
                 )

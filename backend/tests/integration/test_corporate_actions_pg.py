@@ -836,7 +836,7 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                 json={"preview_sha256": div_sha},
                 headers=owner_hdr,
             )
-            assert retry_resp.status_code == 200
+            assert retry_resp.status_code == 200, retry_resp.json()
             assert retry_resp.json()["data"]["application_status"] == "APPLIED"
 
             async with factory() as s_chk:
@@ -1232,8 +1232,62 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                 )
                 assert len(zm_appl.generated_transaction_ids) == 1
 
-                # Rev 2 Finding 2: Dividend reinvestment FX rate is bound into preview hash & invalidates on FX drift.
-                # inst_usd is USD; dividend currency is INR (portfolio base INR) so reinvestment_fx_rate_to_base = USD/INR.
+                # Rev 2 Finding 2 & Rev 3: Cross-currency dividend reinvestment converts INR dividend -> USD -> units
+                # AND binds reinvestment FX into preview hash.
+                # 10 shares of inst_usd (USD), INR 1,000/share dividend -> INR 10,000; USD/INR = 84 -> USD 119.047619;
+                # at $100 USD NAV -> 1 whole USD share.
+                reinv_ca_ok = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_usd_id,
+                        action_type=CorporateActionType.DIVIDEND_REINVEST,
+                        ex_date=date(2026, 4, 24),
+                        pay_date=date(2026, 4, 24),
+                        cash_per_unit=Decimal("1000"),
+                        currency="INR",
+                        external_event_key="rev-reinv-ccy-ok",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                reinv_ok_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=reinv_ca_ok.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id, reinvestment_price=Decimal("100")),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=reinv_ok_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=reinv_ok_prev.preview_sha256 or ""),
+                )
+                reinv_ok_appl = await app_svc.apply_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=reinv_ok_prev.id,
+                    req=ApplyCorporateActionRequest(preview_sha256=reinv_ok_prev.preview_sha256 or ""),
+                )
+                assert len(reinv_ok_appl.generated_transaction_ids) == 2
+                from app.db.models.accounting import Transaction, TransactionEntry
+                reinv_txn = (
+                    await session.execute(
+                        select(Transaction).where(Transaction.id == reinv_ok_appl.generated_transaction_ids[1])
+                    )
+                ).scalar_one()
+                assert reinv_txn.txn_type == "REINVESTMENT"
+                assert reinv_txn.currency == "USD"
+                assert reinv_txn.fx_rate_to_base == Decimal("84.0000000000")
+                assert reinv_txn.net_amount == Decimal("119.047619")
+                reinv_entries = (
+                    await session.execute(
+                        select(TransactionEntry).where(TransactionEntry.transaction_id == reinv_txn.id)
+                    )
+                ).scalars().all()
+                asset_leg = next(e for e in reinv_entries if e.entry_account_type == "ASSET_POSITION")
+                assert asset_leg.quantity == Decimal("1.000000000000")
+                assert asset_leg.amount == Decimal("119.047619")
+                assert asset_leg.base_amount == Decimal("9999.999996")
+
                 reinv_ca = await ev_svc.create_event(
                     user_id=owner_id,
                     req=CreateCorporateActionRequest(
