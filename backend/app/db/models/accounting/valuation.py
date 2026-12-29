@@ -363,6 +363,7 @@ class PortfolioValuation(Base):
             "missing_price_count >= 0 AND stale_price_count >= 0 AND missing_fx_count >= 0",
             name="non_negative_issue_counts",
         ),
+        CheckConstraint("stale_fx_count >= 0", name="non_negative_stale_fx_count"),
         CheckConstraint(
             "char_length(base_currency) = 3 AND base_currency = upper(base_currency)",
             name="base_currency_iso3",
@@ -412,6 +413,7 @@ class PortfolioValuation(Base):
     missing_price_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     stale_price_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     missing_fx_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    stale_fx_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     allocation_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     warnings_json: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
     computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
