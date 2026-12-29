@@ -42,6 +42,10 @@ class StaleCorporateActionPreviewError(ConflictError):
     error_code = "STALE_CORPORATE_ACTION_PREVIEW"
 
 
+class MissingPositionSnapshotError(AccountingError):
+    error_code = "MISSING_POSITION_SNAPSHOT"
+
+
 class FeeJournalMismatchError(AccountingError):
     error_code = "FEE_JOURNAL_MISMATCH"
 
