@@ -17,13 +17,19 @@ from app.accounting.repositories.projections import (
     CashBalanceRepository,
     PositionSnapshotRepository,
 )
+from app.accounting.repositories.reads import (
+    IngestionReadRepository,
+    ValuationReadRepository,
+)
 
 __all__ = [
     "AccountRepository",
     "CashBalanceRepository",
     "CorporateActionRepository",
+    "IngestionReadRepository",
     "InstrumentRepository",
     "PortfolioRepository",
     "PositionSnapshotRepository",
     "TransactionRepository",
+    "ValuationReadRepository",
 ]

@@ -108,6 +108,48 @@ class TransactionRepository:
         )
         return list((await self._db.execute(stmt)).scalars().all())
 
+    async def list_transactions(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        account_id: UUID | None = None,
+        txn_type: str | None = None,
+        from_date: date | None = None,
+        to_date: date | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[Transaction], int]:
+        base = select(Transaction).where(
+            Transaction.user_id == user_id,
+            Transaction.portfolio_id == portfolio_id,
+        )
+        count_stmt = select(func.count()).select_from(Transaction).where(
+            Transaction.user_id == user_id,
+            Transaction.portfolio_id == portfolio_id,
+        )
+        if account_id is not None:
+            base = base.where(Transaction.account_id == account_id)
+            count_stmt = count_stmt.where(Transaction.account_id == account_id)
+        if txn_type is not None:
+            base = base.where(Transaction.txn_type == txn_type)
+            count_stmt = count_stmt.where(Transaction.txn_type == txn_type)
+        if from_date is not None:
+            base = base.where(Transaction.trade_date >= from_date)
+            count_stmt = count_stmt.where(Transaction.trade_date >= from_date)
+        if to_date is not None:
+            base = base.where(Transaction.trade_date <= to_date)
+            count_stmt = count_stmt.where(Transaction.trade_date <= to_date)
+
+        total = int((await self._db.execute(count_stmt)).scalar_one())
+        stmt = (
+            base.order_by(Transaction.trade_date.desc(), Transaction.sequence_no.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = list((await self._db.execute(stmt)).scalars().all())
+        return rows, total
+
     async def next_sequence_no(self, *, portfolio_id: UUID, trade_date: date) -> int:
         stmt = select(func.coalesce(func.max(Transaction.sequence_no), 0)).where(
             Transaction.portfolio_id == portfolio_id,

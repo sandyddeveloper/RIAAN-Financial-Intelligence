@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "RIAAN Wealth Core Backend Foundation (Recommendation-Only, Privacy-First)"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "fastapi>=0.115.0,<1.0",
+    "fastapi>=0.121.0,<1.0",
     "uvicorn>=0.32.0,<1.0",
     "pydantic>=2.9.0,<3.0",
     "pydantic-settings>=2.6.0,<3.0",
@@ -41,7 +41,7 @@ asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
 markers = [
     "unit: Offline unit tests (no network, no PostgreSQL required)",
-    "integration: Local integration tests (requires local PostgreSQL 16)",
+    "integration: Local integration tests (requires local PostgreSQL 18)",
 ]
 
 [tool.ruff]
