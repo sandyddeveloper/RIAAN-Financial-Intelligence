@@ -629,8 +629,12 @@ async def test_portfolio_valuation_service_end_to_end_pg(db_engine: AsyncEngine)
             assert res_dir_pref.holdings[0].fx_rate_type == "SPOT"
             assert res_dir_pref.holdings[0].fx_rate_used == Decimal("84.0000000000")
 
-    # Concurrent valuation vs posting serialized cleanly by portfolio advisory lock.
-    async def _conc_post() -> None:
+    # Deterministic concurrency test: hold portfolio lock in posting txn, verify valuation blocks until commit,
+    # then verify valuation observes the committed 25,000 INR deposit immediately upon lock release.
+    lock_acquired = asyncio.Event()
+    release_commit = asyncio.Event()
+
+    async def _locked_post() -> None:
         async with factory() as s_cp:
             async with s_cp.begin():
                 await PostingService(s_cp).post_transaction(
@@ -655,8 +659,11 @@ async def test_portfolio_valuation_service_end_to_end_pg(db_engine: AsyncEngine)
                         ),
                     )
                 )
+                lock_acquired.set()
+                await release_commit.wait()
 
-    async def _conc_val() -> Decimal | None:
+    async def _blocked_val() -> Decimal | None:
+        await lock_acquired.wait()
         async with factory() as s_cv:
             async with s_cv.begin():
                 out = await PortfolioValuationService(s_cv).compute_valuation(
@@ -668,17 +675,13 @@ async def test_portfolio_valuation_service_end_to_end_pg(db_engine: AsyncEngine)
                 )
                 return out.total_market_value
 
-    _, mv_conc = await asyncio.gather(_conc_post(), _conc_val())
-    assert mv_conc is not None
-    # Recomputing after both commit deterministically reflects the 25,000 deposit.
-    async with factory() as s_final:
-        async with s_final.begin():
-            res_final = await PortfolioValuationService(s_final).compute_valuation(
-                user_id=owner_id,
-                portfolio_id=p_spot_id,
-                valuation_date=date(2026, 12, 24),
-                as_of_ts=datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc),
-                valuation_mode="live",
-            )
-            # 1 BTC * 500 * 84 = 42,000 + (125,000 INR - 100 USD * 84 = 116,600) = 158,600 INR.
-            assert res_final.total_market_value == Decimal("158600.000000")
+    post_task = asyncio.create_task(_locked_post())
+    val_task = asyncio.create_task(_blocked_val())
+    await lock_acquired.wait()
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(asyncio.shield(val_task), timeout=0.25)
+    release_commit.set()
+    await post_task
+    mv_conc = await val_task
+    # 1 BTC * 500 * 84 = 42,000 + (125,000 INR - 100 USD * 84 = 116,600) = 158,600 INR.
+    assert mv_conc == Decimal("158600.000000")
