@@ -476,15 +476,11 @@ class PortfolioValuationService:
             valuation_date=valuation_date,
             as_of_ts=as_of_ts,
         )
-        inverse = (
-            None
-            if direct is not None
-            else await self._find_best_fx_row(
-                base_currency=to_currency,
-                quote_currency=from_currency,
-                valuation_date=valuation_date,
-                as_of_ts=as_of_ts,
-            )
+        inverse = await self._find_best_fx_row(
+            base_currency=to_currency,
+            quote_currency=from_currency,
+            valuation_date=valuation_date,
+            as_of_ts=as_of_ts,
         )
         return direct, inverse
 

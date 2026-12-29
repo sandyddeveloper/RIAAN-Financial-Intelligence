@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -464,3 +465,220 @@ async def test_portfolio_valuation_service_end_to_end_pg(db_engine: AsyncEngine)
                 portfolio_id=p_id,
                 valuation_date=val_date,
             )
+
+    # 7. Inverse FX fallback when direct SPOT quote > 48h old + direct-preferred policy + concurrent lock test.
+    async with factory() as s_spot:
+        async with s_spot.begin():
+            p_spot = Portfolio(
+                user_id=owner_id,
+                name="Val Spot FX Fallback Portfolio",
+                base_currency="INR",
+                is_default=False,
+            )
+            s_spot.add(p_spot)
+            await s_spot.flush()
+            p_spot_id = p_spot.id
+            a_spot = Account(
+                user_id=owner_id,
+                portfolio_id=p_spot_id,
+                account_type="crypto_exchange",
+                institution_name="CoinDCX",
+                label="Spot Wallet",
+                base_currency="INR",
+            )
+            s_spot.add(a_spot)
+            crypto_cat = (
+                await s_spot.execute(select(AssetCategory).where(AssetCategory.code == "CRYPTO"))
+            ).scalar_one()
+            inst_btc = FinancialInstrument(
+                category_id=crypto_cat.id,
+                canonical_symbol="VAL_BTC",
+                name="Bitcoin Val Test",
+                exchange_code="BINANCE",
+                currency="USD",
+                quantity_scale=8,
+                allows_fractional=True,
+                valuation_basis="spot_24x7",
+                allows_short=False,
+            )
+            s_spot.add(inst_btc)
+            await s_spot.flush()
+            a_spot_id, inst_btc_id = a_spot.id, inst_btc.id
+
+            post_s = PostingService(s_spot)
+            await post_s.post_transaction(
+                PostTransactionCommand(
+                    user_id=owner_id,
+                    portfolio_id=p_spot_id,
+                    account_id=a_spot_id,
+                    txn_type="DEPOSIT",
+                    trade_date=date(2026, 12, 20),
+                    settlement_date=date(2026, 12, 20),
+                    settlement_status="CONFIRMED",
+                    effective_at=datetime(2026, 12, 20, 9, 0, tzinfo=timezone.utc),
+                    currency="INR",
+                    gross_amount=Decimal("100000"),
+                    net_amount=Decimal("100000"),
+                    is_external_cash_flow=True,
+                    source_type="manual",
+                    idempotency_key="spot-dep-1",
+                    legs=(
+                        JournalLegInput("CASH", "DEBIT", Decimal("100000"), "INR"),
+                        JournalLegInput("EXTERNAL_CAPITAL", "CREDIT", Decimal("100000"), "INR"),
+                    ),
+                )
+            )
+            await post_s.post_transaction(
+                PostTransactionCommand(
+                    user_id=owner_id,
+                    portfolio_id=p_spot_id,
+                    account_id=a_spot_id,
+                    txn_type="BUY",
+                    trade_date=date(2026, 12, 20),
+                    settlement_date=date(2026, 12, 20),
+                    settlement_status="CONFIRMED",
+                    effective_at=datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc),
+                    currency="USD",
+                    fx_rate_to_base=Decimal("80"),
+                    gross_amount=Decimal("100"),
+                    net_amount=Decimal("100"),
+                    source_type="manual",
+                    idempotency_key="spot-buy-btc",
+                    legs=(
+                        JournalLegInput(
+                            "ASSET_POSITION", "DEBIT", Decimal("100"), "USD",
+                            fx_rate_to_base=Decimal("80"),
+                            instrument_id=inst_btc_id, quantity=Decimal("1"), unit_price=Decimal("100"),
+                        ),
+                        JournalLegInput("CASH", "CREDIT", Decimal("100"), "USD", fx_rate_to_base=Decimal("80")),
+                    ),
+                )
+            )
+            # Wipe FX rates and seed: fresh BTC SPOT price, expired (>48h) direct USD/INR SPOT, fresh (1h) inverse INR/USD SPOT.
+            await s_spot.execute(text("DELETE FROM currency_exchange_rates"))
+            as_of_spot = datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc)
+            md_s = MarketDataService(s_spot)
+            await md_s.ingest_price(
+                req=IngestPriceRequest(
+                    instrument_id=inst_btc_id,
+                    provider_code="nse_bhavcopy",
+                    price_date=date(2026, 12, 24),
+                    price_timestamp=datetime(2026, 12, 24, 17, 30, tzinfo=timezone.utc),
+                    interval="SPOT",
+                    price_type="SPOT",
+                    close_price="500.00",
+                    currency="USD",
+                )
+            )
+            # Expired direct USD/INR SPOT (> 48h old: 2026-12-22 10:00 vs 2026-12-24 18:00 = 56h).
+            await md_s.ingest_fx_rate(
+                req=IngestFxRateRequest(
+                    base_currency="USD",
+                    quote_currency="INR",
+                    rate="90.0000000000",
+                    rate_date=date(2026, 12, 22),
+                    rate_timestamp=datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc),
+                    rate_type="SPOT",
+                    provider_code="nse_bhavcopy",
+                )
+            )
+            # Fresh inverse INR/USD SPOT (1h old -> 1 / 0.0125 = 80 INR/USD).
+            await md_s.ingest_fx_rate(
+                req=IngestFxRateRequest(
+                    base_currency="INR",
+                    quote_currency="USD",
+                    rate="0.0125000000",
+                    rate_date=date(2026, 12, 24),
+                    rate_timestamp=datetime(2026, 12, 24, 17, 0, tzinfo=timezone.utc),
+                    rate_type="SPOT",
+                    provider_code="nse_bhavcopy",
+                )
+            )
+
+            res_inv_fb = await PortfolioValuationService(s_spot).compute_valuation(
+                user_id=owner_id,
+                portfolio_id=p_spot_id,
+                valuation_date=date(2026, 12, 24),
+                as_of_ts=as_of_spot,
+                valuation_mode="live",
+            )
+            assert res_inv_fb.completeness_status == "COMPLETE"
+            assert res_inv_fb.holdings[0].fx_rate_type == "INVERSE_DERIVED"
+            assert res_inv_fb.holdings[0].fx_rate_used == Decimal("80.0000000000")
+
+            # Add fresh direct USD/INR SPOT (rate=84) -> direct quote is preferred over inverse.
+            await md_s.ingest_fx_rate(
+                req=IngestFxRateRequest(
+                    base_currency="USD",
+                    quote_currency="INR",
+                    rate="84.0000000000",
+                    rate_date=date(2026, 12, 24),
+                    rate_timestamp=datetime(2026, 12, 24, 17, 30, tzinfo=timezone.utc),
+                    rate_type="SPOT",
+                    provider_code="nse_bhavcopy",
+                )
+            )
+            res_dir_pref = await PortfolioValuationService(s_spot).compute_valuation(
+                user_id=owner_id,
+                portfolio_id=p_spot_id,
+                valuation_date=date(2026, 12, 24),
+                as_of_ts=as_of_spot,
+                valuation_mode="live",
+            )
+            assert res_dir_pref.completeness_status == "COMPLETE"
+            assert res_dir_pref.holdings[0].fx_rate_type == "SPOT"
+            assert res_dir_pref.holdings[0].fx_rate_used == Decimal("84.0000000000")
+
+    # Concurrent valuation vs posting serialized cleanly by portfolio advisory lock.
+    async def _conc_post() -> None:
+        async with factory() as s_cp:
+            async with s_cp.begin():
+                await PostingService(s_cp).post_transaction(
+                    PostTransactionCommand(
+                        user_id=owner_id,
+                        portfolio_id=p_spot_id,
+                        account_id=a_spot_id,
+                        txn_type="DEPOSIT",
+                        trade_date=date(2026, 12, 24),
+                        settlement_date=date(2026, 12, 24),
+                        settlement_status="CONFIRMED",
+                        effective_at=datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("25000"),
+                        net_amount=Decimal("25000"),
+                        is_external_cash_flow=True,
+                        source_type="manual",
+                        idempotency_key="spot-conc-dep",
+                        legs=(
+                            JournalLegInput("CASH", "DEBIT", Decimal("25000"), "INR"),
+                            JournalLegInput("EXTERNAL_CAPITAL", "CREDIT", Decimal("25000"), "INR"),
+                        ),
+                    )
+                )
+
+    async def _conc_val() -> Decimal | None:
+        async with factory() as s_cv:
+            async with s_cv.begin():
+                out = await PortfolioValuationService(s_cv).compute_valuation(
+                    user_id=owner_id,
+                    portfolio_id=p_spot_id,
+                    valuation_date=date(2026, 12, 24),
+                    as_of_ts=datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc),
+                    valuation_mode="live",
+                )
+                return out.total_market_value
+
+    _, mv_conc = await asyncio.gather(_conc_post(), _conc_val())
+    assert mv_conc is not None
+    # Recomputing after both commit deterministically reflects the 25,000 deposit.
+    async with factory() as s_final:
+        async with s_final.begin():
+            res_final = await PortfolioValuationService(s_final).compute_valuation(
+                user_id=owner_id,
+                portfolio_id=p_spot_id,
+                valuation_date=date(2026, 12, 24),
+                as_of_ts=datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc),
+                valuation_mode="live",
+            )
+            # 1 BTC * 500 * 84 = 42,000 + (125,000 INR - 100 USD * 84 = 116,600) = 158,600 INR.
+            assert res_final.total_market_value == Decimal("158600.000000")
