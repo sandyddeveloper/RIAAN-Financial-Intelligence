@@ -2363,6 +2363,130 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                     assert xc_dup_prev.application_status == "SKIPPED_DUPLICATE"
                     assert xc_dup_prev.matched_external_txn_id == ext_xc_rights.transaction_id
 
+                    # Rev 11 (P2): Two different currencies (EUR instrument vs USD subscription)
+                    # with numerically equal FX rates (86.00) still use currency identity, not FX equality.
+                    eq_cat2 = (
+                        await s_xc_dup.execute(select(AssetCategory).where(AssetCategory.code == "IN_EQUITY"))
+                    ).scalar_one()
+                    inst_eur = FinancialInstrument(
+                        category_id=eq_cat2.id,
+                        canonical_symbol="REV11_EUR",
+                        name="Rev11 EUR Equity",
+                        exchange_code="XETR",
+                        currency="EUR",
+                        quantity_scale=0,
+                        allows_fractional=False,
+                        valuation_basis="market_close",
+                        allows_short=False,
+                    )
+                    s_xc_dup.add(inst_eur)
+                    await s_xc_dup.flush()
+                    prov_id11 = (await s_xc_dup.execute(text("SELECT id FROM data_providers LIMIT 1"))).scalar_one()
+                    now11 = datetime.now(timezone.utc)
+                    s_xc_dup.add(
+                        CurrencyExchangeRate(
+                            base_currency="EUR",
+                            quote_currency="INR",
+                            rate_date=date(2026, 7, 5),
+                            rate=Decimal("86.0000000000"),
+                            rate_timestamp=now11,
+                            rate_type="REFERENCE_EOD",
+                            provider_id=prov_id11,
+                            is_latest=True,
+                            fetched_at=now11,
+                        )
+                    )
+                    await s_xc_dup.flush()
+                    await PostingService(s_xc_dup).post_transaction(
+                        PostTransactionCommand(
+                            user_id=owner_id,
+                            portfolio_id=p_id,
+                            account_id=a_id,
+                            txn_type="BUY",
+                            trade_date=date(2026, 6, 1),
+                            settlement_date=date(2026, 6, 1),
+                            settlement_status="CONFIRMED",
+                            effective_at=datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc),
+                            currency="EUR",
+                            fx_rate_to_base=Decimal("86.0000000000"),
+                            gross_amount=Decimal("400.00"),
+                            net_amount=Decimal("400.00"),
+                            source_type="manual",
+                            idempotency_key="rev11-buy-eur-base",
+                            legs=(
+                                JournalLegInput(
+                                    "ASSET_POSITION", "DEBIT", Decimal("400.00"), "EUR",
+                                    fx_rate_to_base=Decimal("86.0000000000"),
+                                    instrument_id=inst_eur.id, quantity=Decimal("4"), unit_price=Decimal("100.00"),
+                                ),
+                                JournalLegInput(
+                                    "CASH", "CREDIT", Decimal("400.00"), "EUR",
+                                    fx_rate_to_base=Decimal("86.0000000000"),
+                                ),
+                            ),
+                        )
+                    )
+                    ext_eur_usd = await PostingService(s_xc_dup).post_transaction(
+                        PostTransactionCommand(
+                            user_id=owner_id,
+                            portfolio_id=p_id,
+                            account_id=a_id,
+                            txn_type="BUY",
+                            trade_date=date(2026, 7, 5),
+                            settlement_date=date(2026, 7, 5),
+                            settlement_status="CONFIRMED",
+                            effective_at=datetime(2026, 7, 5, 10, 0, tzinfo=timezone.utc),
+                            currency="EUR",
+                            fx_rate_to_base=Decimal("86.0000000000"),
+                            gross_amount=Decimal("100.00"),
+                            net_amount=Decimal("100.00"),
+                            source_type="broker_sync",
+                            idempotency_key="rev11-ext-eur-usd-rights",
+                            legs=(
+                                JournalLegInput(
+                                    "ASSET_POSITION", "DEBIT", Decimal("100.00"), "EUR",
+                                    fx_rate_to_base=Decimal("86.0000000000"),
+                                    instrument_id=inst_eur.id, quantity=Decimal("2"), unit_price=Decimal("50.00"),
+                                ),
+                                JournalLegInput(
+                                    "FX_GAIN_LOSS", "CREDIT", Decimal("100.00"), "EUR",
+                                    fx_rate_to_base=Decimal("86.0000000000"),
+                                ),
+                                JournalLegInput(
+                                    "FX_GAIN_LOSS", "DEBIT", Decimal("100.00"), "USD",
+                                    fx_rate_to_base=Decimal("86.0000000000"),
+                                ),
+                                JournalLegInput(
+                                    "CASH", "CREDIT", Decimal("100.00"), "USD",
+                                    fx_rate_to_base=Decimal("86.0000000000"),
+                                ),
+                            ),
+                        )
+                    )
+                    eq_fx_ca = await CorporateActionEventService(s_xc_dup).create_event(
+                        user_id=owner_id,
+                        req=CreateCorporateActionRequest(
+                            instrument_id=inst_eur.id,
+                            action_type=CorporateActionType.RIGHTS_ISSUE,
+                            ex_date=date(2026, 7, 5),
+                            ratio_numerator=Decimal("1"),
+                            ratio_denominator=Decimal("2"),
+                            issue_price_per_unit=Decimal("50"),
+                            currency="USD",
+                            external_event_key="rev11-eq-fx-rights-dup",
+                            event_status=CorporateActionEventStatus.VERIFIED,
+                        ),
+                    )
+                    eq_fx_prev = await CorporateActionApplicationService(s_xc_dup).preview_application(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        corporate_action_id=eq_fx_ca.id,
+                        req=PreviewCorporateActionRequest(account_id=a_id, subscribed_quantity=Decimal("2")),
+                    )
+                    assert eq_fx_prev.duplicate_check_status == "MATCHED_EXTERNAL_TXN"
+                    assert eq_fx_prev.application_status == "SKIPPED_DUPLICATE"
+                    assert eq_fx_prev.matched_external_txn_id == ext_eur_usd.transaction_id
+
             async with factory() as session:
                 assert (await verify_audit_chain(session)).valid is True
     finally:

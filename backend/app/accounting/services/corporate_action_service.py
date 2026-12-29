@@ -774,6 +774,7 @@ class CorporateActionApplicationService:
                         instrument_id=ca.instrument_id,
                         target_instrument_id=ca.target_instrument_id,
                         expected_currency=ca.currency or inst.currency,
+                        instrument_currency=inst.currency,
                         issue_price_per_unit=ca.issue_price_per_unit,
                         sub_fx_to_base=resolved_fx if resolved_fx is not None else Decimal("1"),
                         inst_fx_to_base=(
@@ -849,6 +850,7 @@ class CorporateActionApplicationService:
         instrument_id: UUID,
         target_instrument_id: UUID | None,
         expected_currency: str,
+        instrument_currency: str = "",
         issue_price_per_unit: Decimal | None,
         sub_fx_to_base: Decimal = Decimal("1"),
         inst_fx_to_base: Decimal = Decimal("1"),
@@ -936,9 +938,10 @@ class CorporateActionApplicationService:
             elif cand.currency != expected_currency or abs(cand.net_amount - calc.net_cash_amount) > amt_tol:
                 return False
             if issue_price_per_unit is not None:
+                same_ccy = expected_currency == instrument_currency
                 expected_inst_price = (
                     issue_price_per_unit
-                    if sub_fx_to_base == inst_fx_to_base
+                    if same_ccy
                     else quantize_price(
                         CALC_CONTEXT.divide(
                             CALC_CONTEXT.multiply(issue_price_per_unit, sub_fx_to_base),
@@ -948,7 +951,7 @@ class CorporateActionApplicationService:
                 )
                 price_tol = (
                     amt_tol
-                    if sub_fx_to_base == inst_fx_to_base
+                    if same_ccy
                     else max(
                         Decimal("0.01"),
                         quantize_price(
