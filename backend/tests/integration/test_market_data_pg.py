@@ -146,6 +146,26 @@ async def test_market_data_price_and_fx_ingestion_idempotency_backfill_and_concu
                     currency="INR",
                 )
             )
+        # Complete OHLC containment rejections: open > high, close > high, open < low, close < low.
+        for bad_ohlc in (
+            {"open_price": "190.00", "high_price": "180.00", "low_price": "170.00", "close_price": "175.00"},
+            {"open_price": "175.00", "high_price": "180.00", "low_price": "170.00", "close_price": "185.00"},
+            {"open_price": "165.00", "high_price": "180.00", "low_price": "170.00", "close_price": "175.00"},
+            {"open_price": "175.00", "high_price": "180.00", "low_price": "170.00", "close_price": "165.00"},
+        ):
+            with pytest.raises(InvalidFinancialValueError):
+                await svc.ingest_price(
+                    req=IngestPriceRequest(
+                        instrument_id=inst_id,
+                        provider_code="nse_bhavcopy",
+                        price_date=date(2026, 12, 20),
+                        price_timestamp=datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc),
+                        interval="1D",
+                        price_type="EOD_CLOSE",
+                        currency="INR",
+                        **bad_ohlc,
+                    )
+                )
         with pytest.raises(NotFoundError):
             await svc.ingest_price(
                 req=IngestPriceRequest(

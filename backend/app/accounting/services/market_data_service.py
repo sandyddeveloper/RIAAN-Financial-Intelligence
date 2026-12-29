@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from uuid import UUID
 
@@ -53,19 +53,31 @@ def _derive_price_checksum(
     *,
     instrument_id: UUID,
     provider_code: str,
+    price_date: date,
     price_timestamp: datetime,
     interval: str,
+    price_type: str,
     is_adjusted: bool,
+    open_price: Decimal | None,
+    high_price: Decimal | None,
+    low_price: Decimal | None,
     close_price: Decimal,
+    volume: Decimal | None,
     currency: str,
 ) -> str:
     payload = {
         "instrument_id": str(instrument_id),
         "provider_code": provider_code,
+        "price_date": price_date.isoformat(),
         "price_timestamp": price_timestamp.isoformat(),
         "interval": interval,
+        "price_type": price_type,
         "is_adjusted": is_adjusted,
+        "open_price": format_exact_decimal(open_price, PRICE_QUANT) if open_price is not None else None,
+        "high_price": format_exact_decimal(high_price, PRICE_QUANT) if high_price is not None else None,
+        "low_price": format_exact_decimal(low_price, PRICE_QUANT) if low_price is not None else None,
         "close_price": format_exact_decimal(close_price, PRICE_QUANT),
+        "volume": format_exact_decimal(volume, QTY_QUANT) if volume is not None else None,
         "currency": currency,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -200,6 +212,14 @@ class MarketDataService:
                 raise InvalidFinancialValueError(f"{label} must be non-negative.")
         if high_dec is not None and low_dec is not None and high_dec < low_dec:
             raise InvalidFinancialValueError("high_price cannot be less than low_price.")
+        if high_dec is not None and open_dec is not None and high_dec < open_dec:
+            raise InvalidFinancialValueError("high_price cannot be less than open_price.")
+        if high_dec is not None and high_dec < close_dec:
+            raise InvalidFinancialValueError("high_price cannot be less than close_price.")
+        if low_dec is not None and open_dec is not None and low_dec > open_dec:
+            raise InvalidFinancialValueError("low_price cannot exceed open_price.")
+        if low_dec is not None and low_dec > close_dec:
+            raise InvalidFinancialValueError("low_price cannot exceed close_price.")
 
         vol_dec = (
             quantize_qty(req.volume, field_name="volume") if req.volume is not None else None
@@ -215,10 +235,16 @@ class MarketDataService:
             checksum = _derive_price_checksum(
                 instrument_id=inst.id,
                 provider_code=provider.code,
+                price_date=req.price_date,
                 price_timestamp=price_ts,
                 interval=req.interval,
+                price_type=req.price_type,
                 is_adjusted=req.is_adjusted,
+                open_price=open_dec,
+                high_price=high_dec,
+                low_price=low_dec,
                 close_price=close_dec,
+                volume=vol_dec,
                 currency=currency,
             )
 

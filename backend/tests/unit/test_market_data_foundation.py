@@ -69,23 +69,68 @@ def test_ensure_utc_and_checksum_derivation() -> None:
         _ensure_utc(datetime(2026, 12, 24, 10, 0), field_name="price_timestamp")
 
     ts = datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc)
+    d = date(2026, 12, 24)
     c1 = _derive_price_checksum(
         instrument_id=UUID("11111111-1111-1111-1111-111111111111"),
         provider_code="nse_bhavcopy",
+        price_date=d,
         price_timestamp=ts,
         interval="1D",
+        price_type="EOD_CLOSE",
         is_adjusted=False,
+        open_price=Decimal("1840.0000000000"),
+        high_price=Decimal("1860.0000000000"),
+        low_price=Decimal("1830.0000000000"),
         close_price=Decimal("1850.5000000000"),
+        volume=Decimal("100000.000000"),
         currency="INR",
     )
     c2 = _derive_price_checksum(
         instrument_id=UUID("11111111-1111-1111-1111-111111111111"),
         provider_code="nse_bhavcopy",
+        price_date=d,
         price_timestamp=ts,
         interval="1D",
+        price_type="EOD_CLOSE",
         is_adjusted=False,
+        open_price=Decimal("1840.0000000000"),
+        high_price=Decimal("1860.0000000000"),
+        low_price=Decimal("1830.0000000000"),
         close_price=Decimal("1850.5000000000"),
+        volume=Decimal("100000.000000"),
+        currency="INR",
+    )
+    c_diff_vol = _derive_price_checksum(
+        instrument_id=UUID("11111111-1111-1111-1111-111111111111"),
+        provider_code="nse_bhavcopy",
+        price_date=d,
+        price_timestamp=ts,
+        interval="1D",
+        price_type="EOD_CLOSE",
+        is_adjusted=False,
+        open_price=Decimal("1840.0000000000"),
+        high_price=Decimal("1860.0000000000"),
+        low_price=Decimal("1830.0000000000"),
+        close_price=Decimal("1850.5000000000"),
+        volume=Decimal("200000.000000"),
+        currency="INR",
+    )
+    c_diff_open = _derive_price_checksum(
+        instrument_id=UUID("11111111-1111-1111-1111-111111111111"),
+        provider_code="nse_bhavcopy",
+        price_date=d,
+        price_timestamp=ts,
+        interval="1D",
+        price_type="EOD_CLOSE",
+        is_adjusted=False,
+        open_price=Decimal("1845.0000000000"),
+        high_price=Decimal("1860.0000000000"),
+        low_price=Decimal("1830.0000000000"),
+        close_price=Decimal("1850.5000000000"),
+        volume=Decimal("100000.000000"),
         currency="INR",
     )
     assert len(c1) == 64
     assert c1 == c2
+    assert c1 != c_diff_vol
+    assert c1 != c_diff_open
