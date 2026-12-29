@@ -5,8 +5,9 @@ from __future__ import annotations
 from datetime import date, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.db.models.accounting import (
     CorporateAction,
@@ -426,10 +427,24 @@ class CorporateActionRepository:
     async def get_dividend_by_ca_account(
         self, *, user_id: UUID, account_id: UUID, corporate_action_id: UUID
     ) -> DividendRecord | None:
-        stmt = select(DividendRecord).where(
-            DividendRecord.user_id == user_id,
-            DividendRecord.account_id == account_id,
-            DividendRecord.corporate_action_id == corporate_action_id,
+        rev_txn = aliased(Transaction)
+        stmt = (
+            select(DividendRecord)
+            .join(Transaction, DividendRecord.transaction_id == Transaction.id)
+            .outerjoin(
+                rev_txn,
+                and_(
+                    rev_txn.reverses_txn_id == Transaction.id,
+                    rev_txn.is_reversal.is_(True),
+                ),
+            )
+            .where(
+                DividendRecord.user_id == user_id,
+                DividendRecord.account_id == account_id,
+                DividendRecord.corporate_action_id == corporate_action_id,
+                Transaction.status != "reversed",
+                rev_txn.id.is_(None),
+            )
         )
         return (await self._db.execute(stmt)).scalar_one_or_none()
 

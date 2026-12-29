@@ -83,6 +83,8 @@ from app.db.models.accounting import (
     PortfolioValuation,
     PositionSnapshot,
     ReconciliationRecord,
+    Transaction,
+    TransactionEntry,
 )
 
 _ZERO_FIAT = Decimal("0.000000")
@@ -612,6 +614,36 @@ class CorporateActionApplicationService:
                         f"Missing verified FX rate {cash_ccy}/{portfolio_base_currency} on or before {eff_date}."
                     )
                 resolved_fx = quantize_rate(cfx_row.rate)
+        elif action_enum == CorporateActionType.RIGHTS_ISSUE:
+            sub_ccy = ca.currency or inst.currency
+            if sub_ccy == portfolio_base_currency:
+                resolved_fx = Decimal("1.0000000000")
+            else:
+                sfx_row = await self._ca_repo.get_fx_rate(
+                    base_currency=sub_ccy,
+                    quote_currency=portfolio_base_currency,
+                    on_or_before=eff_date,
+                )
+                if sfx_row is None:
+                    raise MissingPriceError(
+                        f"Missing verified FX rate {sub_ccy}/{portfolio_base_currency} on or before {eff_date}."
+                    )
+                resolved_fx = quantize_rate(sfx_row.rate)
+            if inst.currency == sub_ccy:
+                resolved_reinv_fx = resolved_fx
+            elif inst.currency == portfolio_base_currency:
+                resolved_reinv_fx = Decimal("1.0000000000")
+            else:
+                ifx_row = await self._ca_repo.get_fx_rate(
+                    base_currency=inst.currency,
+                    quote_currency=portfolio_base_currency,
+                    on_or_before=eff_date,
+                )
+                if ifx_row is None:
+                    raise MissingPriceError(
+                        f"Missing verified FX rate {inst.currency}/{portfolio_base_currency} on or before {eff_date}."
+                    )
+                resolved_reinv_fx = quantize_rate(ifx_row.rate)
         elif action_enum in (
             CorporateActionType.SPLIT,
             CorporateActionType.REVERSE_SPLIT,
@@ -631,6 +663,36 @@ class CorporateActionApplicationService:
                         f"Missing verified FX rate {cil_ccy}/{portfolio_base_currency} on or before {eff_date}."
                     )
                 resolved_fx = quantize_rate(cfx_row.rate)
+        elif action_enum == CorporateActionType.RIGHTS_ISSUE:
+            sub_ccy = ca.currency or inst.currency
+            if sub_ccy == portfolio_base_currency:
+                resolved_fx = Decimal("1.0000000000")
+            else:
+                sfx_row = await self._ca_repo.get_fx_rate(
+                    base_currency=sub_ccy,
+                    quote_currency=portfolio_base_currency,
+                    on_or_before=eff_date,
+                )
+                if sfx_row is None:
+                    raise MissingPriceError(
+                        f"Missing verified FX rate {sub_ccy}/{portfolio_base_currency} on or before {eff_date}."
+                    )
+                resolved_fx = quantize_rate(sfx_row.rate)
+            if inst.currency == sub_ccy:
+                resolved_reinv_fx = resolved_fx
+            elif inst.currency == portfolio_base_currency:
+                resolved_reinv_fx = Decimal("1.0000000000")
+            else:
+                ifx_row = await self._ca_repo.get_fx_rate(
+                    base_currency=inst.currency,
+                    quote_currency=portfolio_base_currency,
+                    on_or_before=eff_date,
+                )
+                if ifx_row is None:
+                    raise MissingPriceError(
+                        f"Missing verified FX rate {inst.currency}/{portfolio_base_currency} on or before {eff_date}."
+                    )
+                resolved_reinv_fx = quantize_rate(ifx_row.rate)
 
         (
             elig_qty,
@@ -1630,6 +1692,17 @@ class CorporateActionApplicationService:
             tgt = await self._inst_repo.get_by_id(instrument_id=ca.target_instrument_id)  # type: ignore[arg-type]
             if tgt is None:
                 raise NotFoundError("Target instrument not found.")
+            book_cil = (
+                ca.cash_in_lieu_policy == "book_cash"
+                and calc.fractional_qty_residual > _ZERO_QTY
+                and calc.cash_in_lieu_expected is not None
+                and calc.cash_in_lieu_expected > _ZERO_FIAT
+            )
+            allot_tgt_qty = (
+                quantize_qty((calc.calculated_new_qty or _ZERO_QTY) + calc.fractional_qty_residual)
+                if book_cil
+                else (calc.calculated_new_qty or _ZERO_QTY)
+            )
             has_boot = calc.gross_cash_amount > _ZERO_FIAT
             boot_ccy = ca.currency or inst_currency
             boot_fx = (
@@ -1674,7 +1747,7 @@ class CorporateActionApplicationService:
                     JournalLegInput(
                         "ASSET_POSITION", "DEBIT", target_cost_native, tgt.currency,
                         fx_rate_to_base=tgt_fx,
-                        instrument_id=tgt.id, quantity=calc.calculated_new_qty or _ZERO_QTY,
+                        instrument_id=tgt.id, quantity=allot_tgt_qty,
                     ),
                 ]
                 if has_boot:
@@ -1703,7 +1776,7 @@ class CorporateActionApplicationService:
                     JournalLegInput(
                         "ASSET_POSITION", "DEBIT", target_cost_native, tgt.currency,
                         fx_rate_to_base=tgt_fx,
-                        instrument_id=tgt.id, quantity=calc.calculated_new_qty or _ZERO_QTY,
+                        instrument_id=tgt.id, quantity=allot_tgt_qty,
                     ),
                     JournalLegInput(
                         "FX_GAIN_LOSS", "CREDIT", target_cost_native, tgt.currency,
@@ -1784,6 +1857,36 @@ class CorporateActionApplicationService:
                         ),
                     )
                 )
+            if book_cil:
+                mrg_cil_ccy = tgt.currency if ca.currency is None else ca.currency
+                mrg_cil_fx = (
+                    tgt_fx
+                    if mrg_cil_ccy == tgt.currency
+                    else (
+                        approved_fx_rate_to_base
+                        if approved_fx_rate_to_base is not None
+                        else boot_fx
+                    )
+                )
+                cil_txn_id = await self._post_cash_in_lieu_sell(
+                    posting=posting,
+                    ca=ca,
+                    app=app,
+                    calc=calc,
+                    asset_instrument_id=tgt.id,
+                    asset_currency=tgt.currency,
+                    asset_fx=tgt_fx,
+                    cil_currency=mrg_cil_ccy,
+                    cil_fx=mrg_cil_fx,
+                    asset_cost_native=target_cost_native,
+                    asset_cost_base=target_cost_base,
+                    allot_qty=allot_tgt_qty,
+                    zero_cost_basis=False,
+                    eff_date=eff_date,
+                    eff_ts=eff_ts,
+                    corr_id=corr_id,
+                )
+                generated.append(cil_txn_id)
             return generated
 
         if action == CorporateActionType.DEMERGER:
@@ -1910,6 +2013,59 @@ class CorporateActionApplicationService:
         if action == CorporateActionType.RIGHTS_ISSUE:
             sub_qty = calc.reinvested_units or _ZERO_QTY
             if sub_qty > _ZERO_QTY:
+                sub_ccy = ca.currency or inst_currency
+                sub_fx = (
+                    approved_fx_rate_to_base
+                    if approved_fx_rate_to_base is not None
+                    else (Decimal("1.0000000000") if sub_ccy == portfolio_base_currency else inst_hist_fx)
+                )
+                tgt_inst_fx = (
+                    approved_reinv_fx_rate_to_base
+                    if approved_reinv_fx_rate_to_base is not None
+                    else (Decimal("1.0000000000") if inst_currency == portfolio_base_currency else sub_fx)
+                )
+                if sub_ccy == inst_currency and sub_fx == tgt_inst_fx:
+                    rights_legs: tuple[JournalLegInput, ...] = (
+                        JournalLegInput(
+                            "ASSET_POSITION", "DEBIT", calc.net_cash_amount, inst_currency,
+                            fx_rate_to_base=tgt_inst_fx,
+                            instrument_id=ca.instrument_id, quantity=sub_qty,
+                            unit_price=ca.issue_price_per_unit,
+                        ),
+                        JournalLegInput(
+                            "CASH", "CREDIT", calc.net_cash_amount, sub_ccy,
+                            fx_rate_to_base=sub_fx,
+                        ),
+                    )
+                    rights_amt = calc.net_cash_amount
+                else:
+                    sub_base = round_half_even_6(CALC_CONTEXT.multiply(calc.net_cash_amount, sub_fx))
+                    inst_amt = (
+                        sub_base
+                        if inst_currency == portfolio_base_currency
+                        else round_half_even_6(CALC_CONTEXT.divide(sub_base, tgt_inst_fx))
+                    )
+                    rights_legs = (
+                        JournalLegInput(
+                            "ASSET_POSITION", "DEBIT", inst_amt, inst_currency,
+                            fx_rate_to_base=tgt_inst_fx,
+                            instrument_id=ca.instrument_id, quantity=sub_qty,
+                            unit_price=ca.issue_price_per_unit,
+                        ),
+                        JournalLegInput(
+                            "FX_GAIN_LOSS", "CREDIT", inst_amt, inst_currency,
+                            fx_rate_to_base=tgt_inst_fx,
+                        ),
+                        JournalLegInput(
+                            "FX_GAIN_LOSS", "DEBIT", calc.net_cash_amount, sub_ccy,
+                            fx_rate_to_base=sub_fx,
+                        ),
+                        JournalLegInput(
+                            "CASH", "CREDIT", calc.net_cash_amount, sub_ccy,
+                            fx_rate_to_base=sub_fx,
+                        ),
+                    )
+                    rights_amt = inst_amt
                 res = await posting.post_transaction(
                     PostTransactionCommand(
                         user_id=app.user_id,
@@ -1922,21 +2078,15 @@ class CorporateActionApplicationService:
                         settlement_status="CONFIRMED",
                         effective_at=eff_ts,
                         currency=inst_currency,
-                        gross_amount=calc.net_cash_amount,
-                        net_amount=calc.net_cash_amount,
+                        fx_rate_to_base=tgt_inst_fx,
+                        gross_amount=rights_amt,
+                        net_amount=rights_amt,
                         source_type="corporate_action",
                         corporate_action_id=ca.id,
                         corporate_action_application_id=app.id,
                         correlation_id=corr_id,
                         idempotency_key=f"ca:{app.id}:rights",
-                        legs=(
-                            JournalLegInput(
-                                "ASSET_POSITION", "DEBIT", calc.net_cash_amount, inst_currency,
-                                instrument_id=ca.instrument_id, quantity=sub_qty,
-                                unit_price=ca.issue_price_per_unit,
-                            ),
-                            JournalLegInput("CASH", "CREDIT", calc.net_cash_amount, inst_currency),
-                        ),
+                        legs=rights_legs,
                     )
                 )
                 generated.append(res.transaction_id)
@@ -2088,11 +2238,13 @@ class CorporateActionApplicationService:
         )
         seen_keys: set[tuple[UUID, UUID]] = set()
         total_cost = _ZERO_FIAT
+        realized_cum = _ZERO_FIAT
         for snap in (await self._db.execute(pos_stmt)).scalars().all():
             k = (snap.account_id, snap.instrument_id)
             if k in seen_keys:
                 continue
             seen_keys.add(k)
+            realized_cum = quantize_fiat(realized_cum + snap.realized_pnl_cum_base)
             if snap.quantity > _ZERO_QTY:
                 total_cost = quantize_fiat(total_cost + snap.cost_basis_base)
         cash_stmt = select(CashBalance).where(
@@ -2118,14 +2270,45 @@ class CorporateActionApplicationService:
                 converted_cash = quantize_fiat(
                     converted_cash + round_half_even_6(CALC_CONTEXT.multiply(row_total, fx_row.rate))
                 )
-        if missing_cash_fx:
-            val.cash_value = _ZERO_FIAT
-            val.completeness_status = "INCOMPLETE"
-        else:
-            val.cash_value = converted_cash
+        txn_stmt = select(Transaction).where(
+            Transaction.user_id == user_id,
+            Transaction.portfolio_id == portfolio_id,
+            Transaction.trade_date <= valuation_date,
+            Transaction.is_reversal.is_(False),
+            Transaction.status != "reversed",
+        )
+        active_txns = list((await self._db.execute(txn_stmt)).scalars().all())
+        fees_cum = quantize_fiat(sum((t.total_fees_base for t in active_txns), _ZERO_FIAT))
+        taxes_cum = quantize_fiat(sum((t.total_taxes_base for t in active_txns), _ZERO_FIAT))
+        div_stmt = (
+            select(TransactionEntry.base_amount)
+            .join(Transaction, TransactionEntry.transaction_id == Transaction.id)
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.portfolio_id == portfolio_id,
+                Transaction.trade_date <= valuation_date,
+                Transaction.is_reversal.is_(False),
+                Transaction.status != "reversed",
+                TransactionEntry.entry_account_type == "INCOME_DIVIDEND",
+                TransactionEntry.direction == "CREDIT",
+            )
+        )
+        div_cum = quantize_fiat(sum((await self._db.execute(div_stmt)).scalars().all(), _ZERO_FIAT))
+
+        val.cash_value = _ZERO_FIAT if missing_cash_fx else converted_cash
         val.total_cost_basis = total_cost
+        val.valued_market_value = _ZERO_FIAT
         val.total_market_value = None
         val.unrealized_pnl = None
+        val.realized_pnl_cum = realized_cum
+        val.dividends_cum = div_cum
+        val.fees_cum = fees_cum
+        val.taxes_cum = taxes_cum
+        val.xirr = None
+        val.cagr = None
+        val.twr_cumulative = None
+        val.mwr_cumulative = None
+        val.completeness_status = "INCOMPLETE"
         await self._db.flush()
 
     async def reverse_application(

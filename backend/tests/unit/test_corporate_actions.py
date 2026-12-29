@@ -244,7 +244,7 @@ def test_preview_hash_changes_with_execution_inputs() -> None:
 
 
 def test_merger_cash_boot_cost_basis_allocation() -> None:
-    # 1) Boot <= original cost basis: boot recovers cost first, remaining basis carries over.
+    # 1) Boot <= original cost basis, whole shares: cash_in_lieu_expected is 0 (never polluted by boot_cash).
     m1 = calculate_corporate_action(
         action_type=CorporateActionType.MERGER,
         eligible_quantity=Decimal("100"),
@@ -257,7 +257,28 @@ def test_merger_cash_boot_cost_basis_allocation() -> None:
         target_instrument_id=UUID("55555555-5555-5555-5555-555555555555"),
     )
     assert m1.gross_cash_amount == Decimal("2500.000000")
+    assert m1.cash_in_lieu_expected == Decimal("0.000000")
     assert m1.allocated_target_cost_base == Decimal("7500.000000")
+
+    # 1b) Merger with BOTH cash boot AND fractional target entitlement (using issue_price_per_unit for CIL).
+    m1b = calculate_corporate_action(
+        action_type=CorporateActionType.MERGER,
+        eligible_quantity=Decimal("1"),
+        eligible_cost_basis_base=Decimal("1000"),
+        quantity_scale=0,
+        allows_fractional=False,
+        ratio_numerator=Decimal("1"),
+        ratio_denominator=Decimal("2"),
+        cash_per_unit=Decimal("50"),
+        issue_price_per_unit=Decimal("200"),
+        cash_in_lieu_policy="book_cash",
+        target_instrument_id=UUID("55555555-5555-5555-5555-555555555555"),
+    )
+    assert m1b.gross_cash_amount == Decimal("50.000000")
+    assert m1b.calculated_new_qty == Decimal("0.000000000000")
+    assert m1b.fractional_qty_residual == Decimal("0.500000000000")
+    assert m1b.cash_in_lieu_expected == Decimal("100.000000")
+    assert m1b.requires_manual_review is False
 
     # 2) Explicit cost_allocation_ratio splits original cost between target shares and cash boot.
     m2 = calculate_corporate_action(

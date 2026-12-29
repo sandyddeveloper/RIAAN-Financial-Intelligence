@@ -335,7 +335,8 @@ def _validate_legs(
                     f"legs[{idx}].currency {leg_ccy} does not match instrument currency {inst.currency}."
                 )
             if cmd.txn_subtype in ("cash_in_lieu", "bonus_fractional") or (
-                cmd.source_type == "corporate_action" and cmd.txn_type in ("SPLIT", "BONUS")
+                cmd.source_type == "corporate_action"
+                and cmd.txn_type in ("SPLIT", "BONUS", "MERGER", "DEMERGER")
             ):
                 scale = 12
             else:

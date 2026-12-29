@@ -260,11 +260,21 @@ def calculate_corporate_action(
         raw_new = CALC_CONTEXT.divide(CALC_CONTEXT.multiply(eligible_quantity, num), den)
         floored = quantize_qty(_floor_to_scale(raw_new, eff_scale))
         residual = quantize_qty(raw_new - floored)
-        manual_review = residual > _ZERO_QTY
         boot_cash = (
             round_half_even_6(CALC_CONTEXT.multiply(eligible_quantity, cash_per_unit))
             if (cash_per_unit is not None and cash_per_unit > Decimal("0"))
             else _ZERO_FIAT
+        )
+        # Keep cash boot (cash_per_unit) strictly separate from fractional-share CIL (issue_price_per_unit).
+        has_cil_price = issue_price_per_unit is not None and issue_price_per_unit > Decimal("0")
+        manual_review = residual > _ZERO_QTY and (
+            cash_in_lieu_policy == "flag_manual_review"
+            or (cash_in_lieu_policy == "book_cash" and not has_cil_price)
+        )
+        cil_expected = (
+            round_half_even_6(CALC_CONTEXT.multiply(residual, issue_price_per_unit))
+            if (residual > _ZERO_QTY and has_cil_price and cash_in_lieu_policy == "book_cash")
+            else (_ZERO_FIAT if residual == _ZERO_QTY else None)
         )
         if boot_cash > _ZERO_FIAT:
             if cost_allocation_ratio is not None:
@@ -286,7 +296,7 @@ def calculate_corporate_action(
             eligible_cost_basis_base=orig_cost_base,
             calculated_new_qty=floored,
             fractional_qty_residual=residual,
-            cash_in_lieu_expected=boot_cash if boot_cash > _ZERO_FIAT else (_ZERO_FIAT if residual == _ZERO_QTY else None),
+            cash_in_lieu_expected=cil_expected,
             gross_cash_amount=boot_cash,
             tax_withheld=_ZERO_FIAT,
             net_cash_amount=boot_cash,

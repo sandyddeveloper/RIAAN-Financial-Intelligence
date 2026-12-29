@@ -1061,7 +1061,9 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                 await app_svc._refresh_existing_valuation(
                     user_id=owner_id, portfolio_id=p_id, valuation_date=date(2026, 4, 1)
                 )
-                assert pv.completeness_status == "COMPLETE"
+                assert pv.completeness_status == "INCOMPLETE"
+                assert pv.valued_market_value == Decimal("0.000000")
+                assert pv.xirr is None
                 assert pv.cash_value != Decimal("99999.000000")
                 # If USD/INR FX is absent on 2026-01-15, stale cash_value is cleared to 0 and marked INCOMPLETE.
                 pv_stale = PortfolioValuation(
@@ -1552,6 +1554,217 @@ async def test_corporate_actions_phase4_revisions_pg(db_engine: AsyncEngine) -> 
                 assert usd_credit.currency == "USD"
                 assert usd_credit.amount == Decimal("1100.000000")
                 assert usd_credit.base_amount == Decimal("92400.000000")
+
+                # Rev 6 Finding 1 & Verification Area 3: Merger with cash boot + fractional CIL + 0 whole target shares.
+                inst_frac_src = FinancialInstrument(
+                    category_id=eq_cat.id,
+                    canonical_symbol="REV_MRG_FRAC",
+                    name="Rev Merger Frac",
+                    exchange_code="NSE",
+                    currency="INR",
+                    quantity_scale=0,
+                    allows_fractional=False,
+                    valuation_basis="market_close",
+                    allows_short=False,
+                )
+                session.add(inst_frac_src)
+                await session.flush()
+                await PostingService(session).post_transaction(
+                    PostTransactionCommand(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        account_id=a_id,
+                        txn_type="BUY",
+                        trade_date=date(2026, 5, 1),
+                        settlement_date=date(2026, 5, 1),
+                        settlement_status="CONFIRMED",
+                        effective_at=datetime(2026, 5, 1, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("1000.00"),
+                        net_amount=Decimal("1000.00"),
+                        source_type="manual",
+                        idempotency_key="rev6-buy-mrg-frac",
+                        legs=(
+                            JournalLegInput(
+                                "ASSET_POSITION", "DEBIT", Decimal("1000.00"), "INR",
+                                instrument_id=inst_frac_src.id, quantity=Decimal("1"), unit_price=Decimal("1000.00"),
+                            ),
+                            JournalLegInput("CASH", "CREDIT", Decimal("1000.00"), "INR"),
+                        ),
+                    )
+                )
+                mrg_cil_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_frac_src.id,
+                        target_instrument_id=inst_tgt_id,
+                        action_type=CorporateActionType.MERGER,
+                        ex_date=date(2026, 5, 5),
+                        ratio_numerator=Decimal("1"),
+                        ratio_denominator=Decimal("2"),
+                        cash_per_unit=Decimal("50"),
+                        issue_price_per_unit=Decimal("200"),
+                        currency="INR",
+                        cash_in_lieu_policy="book_cash",
+                        external_event_key="rev6-mrg-boot-cil-0whole",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                mc_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=mrg_cil_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id),
+                )
+                assert mc_prev.cash_in_lieu_expected == "100.000000"
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=mc_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=mc_prev.preview_sha256 or ""),
+                )
+                mc_appl = await app_svc.apply_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=mc_prev.id,
+                    req=ApplyCorporateActionRequest(preview_sha256=mc_prev.preview_sha256 or ""),
+                )
+                assert len(mc_appl.generated_transaction_ids) == 2
+
+                # Rev 6 Verification Area 1: Cross-currency RIGHTS_ISSUE (INR cash subscribing USD shares).
+                inst_rights_usd = FinancialInstrument(
+                    category_id=eq_cat.id,
+                    canonical_symbol="REV6_RIGHTS_USD",
+                    name="Rev6 Rights USD",
+                    exchange_code="NASDAQ",
+                    currency="USD",
+                    quantity_scale=0,
+                    allows_fractional=False,
+                    valuation_basis="market_close",
+                    allows_short=False,
+                )
+                session.add(inst_rights_usd)
+                await session.flush()
+                await PostingService(session).post_transaction(
+                    PostTransactionCommand(
+                        user_id=owner_id,
+                        portfolio_id=p_id,
+                        account_id=a_id,
+                        txn_type="BUY",
+                        trade_date=date(2026, 5, 1),
+                        settlement_date=date(2026, 5, 1),
+                        settlement_status="CONFIRMED",
+                        effective_at=datetime(2026, 5, 1, 10, 5, tzinfo=timezone.utc),
+                        currency="USD",
+                        fx_rate_to_base=Decimal("84.00"),
+                        gross_amount=Decimal("400.00"),
+                        net_amount=Decimal("400.00"),
+                        source_type="manual",
+                        idempotency_key="rev6-buy-rights-usd",
+                        legs=(
+                            JournalLegInput(
+                                "ASSET_POSITION", "DEBIT", Decimal("400.00"), "USD",
+                                fx_rate_to_base=Decimal("84.00"),
+                                instrument_id=inst_rights_usd.id, quantity=Decimal("4"), unit_price=Decimal("100.00"),
+                            ),
+                            JournalLegInput(
+                                "CASH", "CREDIT", Decimal("400.00"), "USD",
+                                fx_rate_to_base=Decimal("84.00"),
+                            ),
+                        ),
+                    )
+                )
+                rights_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_rights_usd.id,
+                        action_type=CorporateActionType.RIGHTS_ISSUE,
+                        ex_date=date(2026, 5, 10),
+                        ratio_numerator=Decimal("1"),
+                        ratio_denominator=Decimal("2"),
+                        issue_price_per_unit=Decimal("4200"),
+                        currency="INR",
+                        external_event_key="rev6-rights-inr-for-usd",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                r_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=rights_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id, subscribed_quantity=Decimal("2")),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=r_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=r_prev.preview_sha256 or ""),
+                )
+                r_appl = await app_svc.apply_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=r_prev.id,
+                    req=ApplyCorporateActionRequest(preview_sha256=r_prev.preview_sha256 or ""),
+                )
+                assert len(r_appl.generated_transaction_ids) == 1
+
+                # Rev 6 Verification Area 2: Dividend reversal allows superseding/new dividend without stale DividendRecord collision.
+                div_rev_ca = await ev_svc.create_event(
+                    user_id=owner_id,
+                    req=CreateCorporateActionRequest(
+                        instrument_id=inst_rights_usd.id,
+                        action_type=CorporateActionType.DIVIDEND,
+                        ex_date=date(2026, 5, 15),
+                        pay_date=date(2026, 5, 15),
+                        cash_per_unit=Decimal("10"),
+                        currency="INR",
+                        external_event_key="rev6-div-rev-reapply",
+                        event_status=CorporateActionEventStatus.VERIFIED,
+                    ),
+                )
+                dr_prev = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=div_rev_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=dr_prev.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=dr_prev.preview_sha256 or ""),
+                )
+                dr_appl = await app_svc.apply_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=dr_prev.id,
+                    req=ApplyCorporateActionRequest(preview_sha256=dr_prev.preview_sha256 or ""),
+                )
+                await app_svc.reverse_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=dr_appl.id,
+                    req=ReverseCorporateActionRequest(notes="Rev6 dividend reversal test"),
+                )
+                dr_prev2 = await app_svc.preview_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    corporate_action_id=div_rev_ca.id,
+                    req=PreviewCorporateActionRequest(account_id=a_id),
+                )
+                await app_svc.approve_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=dr_prev2.id,
+                    req=ApproveCorporateActionRequest(preview_sha256=dr_prev2.preview_sha256 or ""),
+                )
+                dr_appl2 = await app_svc.apply_application(
+                    user_id=owner_id,
+                    portfolio_id=p_id,
+                    application_id=dr_prev2.id,
+                    req=ApplyCorporateActionRequest(preview_sha256=dr_prev2.preview_sha256 or ""),
+                )
+                assert dr_appl2.application_status == "APPLIED"
 
                 assert (await verify_audit_chain(session)).valid is True
     finally:
