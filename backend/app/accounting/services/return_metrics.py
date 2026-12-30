@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Context, Decimal, InvalidOperation
 from typing import Any
 
 from app.accounting.decimal_ctx import CALC_CONTEXT, quantize_return
@@ -26,6 +26,9 @@ _ZERO_RET = Decimal("0.00000000")
 
 _FLOOR_CTX = Context(prec=34, rounding=ROUND_FLOOR)
 _CEIL_CTX = Context(prec=34, rounding=ROUND_CEILING)
+_HI_POW_CTX = Context(prec=60, rounding=ROUND_HALF_EVEN)
+_POW_ERR_LO = Decimal("0.9999999999999999999999999999999999999999")  # 1 - 1e-40
+_POW_ERR_HI = Decimal("1.0000000000000000000000000000000000000001")  # 1 + 1e-40
 
 _XIRR_TOL = Decimal("1e-10")
 _XIRR_MIN = Decimal("-0.9999")
@@ -91,22 +94,54 @@ def _npv_only(flows: list[tuple[Decimal, Decimal]], rate: Decimal) -> Decimal | 
     return res[0] if res is not None else None
 
 
+def _int_pow_directed(u: Decimal, n: int, ctx: Context) -> Decimal:
+    """Exact repeated-squaring u^n under a directed-rounding Context (strictly IEEE-754 rounded)."""
+    result = _ONE
+    base = ctx.plus(u)
+    exp = n
+    while exp > 0:
+        if exp & 1:
+            result = ctx.multiply(result, base)
+        exp >>= 1
+        if exp > 0:
+            base = ctx.multiply(base, base)
+    return result
+
+
 def _pow_floor(u: Decimal, t: Decimal) -> Decimal:
-    """Outward lower bound on u^t (guards 1-ULP transcendental error via next_minus)."""
+    """Outward lower bound on u^t.
+
+    Integer exponents use exact repeated squaring under ``ROUND_FLOOR``.
+    Fractional exponents evaluate at 60-digit precision and widen downward by
+    relative margin ``1e-40`` (18+ orders of magnitude above 60-digit ULP error)
+    before rounding toward -infinity.
+    """
     if t == _ZERO:
         return _ONE
     if t == _ONE:
         return _FLOOR_CTX.plus(u)
-    return _FLOOR_CTX.next_minus(_FLOOR_CTX.power(u, t))
+    if t == t.to_integral_value() and t > _ZERO:
+        return _int_pow_directed(u, int(t), _FLOOR_CTX)
+    y = _HI_POW_CTX.power(u, t)
+    return _FLOOR_CTX.multiply(y, _POW_ERR_LO)
 
 
 def _pow_ceil(u: Decimal, t: Decimal) -> Decimal:
-    """Outward upper bound on u^t (guards 1-ULP transcendental error via next_plus)."""
+    """Outward upper bound on u^t.
+
+    Integer exponents use exact repeated squaring under ``ROUND_CEILING``.
+    Fractional exponents evaluate at 60-digit precision and widen upward by
+    relative margin ``1e-40`` (18+ orders of magnitude above 60-digit ULP error)
+    before rounding toward +infinity.
+    """
     if t == _ZERO:
         return _ONE
     if t == _ONE:
         return _CEIL_CTX.plus(u)
-    return _CEIL_CTX.next_plus(_CEIL_CTX.power(u, t))
+    if t == t.to_integral_value() and t > _ZERO:
+        return _int_pow_directed(u, int(t), _CEIL_CTX)
+    y = _HI_POW_CTX.power(u, t)
+    return _CEIL_CTX.multiply(y, _POW_ERR_HI)
 
 
 def _eval_u_enclosure(

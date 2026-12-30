@@ -206,6 +206,37 @@ def test_interval_enclosure_is_outward_rounded_against_100_digit_reference() -> 
     )
     assert enc2[0] <= exact_val <= enc2[1]
 
+    # 3. Domain boundary, extreme exponents, and large-sum cancellation checks vs 100-digit reference.
+    from app.accounting.services.return_metrics import _U_MAX, _U_MIN
+
+    extreme_cases = [
+        # (u_lo, u_hi, pos_terms, neg_terms)
+        (
+            _U_MIN,
+            _U_MIN + Decimal("1e-6"),
+            [(Decimal("1") / Decimal("3650"), Decimal("1000000000.123456")), (Decimal("50"), Decimal("12.34"))],
+            [(Decimal("0"), Decimal("1000000000.000000")), (Decimal("25.5"), Decimal("9.87"))],
+        ),
+        (
+            _U_MAX - Decimal("1"),
+            _U_MAX,
+            [(Decimal("0.00273972602739726"), Decimal("500000000")), (Decimal("2"), Decimal("100"))],
+            [(Decimal("0"), Decimal("500000000")), (Decimal("3.75"), Decimal("250"))],
+        ),
+    ]
+    for u_a, u_b, p_terms, n_terms in extreme_cases:
+        e_res = _eval_u_enclosure(p_terms, n_terms, u_a, u_b)
+        assert e_res is not None
+        for u_sample in (u_a, (u_a + u_b) / Decimal("2"), u_b):
+            pos_exact = Decimal("0")
+            for t_y, c in p_terms:
+                pos_exact = hi_ctx.add(pos_exact, hi_ctx.multiply(c, hi_ctx.power(u_sample, t_y)))
+            neg_exact = Decimal("0")
+            for t_y, c in n_terms:
+                neg_exact = hi_ctx.add(neg_exact, hi_ctx.multiply(c, hi_ctx.power(u_sample, t_y)))
+            ref_val = hi_ctx.subtract(pos_exact, neg_exact)
+            assert e_res[0] <= ref_val <= e_res[1]
+
 
 def test_cagr_single_initial_investment_rule() -> None:
     # 2-year 1.44x -> CAGR = 0.20000000
