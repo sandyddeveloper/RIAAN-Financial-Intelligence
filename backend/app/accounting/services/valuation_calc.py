@@ -163,6 +163,10 @@ class PortfolioValuationResult:
     allocation_json: dict[str, Any]
     warnings_json: list[dict[str, Any]]
     holdings: tuple[ValuedHolding, ...]
+    xirr: Decimal | None = None
+    cagr: Decimal | None = None
+    twr_cumulative: Decimal | None = None
+    mwr_cumulative: Decimal | None = None
 
 
 def classify_price_freshness(

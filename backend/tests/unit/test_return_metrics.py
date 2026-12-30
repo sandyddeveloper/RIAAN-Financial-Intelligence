@@ -1,0 +1,210 @@
+"""Unit tests for Stage 5 Return Metrics (XIRR, CAGR, TWR, MWR)."""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+
+import pytest
+from app.accounting.services.return_metrics import (
+    ValuationPoint,
+    _npv_only,
+    compute_cagr,
+    compute_mwr_cumulative,
+    compute_return_metrics,
+    compute_twr,
+    compute_xirr,
+)
+
+pytestmark = pytest.mark.unit
+
+
+def test_xirr_lump_sum_sip_negative_and_zero_return() -> None:
+    # Exact 1-year 20% gain -> XIRR = 0.20000000
+    r_20, w_20 = compute_xirr(
+        daily_portfolio_flows={date(2025, 1, 1): Decimal("100000")},
+        valuation_date=date(2026, 1, 1),
+        total_market_value=Decimal("120000"),
+        completeness_status="COMPLETE",
+    )
+    assert w_20 is None
+    assert r_20 == Decimal("0.20000000")
+
+    # Negative 50% return over 365 days -> XIRR = -0.50000000
+    r_neg, w_neg = compute_xirr(
+        daily_portfolio_flows={date(2025, 1, 1): Decimal("100000")},
+        valuation_date=date(2026, 1, 1),
+        total_market_value=Decimal("50000"),
+        completeness_status="COMPLETE",
+    )
+    assert w_neg is None
+    assert r_neg == Decimal("-0.50000000")
+
+    # Zero return -> XIRR = 0.00000000
+    r_zero, w_zero = compute_xirr(
+        daily_portfolio_flows={date(2025, 1, 1): Decimal("100000")},
+        valuation_date=date(2026, 1, 1),
+        total_market_value=Decimal("100000"),
+        completeness_status="COMPLETE",
+    )
+    assert w_zero is None
+    assert r_zero == Decimal("0.00000000")
+
+    # Multi-flow SIP + partial withdrawal: verify exact Decimal NPV(r) ~ 0
+    flows = {
+        date(2025, 1, 1): Decimal("50000"),
+        date(2025, 4, 1): Decimal("30000"),
+        date(2025, 7, 1): Decimal("-10000"),  # withdrawal
+        date(2025, 10, 1): Decimal("20000"),
+    }
+    r_sip, w_sip = compute_xirr(
+        daily_portfolio_flows=flows,
+        valuation_date=date(2026, 1, 1),
+        total_market_value=Decimal("108000"),
+        completeness_status="COMPLETE",
+    )
+    assert w_sip is None
+    assert r_sip is not None
+    assert Decimal("0.15") < r_sip < Decimal("0.35")
+    d0 = date(2025, 1, 1)
+    scaled = [
+        (Decimal((d - d0).days) / Decimal("365"), -amt) for d, amt in sorted(flows.items())
+    ] + [(Decimal("365") / Decimal("365"), Decimal("108000"))]
+    npv = _npv_only(scaled, r_sip)
+    assert npv is not None and abs(npv) < Decimal("0.01")
+
+
+def test_xirr_edge_cases_return_none_safely() -> None:
+    # Holding period < 1 day
+    r_lt1, w_lt1 = compute_xirr(
+        daily_portfolio_flows={date(2026, 1, 1): Decimal("100000")},
+        valuation_date=date(2026, 1, 1),
+        total_market_value=Decimal("100000"),
+        completeness_status="COMPLETE",
+    )
+    assert r_lt1 is None
+    assert w_lt1 is not None and w_lt1["code"] == "XIRR_HOLDING_PERIOD_LT_1_DAY"
+
+    # Same-sign flows (all outflows, terminal value = 0)
+    r_same, w_same = compute_xirr(
+        daily_portfolio_flows={
+            date(2025, 1, 1): Decimal("50000"),
+            date(2025, 6, 1): Decimal("50000"),
+        },
+        valuation_date=date(2026, 1, 1),
+        total_market_value=Decimal("0"),
+        completeness_status="COMPLETE",
+    )
+    assert r_same is None
+    assert w_same is not None and w_same["code"] == "XIRR_NO_SIGN_CHANGE"
+
+
+def test_cagr_single_initial_investment_rule() -> None:
+    # 2-year 1.44x -> CAGR = 0.20000000
+    cagr, warn = compute_cagr(
+        daily_portfolio_flows={date(2024, 1, 2): Decimal("100000")},
+        valuation_date=date(2026, 1, 1),  # 730 days
+        total_market_value=Decimal("144000"),
+        completeness_status="COMPLETE",
+    )
+    assert warn is None
+    assert cagr == Decimal("0.20000000")
+
+    # Multiple external cash-flow dates -> CAGR must be None
+    cagr_multi, warn_multi = compute_cagr(
+        daily_portfolio_flows={
+            date(2025, 1, 1): Decimal("100000"),
+            date(2025, 6, 1): Decimal("50000"),
+        },
+        valuation_date=date(2026, 1, 1),
+        total_market_value=Decimal("180000"),
+        completeness_status="COMPLETE",
+    )
+    assert cagr_multi is None
+    assert warn_multi is not None
+    assert warn_multi["code"] == "CAGR_REQUIRES_SINGLE_INITIAL_INVESTMENT"
+
+
+def test_twr_chain_linking_boundary_validation_and_full_withdrawal() -> None:
+    # Day 0: 10,000; Day 10: +10% (11,000) + EOD deposit 5,000 -> 16,000; Day 20: +20% -> 19,200
+    flows = {
+        date(2026, 1, 1): Decimal("10000"),
+        date(2026, 1, 11): Decimal("5000"),
+    }
+    hist = {
+        date(2026, 1, 1): ValuationPoint(date(2026, 1, 1), Decimal("10000"), "COMPLETE"),
+        date(2026, 1, 11): ValuationPoint(date(2026, 1, 11), Decimal("16000"), "COMPLETE"),
+    }
+    twr, warn = compute_twr(
+        daily_portfolio_flows=flows,
+        historical_valuations=hist,
+        valuation_date=date(2026, 1, 21),
+        current_total_market_value=Decimal("19200"),
+        current_completeness="COMPLETE",
+    )
+    assert warn is None
+    assert twr == Decimal("0.32000000")
+
+    # Missing boundary valuation on 2026-01-11 -> None + warning
+    twr_miss, warn_miss = compute_twr(
+        daily_portfolio_flows=flows,
+        historical_valuations={
+            date(2026, 1, 1): ValuationPoint(date(2026, 1, 1), Decimal("10000"), "COMPLETE")
+        },
+        valuation_date=date(2026, 1, 21),
+        current_total_market_value=Decimal("19200"),
+        current_completeness="COMPLETE",
+    )
+    assert twr_miss is None
+    assert warn_miss is not None
+    assert warn_miss["code"] == "TWR_MISSING_BOUNDARY_VALUATION"
+    assert warn_miss["missing_date"] == "2026-01-11"
+
+    # Full withdrawal on 2026-01-11 (+10% gain, then withdraw 11,000 -> V=0), re-fund 20,000 on 2026-01-15, +20% -> 24,000
+    flows_fw = {
+        date(2026, 1, 1): Decimal("10000"),
+        date(2026, 1, 11): Decimal("-11000"),
+        date(2026, 1, 15): Decimal("20000"),
+    }
+    hist_fw = {
+        date(2026, 1, 1): ValuationPoint(date(2026, 1, 1), Decimal("10000"), "COMPLETE"),
+        date(2026, 1, 11): ValuationPoint(date(2026, 1, 11), Decimal("0"), "COMPLETE"),
+        date(2026, 1, 15): ValuationPoint(date(2026, 1, 15), Decimal("20000"), "COMPLETE"),
+    }
+    twr_fw, warn_fw = compute_twr(
+        daily_portfolio_flows=flows_fw,
+        historical_valuations=hist_fw,
+        valuation_date=date(2026, 1, 25),
+        current_total_market_value=Decimal("24000"),
+        current_completeness="COMPLETE",
+    )
+    assert warn_fw is None
+    assert twr_fw == Decimal("0.32000000")
+
+
+def test_incomplete_valuation_clears_all_return_metrics_and_mwr_dietz() -> None:
+    res = compute_return_metrics(
+        daily_portfolio_flows={date(2025, 1, 1): Decimal("100000")},
+        historical_valuations={
+            date(2025, 1, 1): ValuationPoint(date(2025, 1, 1), Decimal("100000"), "COMPLETE")
+        },
+        valuation_date=date(2026, 1, 1),
+        total_market_value=None,
+        completeness_status="INCOMPLETE",
+    )
+    assert res.xirr is None
+    assert res.cagr is None
+    assert res.twr_cumulative is None
+    assert res.mwr_cumulative is None
+
+    mwr = compute_mwr_cumulative(
+        daily_portfolio_flows={
+            date(2026, 1, 1): Decimal("100000"),
+            date(2026, 1, 11): Decimal("50000"),
+        },
+        valuation_date=date(2026, 1, 21),
+        total_market_value=Decimal("165000"),
+        completeness_status="COMPLETE",
+    )
+    # gain = 15000; denom = 100000 + 50000 * (10/20) = 125000; 15000 / 125000 = 0.12000000
+    assert mwr == Decimal("0.12000000")

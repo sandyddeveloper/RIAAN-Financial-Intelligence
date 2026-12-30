@@ -164,6 +164,10 @@ class ValuationAttributionOutput(BaseModel):
     dividends_cum: str
     fees_cum: str
     taxes_cum: str
+    xirr: str | None = None
+    cagr: str | None = None
+    twr_cumulative: str | None = None
+    mwr_cumulative: str | None = None
     completeness_status: str
     missing_price_count: int
     stale_price_count: int

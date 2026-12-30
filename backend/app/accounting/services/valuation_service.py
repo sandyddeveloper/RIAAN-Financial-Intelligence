@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID
@@ -13,6 +14,7 @@ from sqlalchemy.orm import aliased
 from app.accounting.decimal_ctx import quantize_fiat
 from app.accounting.errors import MissingPositionSnapshotError
 from app.accounting.repositories.containers import PortfolioRepository
+from app.accounting.services.return_metrics import ValuationPoint, compute_return_metrics
 from app.accounting.services.valuation_calc import (
     FxCandidate,
     HoldingInput,
@@ -315,7 +317,11 @@ class PortfolioValuationService:
         # Net external cash flows (DEPOSIT/TRANSFER_IN positive into invested capital, WITHDRAWAL negative).
         rev_ext_txn = aliased(Transaction)
         ext_cf_stmt = (
-            select(TransactionEntry.direction, TransactionEntry.base_amount)
+            select(
+                Transaction.trade_date,
+                TransactionEntry.direction,
+                TransactionEntry.base_amount,
+            )
             .join(Transaction, TransactionEntry.transaction_id == Transaction.id)
             .outerjoin(
                 rev_ext_txn,
@@ -336,12 +342,14 @@ class PortfolioValuationService:
                 TransactionEntry.entry_account_type == "EXTERNAL_CAPITAL",
             )
         )
+        daily_portfolio_flows: dict[date, Decimal] = {}
         total_invested_net = _ZERO_FIAT
-        for direction, base_amt in (await self._db.execute(ext_cf_stmt)).all():
-            if direction == "CREDIT":
-                total_invested_net = quantize_fiat(total_invested_net + base_amt)
-            else:
-                total_invested_net = quantize_fiat(total_invested_net - base_amt)
+        for flow_date, direction, base_amt in (await self._db.execute(ext_cf_stmt)).all():
+            signed_amt = base_amt if direction == "CREDIT" else -base_amt
+            daily_portfolio_flows[flow_date] = quantize_fiat(
+                daily_portfolio_flows.get(flow_date, _ZERO_FIAT) + signed_amt
+            )
+            total_invested_net = quantize_fiat(total_invested_net + signed_amt)
 
         # 5. Value each open holding using unadjusted prices & bounded FX resolution.
         fx_cache: dict[str, tuple[FxCandidate | None, FxCandidate | None]] = {}
@@ -398,7 +406,7 @@ class PortfolioValuationService:
                 valuation_mode=valuation_mode,
             )
 
-        return aggregate_portfolio_valuation(
+        base_result = aggregate_portfolio_valuation(
             valuation_date=valuation_date,
             base_currency=portfolio.base_currency,
             valued_holdings=tuple(valued_holdings),
@@ -409,6 +417,41 @@ class PortfolioValuationService:
             dividends_cum=dividends_cum,
             fees_cum=fees_cum,
             taxes_cum=taxes_cum,
+        )
+
+        hist_flow_dates = [
+            d
+            for d, amt in daily_portfolio_flows.items()
+            if d < valuation_date and amt != _ZERO_FIAT
+        ]
+        historical_valuations: dict[date, ValuationPoint] = {}
+        if hist_flow_dates:
+            hist_stmt = select(PortfolioValuation).where(
+                PortfolioValuation.user_id == user_id,
+                PortfolioValuation.portfolio_id == portfolio.id,
+                PortfolioValuation.valuation_date.in_(hist_flow_dates),
+            )
+            for hv in (await self._db.execute(hist_stmt)).scalars().all():
+                historical_valuations[hv.valuation_date] = ValuationPoint(
+                    valuation_date=hv.valuation_date,
+                    total_market_value=hv.total_market_value,
+                    completeness_status=hv.completeness_status,
+                )
+
+        ret = compute_return_metrics(
+            daily_portfolio_flows=daily_portfolio_flows,
+            historical_valuations=historical_valuations,
+            valuation_date=valuation_date,
+            total_market_value=base_result.total_market_value,
+            completeness_status=base_result.completeness_status,
+        )
+        return replace(
+            base_result,
+            xirr=ret.xirr,
+            cagr=ret.cagr,
+            twr_cumulative=ret.twr_cumulative,
+            mwr_cumulative=ret.mwr_cumulative,
+            warnings_json=[*base_result.warnings_json, *ret.warnings],
         )
 
     async def _find_best_price(
@@ -562,10 +605,10 @@ class PortfolioValuationService:
                 dividends_cum=result.dividends_cum,
                 fees_cum=result.fees_cum,
                 taxes_cum=result.taxes_cum,
-                xirr=None,
-                cagr=None,
-                twr_cumulative=None,
-                mwr_cumulative=None,
+                xirr=result.xirr,
+                cagr=result.cagr,
+                twr_cumulative=result.twr_cumulative,
+                mwr_cumulative=result.mwr_cumulative,
                 completeness_status=result.completeness_status,
                 missing_price_count=result.missing_price_count,
                 stale_price_count=result.stale_price_count,
@@ -588,6 +631,10 @@ class PortfolioValuationService:
             row.dividends_cum = result.dividends_cum
             row.fees_cum = result.fees_cum
             row.taxes_cum = result.taxes_cum
+            row.xirr = result.xirr
+            row.cagr = result.cagr
+            row.twr_cumulative = result.twr_cumulative
+            row.mwr_cumulative = result.mwr_cumulative
             row.completeness_status = result.completeness_status
             row.missing_price_count = result.missing_price_count
             row.stale_price_count = result.stale_price_count
