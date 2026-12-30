@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, InvalidOperation
 from typing import Any
 
 from app.accounting.decimal_ctx import CALC_CONTEXT, quantize_return
@@ -24,11 +24,14 @@ _HALF = Decimal("0.5")
 _DAYS_PER_YEAR = Decimal("365")
 _ZERO_RET = Decimal("0.00000000")
 
+_FLOOR_CTX = Context(prec=34, rounding=ROUND_FLOOR)
+_CEIL_CTX = Context(prec=34, rounding=ROUND_CEILING)
+
 _XIRR_TOL = Decimal("1e-10")
 _XIRR_MIN = Decimal("-0.9999")
 _XIRR_MAX = Decimal("100.0")
-_U_MIN = CALC_CONTEXT.divide(_ONE, CALC_CONTEXT.add(_ONE, _XIRR_MAX))  # 1 / 101
-_U_MAX = CALC_CONTEXT.divide(_ONE, CALC_CONTEXT.add(_ONE, _XIRR_MIN))  # 10000
+_U_MIN = _FLOOR_CTX.divide(_ONE, CALC_CONTEXT.add(_ONE, _XIRR_MAX))  # <= 1 / 101
+_U_MAX = _CEIL_CTX.divide(_ONE, CALC_CONTEXT.add(_ONE, _XIRR_MIN))  # >= 10000
 _MAX_RETURN_ABS = Decimal("999999")  # Fits NUMERIC(14, 8) safely.
 
 
@@ -88,33 +91,47 @@ def _npv_only(flows: list[tuple[Decimal, Decimal]], rate: Decimal) -> Decimal | 
     return res[0] if res is not None else None
 
 
+def _pow_floor(u: Decimal, t: Decimal) -> Decimal:
+    """Outward lower bound on u^t (guards 1-ULP transcendental error via next_minus)."""
+    if t == _ZERO:
+        return _ONE
+    if t == _ONE:
+        return _FLOOR_CTX.plus(u)
+    return _FLOOR_CTX.next_minus(_FLOOR_CTX.power(u, t))
+
+
+def _pow_ceil(u: Decimal, t: Decimal) -> Decimal:
+    """Outward upper bound on u^t (guards 1-ULP transcendental error via next_plus)."""
+    if t == _ZERO:
+        return _ONE
+    if t == _ONE:
+        return _CEIL_CTX.plus(u)
+    return _CEIL_CTX.next_plus(_CEIL_CTX.power(u, t))
+
+
 def _eval_u_enclosure(
     pos_terms: list[tuple[Decimal, Decimal]],
     neg_terms: list[tuple[Decimal, Decimal]],
     u_lo: Decimal,
     u_hi: Decimal,
 ) -> tuple[Decimal, Decimal] | None:
-    """Return guaranteed [min, max] enclosure of sum(pos*u^t) - sum(neg*u^t) on [u_lo, u_hi]."""
+    """Return outward-rounded [min, max] enclosure of sum(pos*u^t) - sum(neg*u^t) on [u_lo, u_hi].
+
+    Every lower-bound operation rounds toward -infinity (``ROUND_FLOOR``) and every
+    upper-bound operation rounds toward +infinity (``ROUND_CEILING``).
+    """
     try:
         p_lo = _ZERO
         p_hi = _ZERO
         for t_years, coeff in pos_terms:
-            if t_years == _ZERO:
-                p_lo = CALC_CONTEXT.add(p_lo, coeff)
-                p_hi = CALC_CONTEXT.add(p_hi, coeff)
-            else:
-                p_lo = CALC_CONTEXT.add(p_lo, CALC_CONTEXT.multiply(coeff, CALC_CONTEXT.power(u_lo, t_years)))
-                p_hi = CALC_CONTEXT.add(p_hi, CALC_CONTEXT.multiply(coeff, CALC_CONTEXT.power(u_hi, t_years)))
+            p_lo = _FLOOR_CTX.add(p_lo, _FLOOR_CTX.multiply(coeff, _pow_floor(u_lo, t_years)))
+            p_hi = _CEIL_CTX.add(p_hi, _CEIL_CTX.multiply(coeff, _pow_ceil(u_hi, t_years)))
         n_lo = _ZERO
         n_hi = _ZERO
         for t_years, coeff in neg_terms:
-            if t_years == _ZERO:
-                n_lo = CALC_CONTEXT.add(n_lo, coeff)
-                n_hi = CALC_CONTEXT.add(n_hi, coeff)
-            else:
-                n_lo = CALC_CONTEXT.add(n_lo, CALC_CONTEXT.multiply(coeff, CALC_CONTEXT.power(u_lo, t_years)))
-                n_hi = CALC_CONTEXT.add(n_hi, CALC_CONTEXT.multiply(coeff, CALC_CONTEXT.power(u_hi, t_years)))
-        return CALC_CONTEXT.subtract(p_lo, n_hi), CALC_CONTEXT.subtract(p_hi, n_lo)
+            n_lo = _FLOOR_CTX.add(n_lo, _FLOOR_CTX.multiply(coeff, _pow_floor(u_lo, t_years)))
+            n_hi = _CEIL_CTX.add(n_hi, _CEIL_CTX.multiply(coeff, _pow_ceil(u_hi, t_years)))
+        return _FLOOR_CTX.subtract(p_lo, n_hi), _CEIL_CTX.subtract(p_hi, n_lo)
     except (InvalidOperation, ZeroDivisionError):
         return None
 
@@ -169,8 +186,8 @@ def _isolate_xirr_brackets(
         d_enc = _eval_u_enclosure(d_pos, d_neg, u_lo, u_hi)
         if d_enc is not None and (d_enc[0] > _ZERO or d_enc[1] < _ZERO):
             # Mathematically guaranteed strictly monotonic -> at most 1 root in [u_lo, u_hi].
-            r_lo = CALC_CONTEXT.subtract(CALC_CONTEXT.divide(_ONE, u_hi), _ONE)
-            r_hi = CALC_CONTEXT.subtract(CALC_CONTEXT.divide(_ONE, u_lo), _ONE)
+            r_lo = _FLOOR_CTX.subtract(_FLOOR_CTX.divide(_ONE, u_hi), _ONE)
+            r_hi = _CEIL_CTX.subtract(_CEIL_CTX.divide(_ONE, u_lo), _ONE)
             f_r_lo = _npv_only(scaled_flows, r_lo)
             f_r_hi = _npv_only(scaled_flows, r_hi)
             if f_r_lo is not None and abs(f_r_lo) <= tol:

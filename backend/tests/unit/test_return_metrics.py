@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import date
-from decimal import Decimal
+from decimal import Context, Decimal
 
 import pytest
 from app.accounting.services.return_metrics import (
     ValuationPoint,
+    _eval_u_enclosure,
     _npv_only,
     compute_cagr,
     compute_mwr_cumulative,
@@ -155,6 +156,55 @@ def test_xirr_edge_cases_return_none_safely() -> None:
     )
     assert r_four is None
     assert w_four is not None and w_four["code"] == "XIRR_MULTIPLE_ROOTS"
+
+
+def test_interval_enclosure_is_outward_rounded_against_100_digit_reference() -> None:
+    """Verify outward-rounded _eval_u_enclosure always contains the 100-digit exact value."""
+    hi_ctx = Context(prec=100)
+    t1 = Decimal("73") / Decimal("365")
+    t2 = Decimal("219") / Decimal("365")
+    t3 = Decimal("500") / Decimal("365")
+    pos_terms = [(t1, Decimal("2300.123456")), (t3, Decimal("500.654321"))]
+    neg_terms = [(Decimal("0"), Decimal("1000")), (t2, Decimal("1800.777777"))]
+
+    # 1. Exact point [u, u]: enclosure must contain 100-digit evaluation at u.
+    u = Decimal("1") / Decimal("1.137")
+    enc = _eval_u_enclosure(pos_terms, neg_terms, u, u)
+    assert enc is not None
+    enc_lo, enc_hi = enc
+
+    exact_at_u = hi_ctx.subtract(
+        hi_ctx.subtract(
+            hi_ctx.add(
+                hi_ctx.multiply(pos_terms[0][1], hi_ctx.power(u, t1)),
+                hi_ctx.multiply(pos_terms[1][1], hi_ctx.power(u, t3)),
+            ),
+            neg_terms[0][1],
+        ),
+        hi_ctx.multiply(neg_terms[1][1], hi_ctx.power(u, t2)),
+    )
+    assert enc_lo <= exact_at_u <= enc_hi
+    assert enc_lo < enc_hi
+
+    # 2. Outward-rounded [u_lo, u_hi] around 1/1.137: enclosure must contain 100-digit exact value at 1/1.137.
+    from app.accounting.services.return_metrics import _CEIL_CTX, _FLOOR_CTX
+
+    u_lo = _FLOOR_CTX.divide(Decimal("1"), Decimal("1.137"))
+    u_hi = _CEIL_CTX.divide(Decimal("1"), Decimal("1.137"))
+    enc2 = _eval_u_enclosure(pos_terms, neg_terms, u_lo, u_hi)
+    assert enc2 is not None
+    exact_u = hi_ctx.divide(Decimal("1"), Decimal("1.137"))
+    exact_val = hi_ctx.subtract(
+        hi_ctx.subtract(
+            hi_ctx.add(
+                hi_ctx.multiply(pos_terms[0][1], hi_ctx.power(exact_u, t1)),
+                hi_ctx.multiply(pos_terms[1][1], hi_ctx.power(exact_u, t3)),
+            ),
+            neg_terms[0][1],
+        ),
+        hi_ctx.multiply(neg_terms[1][1], hi_ctx.power(exact_u, t2)),
+    )
+    assert enc2[0] <= exact_val <= enc2[1]
 
 
 def test_cagr_single_initial_investment_rule() -> None:
