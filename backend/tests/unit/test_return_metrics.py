@@ -98,6 +98,20 @@ def test_xirr_edge_cases_return_none_safely() -> None:
     assert r_same is None
     assert w_same is not None and w_same["code"] == "XIRR_NO_SIGN_CHANGE"
 
+    # Multiple roots (non-conventional flows: -1000 @ t=0, +2300 @ t=1yr, -1320 @ t=2yr -> roots 10% and 20%)
+    r_mult, w_mult = compute_xirr(
+        daily_portfolio_flows={
+            date(2024, 1, 2): Decimal("1000"),
+            date(2025, 1, 1): Decimal("-2300"),
+            date(2026, 1, 1): Decimal("1320"),
+        },
+        valuation_date=date(2026, 1, 1),
+        total_market_value=Decimal("0"),
+        completeness_status="COMPLETE",
+    )
+    assert r_mult is None
+    assert w_mult is not None and w_mult["code"] == "XIRR_MULTIPLE_ROOTS"
+
 
 def test_cagr_single_initial_investment_rule() -> None:
     # 2-year 1.44x -> CAGR = 0.20000000
@@ -197,14 +211,34 @@ def test_incomplete_valuation_clears_all_return_metrics_and_mwr_dietz() -> None:
     assert res.twr_cumulative is None
     assert res.mwr_cumulative is None
 
-    mwr = compute_mwr_cumulative(
-        daily_portfolio_flows={
-            date(2026, 1, 1): Decimal("100000"),
-            date(2026, 1, 11): Decimal("50000"),
-        },
-        valuation_date=date(2026, 1, 21),
-        total_market_value=Decimal("165000"),
+    # Irregular multi-flow MWR must equal (1 + XIRR)^(days/365) - 1, not Modified Dietz.
+    irr_flows = {
+        date(2025, 1, 1): Decimal("100000"),
+        date(2025, 3, 15): Decimal("50000"),   # +73 days
+        date(2025, 8, 8): Decimal("-30000"),   # +219 days
+    }
+    res_irr = compute_return_metrics(
+        daily_portfolio_flows=irr_flows,
+        historical_valuations={},
+        valuation_date=date(2026, 5, 16),  # 500 days
+        total_market_value=Decimal("160000"),
         completeness_status="COMPLETE",
     )
-    # gain = 15000; denom = 100000 + 50000 * (10/20) = 125000; 15000 / 125000 = 0.12000000
-    assert mwr == Decimal("0.12000000")
+    assert res_irr.xirr is not None
+    assert res_irr.mwr_cumulative is not None
+    expected_mwr = (
+        (Decimal("1") + res_irr.xirr) ** (Decimal("500") / Decimal("365")) - Decimal("1")
+    ).quantize(Decimal("0.00000001"))
+    assert res_irr.mwr_cumulative == expected_mwr
+    # Confirm Modified Dietz (which would be (160000-120000)/(100000+50000*(427/500)-30000*(281/500)) = 0.31787663) differs.
+    assert res_irr.mwr_cumulative != Decimal("0.31787663")
+
+    # Day-0 funded MWR = 0.00000000
+    mwr_day0 = compute_mwr_cumulative(
+        daily_portfolio_flows={date(2026, 1, 1): Decimal("100000")},
+        valuation_date=date(2026, 1, 1),
+        total_market_value=Decimal("100000"),
+        completeness_status="COMPLETE",
+        xirr=None,
+    )
+    assert mwr_day0 == Decimal("0.00000000")

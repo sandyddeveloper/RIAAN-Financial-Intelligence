@@ -2,10 +2,10 @@
 
 Zero database I/O and zero binary float arithmetic.
 Implements:
-- XIRR (annualized money-weighted return via bracketed Newton-Raphson + bisection)
+- XIRR (annualized money-weighted return via bracketed Newton-Raphson with bisection fallback)
 - CAGR (single-initial-investment compound annual growth rate)
 - TWR (time-weighted return with end-of-day external cash-flow netting and boundary validation)
-- MWR (cumulative Modified Dietz money-weighted return)
+- MWR (exact cumulative money-weighted return compounded from XIRR: (1 + XIRR)^(days/365) - 1)
 """
 
 from __future__ import annotations
@@ -19,11 +19,11 @@ from app.accounting.decimal_ctx import CALC_CONTEXT, quantize_return
 
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
+_TWO = Decimal("2")
+_HALF = Decimal("0.5")
 _DAYS_PER_YEAR = Decimal("365")
 _ZERO_RET = Decimal("0.00000000")
 
-_XIRR_MIN = Decimal("-0.9999")
-_XIRR_MAX = Decimal("100.0")
 _XIRR_TOL = Decimal("1e-10")
 _XIRR_BRACKET_GRID: tuple[Decimal, ...] = (
     Decimal("-0.9999"),
@@ -112,12 +112,17 @@ def compute_xirr(
     total_market_value: Decimal | None,
     completeness_status: str,
 ) -> tuple[Decimal | None, dict[str, Any] | None]:
-    """Compute annualized XIRR using investor-perspective cash flows.
+    """Compute annualized XIRR using bracketed Newton-Raphson with bisection fallback.
 
     Investor-perspective signs:
     - Portfolio inflow (deposit / external transfer-in) -> negative cash flow
     - Portfolio outflow (withdrawal / external transfer-out) -> positive cash flow
     - Terminal ``total_market_value`` on ``valuation_date`` -> positive cash flow
+
+    Root-selection policy:
+    - Scans ``[-0.9999, 100.0]`` to establish sign-changing brackets before iterating.
+    - If multiple roots are detected across the domain, returns ``None`` with
+      ``XIRR_MULTIPLE_ROOTS`` (per ``COST_BASIS_AND_PNL.md`` §6.1).
     """
     if completeness_status == "INCOMPLETE" or total_market_value is None:
         return None, None
@@ -155,62 +160,91 @@ def compute_xirr(
     max_cf = max(abs(amt) for _, amt in scaled_flows)
     tol = max(_XIRR_TOL, CALC_CONTEXT.multiply(max_cf, Decimal("1e-12")))
 
-    # 1. Bracketed Newton-Raphson from r = 0.1.
-    r = Decimal("0.1")
-    for _ in range(60):
+    # 1. Establish sign-changing bracket(s) across [-0.9999, 100.0] first.
+    exact_hits: list[Decimal] = []
+    brackets: list[tuple[Decimal, Decimal, Decimal, Decimal]] = []
+
+    grid_vals: list[tuple[Decimal, Decimal | None]] = [
+        (x, _npv_only(scaled_flows, x)) for x in _XIRR_BRACKET_GRID
+    ]
+    for i in range(len(grid_vals) - 1):
+        x_lo, f_lo = grid_vals[i]
+        x_hi, f_hi = grid_vals[i + 1]
+        if f_lo is not None and abs(f_lo) <= tol:
+            exact_hits.append(x_lo)
+        if f_lo is not None and f_hi is not None and (f_lo * f_hi) < _ZERO:
+            brackets.append((x_lo, x_hi, f_lo, f_hi))
+
+    last_x, last_f = grid_vals[-1]
+    if last_f is not None and abs(last_f) <= tol:
+        exact_hits.append(last_x)
+
+    if len(brackets) + len(exact_hits) > 1:
+        return None, {"code": "XIRR_MULTIPLE_ROOTS"}
+
+    if len(exact_hits) == 1 and not brackets:
+        hit = exact_hits[0]
+        if abs(hit) <= _MAX_RETURN_ABS:
+            return quantize_return(hit, field_name="xirr"), None
+        return None, {"code": "XIRR_OUT_OF_RANGE"}
+
+    if not brackets:
+        return None, {"code": "XIRR_NON_CONVERGENT"}
+
+    # 2. Bracketed Newton-Raphson (rtsafe) strictly inside [lo, hi] with bisection fallback.
+    lo, hi, f_lo, _f_hi = brackets[0]
+    r = CALC_CONTEXT.divide(CALC_CONTEXT.add(lo, hi), _TWO)
+
+    for _ in range(100):
         eval_res = _npv_and_deriv(scaled_flows, r)
         if eval_res is None:
-            break
+            r = CALC_CONTEXT.divide(CALC_CONTEXT.add(lo, hi), _TWO)
+            f_mid = _npv_only(scaled_flows, r)
+            if f_mid is None:
+                return None, {"code": "XIRR_NON_CONVERGENT"}
+            if (f_lo * f_mid) <= _ZERO:
+                hi = r
+            else:
+                lo, f_lo = r, f_mid
+            continue
+
         npv, deriv = eval_res
         if abs(npv) <= tol:
             if abs(r) <= _MAX_RETURN_ABS:
                 return quantize_return(r, field_name="xirr"), None
             return None, {"code": "XIRR_OUT_OF_RANGE"}
-        if deriv == _ZERO:
-            break
-        step = CALC_CONTEXT.divide(npv, deriv)
-        nxt = CALC_CONTEXT.subtract(r, step)
-        if nxt < _XIRR_MIN or nxt > _XIRR_MAX:
-            break
-        if abs(nxt - r) < Decimal("1e-14"):
-            chk = _npv_only(scaled_flows, nxt)
-            if chk is not None and abs(chk) <= tol and abs(nxt) <= _MAX_RETURN_ABS:
-                return quantize_return(nxt, field_name="xirr"), None
-        r = nxt
 
-    # 2. Deterministic grid bracket + bisection fallback on [-0.9999, 100.0].
-    bracket: tuple[Decimal, Decimal, Decimal, Decimal] | None = None
-    prev_x = _XIRR_BRACKET_GRID[0]
-    prev_f = _npv_only(scaled_flows, prev_x)
-    if prev_f is not None and abs(prev_f) <= tol:
-        return quantize_return(prev_x, field_name="xirr"), None
+        # Tighten the bracket around the current iterate.
+        if (f_lo * npv) <= _ZERO:
+            hi = r
+        else:
+            lo, f_lo = r, npv
 
-    for cur_x in _XIRR_BRACKET_GRID[1:]:
-        cur_f = _npv_only(scaled_flows, cur_x)
-        if cur_f is not None and abs(cur_f) <= tol:
-            return quantize_return(cur_x, field_name="xirr"), None
-        if prev_f is not None and cur_f is not None and (prev_f * cur_f) < _ZERO:
-            bracket = (prev_x, cur_x, prev_f, cur_f)
-            break
-        prev_x, prev_f = cur_x, cur_f
-
-    if bracket is None:
-        return None, {"code": "XIRR_NON_CONVERGENT"}
-
-    lo, hi, f_lo, _f_hi = bracket
-    for _ in range(120):
-        mid = CALC_CONTEXT.divide(CALC_CONTEXT.add(lo, hi), Decimal("2"))
-        f_mid = _npv_only(scaled_flows, mid)
-        if f_mid is None:
-            return None, {"code": "XIRR_NON_CONVERGENT"}
-        if abs(f_mid) <= tol or abs(hi - lo) <= Decimal("1e-12"):
-            if abs(f_mid) <= max(tol, Decimal("1e-6")) and abs(mid) <= _MAX_RETURN_ABS:
+        bracket_width = CALC_CONTEXT.subtract(hi, lo)
+        if bracket_width <= Decimal("1e-12"):
+            mid = CALC_CONTEXT.divide(CALC_CONTEXT.add(lo, hi), _TWO)
+            f_mid = _npv_only(scaled_flows, mid)
+            if (
+                f_mid is not None
+                and abs(f_mid) <= max(tol, Decimal("1e-6"))
+                and abs(mid) <= _MAX_RETURN_ABS
+            ):
                 return quantize_return(mid, field_name="xirr"), None
             return None, {"code": "XIRR_NON_CONVERGENT"}
-        if (f_lo * f_mid) <= _ZERO:
-            hi, _f_hi = mid, f_mid
-        else:
-            lo, f_lo = mid, f_mid
+
+        # Propose Newton step; accept only if strictly inside (lo, hi) and shrinking sufficiently.
+        r_new: Decimal | None = None
+        if deriv != _ZERO:
+            candidate = CALC_CONTEXT.subtract(r, CALC_CONTEXT.divide(npv, deriv))
+            if lo < candidate < hi and abs(candidate - r) < CALC_CONTEXT.multiply(
+                _HALF, bracket_width
+            ):
+                r_new = candidate
+
+        if r_new is None:
+            r_new = CALC_CONTEXT.divide(CALC_CONTEXT.add(lo, hi), _TWO)
+
+        r = r_new
 
     return None, {"code": "XIRR_NON_CONVERGENT"}
 
@@ -268,7 +302,6 @@ def compute_twr(
     d_first = min(non_zero_flows.keys())
     boundary_dates = sorted(set(non_zero_flows.keys()) | {valuation_date})
 
-    # Validate every required boundary valuation date is present and complete/estimated.
     boundary_values: dict[date, Decimal] = {}
     for b_date in boundary_dates:
         if b_date == valuation_date:
@@ -287,7 +320,6 @@ def compute_twr(
             boundary_values[b_date] = pt.total_market_value
 
     if len(boundary_dates) == 1:
-        # Funded on valuation_date itself -> Day-0 TWR is 0.00000000.
         return _ZERO_RET, None
 
     twr_factor = _ONE
@@ -298,7 +330,6 @@ def compute_twr(
         v_curr = boundary_values[b_date]
         cf_curr = non_zero_flows.get(b_date, _ZERO)
         if v_prev == _ZERO:
-            # Portfolio was fully withdrawn; reset chain when re-funded.
             v_prev = v_curr
             prev_date = b_date
             continue
@@ -330,8 +361,13 @@ def compute_mwr_cumulative(
     valuation_date: date,
     total_market_value: Decimal | None,
     completeness_status: str,
+    xirr: Decimal | None,
 ) -> Decimal | None:
-    """Compute cumulative Modified Dietz money-weighted return."""
+    """Compute cumulative Money-Weighted Return consistent with XIRR.
+
+    For ``holding_days >= 1``: ``(1 + XIRR)^(holding_days / 365) - 1``.
+    For Day-0 (``holding_days == 0``): ``(total_market_value - net_cf) / net_cf`` if ``net_cf > 0``.
+    """
     if completeness_status == "INCOMPLETE" or total_market_value is None:
         return None
 
@@ -342,28 +378,29 @@ def compute_mwr_cumulative(
         return None
 
     d0 = min(non_zero.keys())
-    total_days = (valuation_date - d0).days
-    net_cf = sum(non_zero.values(), _ZERO)
-    gain = CALC_CONTEXT.subtract(total_market_value, net_cf)
-
-    if total_days == 0:
+    holding_days = (valuation_date - d0).days
+    if holding_days == 0:
+        net_cf = sum(non_zero.values(), _ZERO)
         if net_cf <= _ZERO:
             return None
+        gain = CALC_CONTEXT.subtract(total_market_value, net_cf)
         ret = CALC_CONTEXT.divide(gain, net_cf)
-        return quantize_return(ret, field_name="mwr_cumulative") if abs(ret) <= _MAX_RETURN_ABS else None
+        return (
+            quantize_return(ret, field_name="mwr_cumulative")
+            if abs(ret) <= _MAX_RETURN_ABS
+            else None
+        )
 
-    v_0 = non_zero.get(d0, _ZERO)
-    weighted_sub = _ZERO
-    for d, amt in non_zero.items():
-        if d > d0:
-            weight = CALC_CONTEXT.divide(Decimal((valuation_date - d).days), Decimal(total_days))
-            weighted_sub = CALC_CONTEXT.add(weighted_sub, CALC_CONTEXT.multiply(amt, weight))
-
-    denom = CALC_CONTEXT.add(v_0, weighted_sub)
-    if denom <= _ZERO:
+    if xirr is None:
         return None
-    ret = CALC_CONTEXT.divide(gain, denom)
-    return quantize_return(ret, field_name="mwr_cumulative") if abs(ret) <= _MAX_RETURN_ABS else None
+    base = CALC_CONTEXT.add(_ONE, xirr)
+    if base <= _ZERO:
+        return None
+    exponent = CALC_CONTEXT.divide(Decimal(holding_days), _DAYS_PER_YEAR)
+    mwr = CALC_CONTEXT.subtract(CALC_CONTEXT.power(base, exponent), _ONE)
+    if not mwr.is_finite() or abs(mwr) > _MAX_RETURN_ABS:
+        return None
+    return quantize_return(mwr, field_name="mwr_cumulative")
 
 
 def compute_return_metrics(
@@ -418,6 +455,7 @@ def compute_return_metrics(
         valuation_date=valuation_date,
         total_market_value=total_market_value,
         completeness_status=completeness_status,
+        xirr=xirr_val,
     )
 
     return ReturnMetricsResult(

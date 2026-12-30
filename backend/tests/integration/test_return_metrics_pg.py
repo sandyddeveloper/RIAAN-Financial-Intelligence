@@ -310,8 +310,21 @@ async def test_return_metrics_twr_cagr_xirr_mwr_boundary_and_incomplete_pg(
             assert v2.total_market_value == Decimal("198000.000000")
             assert v2.twr_cumulative == Decimal("0.32000000")
             assert v2.cagr is None
-            assert v2.xirr is not None and v2.xirr > Decimal("0.30")
-            assert v2.mwr_cumulative is not None and v2.mwr_cumulative > Decimal("0.30")
+            # Exact XIRR & compounded MWR for: -100,000 (2026-01-01), -55,000 (2026-06-30, t=180/365), +198,000 (2027-01-01, t=365/365).
+            assert v2.xirr is not None
+            assert v2.mwr_cumulative is not None
+            expected_mwr_v2 = (
+                (Decimal("1") + v2.xirr) ** (Decimal("365") / Decimal("365")) - Decimal("1")
+            ).quantize(Decimal("0.00000001"))
+            assert v2.mwr_cumulative == v2.xirr == expected_mwr_v2
+            # Verify exact NPV(v2.xirr) ~ 0
+            t180 = Decimal("180") / Decimal("365")
+            npv_v2 = (
+                Decimal("-100000")
+                + Decimal("-55000") / ((Decimal("1") + v2.xirr) ** t180)
+                + Decimal("198000") / (Decimal("1") + v2.xirr)
+            )
+            assert abs(npv_v2) < Decimal("0.01")
 
     # 4. Incomplete valuation (2027-02-01, no price within 7 days) -> all 4 return metrics MUST be None.
     async with factory() as session:
