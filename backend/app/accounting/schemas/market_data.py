@@ -82,3 +82,17 @@ class FxRateOutput(BaseModel):
     provider_code: str | None = None
     is_latest: bool
     fetched_at: datetime
+
+
+class PriceIngestResponse(BaseModel):
+    """Response for idempotent market price ingestion."""
+
+    price: PriceHistoryOutput
+    created: bool
+
+
+class FxRateIngestResponse(BaseModel):
+    """Response for idempotent FX rate ingestion."""
+
+    fx_rate: FxRateOutput
+    created: bool

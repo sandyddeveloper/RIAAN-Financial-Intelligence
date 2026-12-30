@@ -8,6 +8,7 @@ from app.accounting.api import (
     accounts,
     cash,
     corporate_actions,
+    market_data,
     portfolios,
     positions,
     reconciliation,
@@ -24,3 +25,4 @@ accounting_router.include_router(cash.router)
 accounting_router.include_router(valuations.router)
 accounting_router.include_router(reconciliation.router)
 accounting_router.include_router(corporate_actions.router)
+accounting_router.include_router(market_data.router)

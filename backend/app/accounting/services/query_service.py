@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.accounting.decimal_ctx import (
@@ -21,6 +22,7 @@ from app.accounting.repositories.containers import (
     PortfolioRepository,
 )
 from app.accounting.repositories.ledger import TransactionRepository
+from app.accounting.repositories.market_data import MarketDataRepository
 from app.accounting.repositories.projections import (
     CashBalanceRepository,
     PositionSnapshotRepository,
@@ -29,12 +31,15 @@ from app.accounting.repositories.reads import (
     IngestionReadRepository,
     ValuationReadRepository,
 )
+from app.accounting.schemas.market_data import FxRateOutput, PriceHistoryOutput
 from app.accounting.schemas.projections import (
     CashBalanceOutput,
     ExternalImportOutput,
     PortfolioValuationOutput,
     PositionSnapshotOutput,
     ReconciliationRecordOutput,
+    ValuationAttributionOutput,
+    ValuedHoldingOutput,
 )
 from app.accounting.schemas.transactions import (
     PostTransactionRequest,
@@ -46,11 +51,17 @@ from app.accounting.schemas.transactions import (
     TransactionPreviewOutput,
 )
 from app.accounting.services.commands import FeeInput, JournalLegInput, PostTransactionCommand
+from app.accounting.services.market_data_service import _to_fx_output, _to_price_output
 from app.accounting.services.validation import (
     derive_scoped_dedup_hash,
     validate_post_command,
 )
-from app.accounting.types import ReconciliationScope, validate_iso_currency
+from app.accounting.services.valuation_calc import PortfolioValuationResult, ValuedHolding
+from app.accounting.types import (
+    ReconciliationScope,
+    validate_fx_currency_code,
+    validate_iso_currency,
+)
 from app.core.exceptions import NotFoundError
 from app.db.models.accounting import (
     CashBalance,
@@ -60,6 +71,7 @@ from app.db.models.accounting import (
     TransactionEntry,
     TransactionFee,
 )
+from app.db.models.connections import DataProvider
 
 
 def _fmt_fiat(v) -> str:
@@ -233,8 +245,80 @@ def _to_valuation_output(v: PortfolioValuation) -> PortfolioValuationOutput:
         missing_price_count=v.missing_price_count,
         stale_price_count=v.stale_price_count,
         missing_fx_count=v.missing_fx_count,
+        stale_fx_count=v.stale_fx_count,
         warnings=list(v.warnings_json),
         computed_at=v.computed_at,
+    )
+
+
+def _to_valued_holding_output(h: ValuedHolding) -> ValuedHoldingOutput:
+    return ValuedHoldingOutput(
+        account_id=h.account_id,
+        instrument_id=h.instrument_id,
+        symbol=h.symbol,
+        asset_group=h.asset_group,
+        quantity=_fmt_qty(h.quantity),
+        native_currency=h.native_currency,
+        base_currency=h.base_currency,
+        market_price_native=(
+            _fmt_price(h.market_price_native) if h.market_price_native is not None else None
+        ),
+        price_source=h.price_source,
+        price_type=h.price_type,
+        price_date=h.price_date,
+        price_timestamp=h.price_timestamp,
+        is_adjusted=h.is_adjusted,
+        price_freshness=h.price_freshness,
+        fx_rate_used=_fmt_rate(h.fx_rate_used) if h.fx_rate_used is not None else None,
+        fx_rate_type=h.fx_rate_type,
+        fx_freshness=h.fx_freshness,
+        market_value_native=(
+            _fmt_fiat(h.market_value_native) if h.market_value_native is not None else None
+        ),
+        market_value_base=(
+            _fmt_fiat(h.market_value_base) if h.market_value_base is not None else None
+        ),
+        cost_basis_base=_fmt_fiat(h.cost_basis_base),
+        unrealized_pnl_base=(
+            _fmt_fiat(h.unrealized_pnl_base) if h.unrealized_pnl_base is not None else None
+        ),
+        realized_pnl_cum_base=_fmt_fiat(h.realized_pnl_cum_base),
+        valuation_status=h.valuation_status,
+        warnings=[dict(w) for w in h.warnings],
+    )
+
+
+def to_valuation_attribution_output(
+    result: PortfolioValuationResult, *, persisted: bool
+) -> ValuationAttributionOutput:
+    return ValuationAttributionOutput(
+        valuation_date=result.valuation_date,
+        base_currency=result.base_currency,
+        total_market_value=(
+            _fmt_fiat(result.total_market_value)
+            if result.total_market_value is not None
+            else None
+        ),
+        valued_market_value=_fmt_fiat(result.valued_market_value),
+        cash_value=_fmt_fiat(result.cash_value),
+        total_invested_net=_fmt_fiat(result.total_invested_net),
+        total_cost_basis=_fmt_fiat(result.total_cost_basis),
+        unrealized_pnl=(
+            _fmt_fiat(result.unrealized_pnl) if result.unrealized_pnl is not None else None
+        ),
+        realized_pnl_cum=_fmt_fiat(result.realized_pnl_cum),
+        dividends_cum=_fmt_fiat(result.dividends_cum),
+        fees_cum=_fmt_fiat(result.fees_cum),
+        taxes_cum=_fmt_fiat(result.taxes_cum),
+        completeness_status=result.completeness_status,
+        missing_price_count=result.missing_price_count,
+        stale_price_count=result.stale_price_count,
+        missing_fx_count=result.missing_fx_count,
+        stale_fx_count=result.stale_fx_count,
+        allocation=dict(result.allocation_json),
+        warnings=[dict(w) for w in result.warnings_json],
+        holdings=[_to_valued_holding_output(h) for h in result.holdings],
+        persisted=persisted,
     )
 
 
@@ -647,3 +731,90 @@ class ProjectionQueryService:
             )
             for r in rows
         ], total
+
+
+class MarketDataQueryService:
+    """Read-only queries for ingested market prices and directional FX rates."""
+
+    def __init__(self, db: AsyncSession) -> None:
+        self._db = db
+        self._repo = MarketDataRepository(db)
+        self._inst_repo = InstrumentRepository(db)
+
+    async def _provider_codes_by_id(self, provider_ids: set[UUID]) -> dict[UUID, str]:
+        if not provider_ids:
+            return {}
+        stmt = select(DataProvider.id, DataProvider.code).where(
+            DataProvider.id.in_(provider_ids)
+        )
+        return {pid: code for pid, code in (await self._db.execute(stmt)).all()}
+
+    async def get_latest_price(
+        self, *, instrument_id: UUID, is_adjusted: bool = False
+    ) -> PriceHistoryOutput | None:
+        inst = await self._inst_repo.get_by_id(instrument_id=instrument_id)
+        if inst is None:
+            raise NotFoundError(f"FinancialInstrument {instrument_id} not found.")
+        row = await self._repo.get_latest_price(
+            instrument_id=instrument_id, is_adjusted=is_adjusted
+        )
+        if row is None:
+            return None
+        codes = await self._provider_codes_by_id({row.provider_id})
+        return _to_price_output(row, provider_code=codes.get(row.provider_id))
+
+    async def list_price_history(
+        self,
+        *,
+        instrument_id: UUID,
+        is_adjusted: bool = False,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        limit: int = 100,
+    ) -> list[PriceHistoryOutput]:
+        inst = await self._inst_repo.get_by_id(instrument_id=instrument_id)
+        if inst is None:
+            raise NotFoundError(f"FinancialInstrument {instrument_id} not found.")
+        rows = await self._repo.list_price_history(
+            instrument_id=instrument_id,
+            is_adjusted=is_adjusted,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+        )
+        codes = await self._provider_codes_by_id({r.provider_id for r in rows})
+        return [_to_price_output(r, provider_code=codes.get(r.provider_id)) for r in rows]
+
+    async def get_latest_fx_rate(
+        self, *, base_currency: str, quote_currency: str
+    ) -> FxRateOutput | None:
+        base_ccy = validate_fx_currency_code(base_currency, field_name="base_currency")
+        quote_ccy = validate_fx_currency_code(quote_currency, field_name="quote_currency")
+        row = await self._repo.get_latest_fx_rate(
+            base_currency=base_ccy, quote_currency=quote_ccy
+        )
+        if row is None:
+            return None
+        codes = await self._provider_codes_by_id({row.provider_id})
+        return _to_fx_output(row, provider_code=codes.get(row.provider_id))
+
+    async def list_fx_rates(
+        self,
+        *,
+        base_currency: str,
+        quote_currency: str,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        limit: int = 100,
+    ) -> list[FxRateOutput]:
+        base_ccy = validate_fx_currency_code(base_currency, field_name="base_currency")
+        quote_ccy = validate_fx_currency_code(quote_currency, field_name="quote_currency")
+        rows = await self._repo.list_fx_rates(
+            base_currency=base_ccy,
+            quote_currency=quote_ccy,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+        )
+        codes = await self._provider_codes_by_id({r.provider_id for r in rows})
+        return [_to_fx_output(r, provider_code=codes.get(r.provider_id)) for r in rows]

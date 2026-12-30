@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.accounting.schemas.projections import PortfolioValuationOutput
-from app.accounting.services.query_service import ProjectionQueryService
-from app.api.deps import AuthenticatedContext, get_auth_context
+from app.accounting.schemas.projections import (
+    ComputeValuationRequest,
+    PortfolioValuationOutput,
+    PreviewValuationRequest,
+    ValuationAttributionOutput,
+)
+from app.accounting.services.query_service import (
+    ProjectionQueryService,
+    to_valuation_attribution_output,
+)
+from app.accounting.services.valuation_service import PortfolioValuationService
+from app.api.deps import AuthenticatedContext, get_auth_context, require_owner
 from app.core.responses import ApiResponse, PaginationMeta, ok
 from app.db.session import get_db_session
 
@@ -40,3 +51,56 @@ async def get_latest_valuation(
         user_id=ctx.user.id, portfolio_id=portfolio_id
     )
     return ok(out)
+
+
+@router.post("/compute", response_model=ApiResponse[ValuationAttributionOutput])
+async def compute_valuation(
+    portfolio_id: UUID,
+    payload: ComputeValuationRequest,
+    ctx: AuthenticatedContext = Depends(require_owner),
+    db: AsyncSession = Depends(get_db_session, scope="function"),
+) -> ApiResponse[ValuationAttributionOutput]:
+    result = await PortfolioValuationService(db).compute_valuation(
+        user_id=ctx.user.id,
+        portfolio_id=portfolio_id,
+        valuation_date=payload.valuation_date,
+        as_of_ts=payload.as_of_ts,
+        valuation_mode=payload.valuation_mode,
+    )
+    return ok(to_valuation_attribution_output(result, persisted=True))
+
+
+@router.post("/preview", response_model=ApiResponse[ValuationAttributionOutput])
+async def preview_valuation(
+    portfolio_id: UUID,
+    payload: PreviewValuationRequest,
+    ctx: AuthenticatedContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db_session, scope="function"),
+) -> ApiResponse[ValuationAttributionOutput]:
+    eff_date = payload.valuation_date or datetime.now(timezone.utc).date()
+    result = await PortfolioValuationService(db).preview_holdings_valuation(
+        user_id=ctx.user.id,
+        portfolio_id=portfolio_id,
+        valuation_date=eff_date,
+        as_of_ts=payload.as_of_ts,
+        valuation_mode=payload.valuation_mode,
+    )
+    return ok(to_valuation_attribution_output(result, persisted=False))
+
+
+@router.get("/holdings", response_model=ApiResponse[ValuationAttributionOutput])
+async def get_holdings_valuation(
+    portfolio_id: UUID,
+    valuation_date: date | None = Query(default=None),
+    valuation_mode: Literal["daily_snapshot", "live"] = Query(default="live"),
+    ctx: AuthenticatedContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db_session, scope="function"),
+) -> ApiResponse[ValuationAttributionOutput]:
+    eff_date = valuation_date or datetime.now(timezone.utc).date()
+    result = await PortfolioValuationService(db).preview_holdings_valuation(
+        user_id=ctx.user.id,
+        portfolio_id=portfolio_id,
+        valuation_date=eff_date,
+        valuation_mode=valuation_mode,
+    )
+    return ok(to_valuation_attribution_output(result, persisted=False))
