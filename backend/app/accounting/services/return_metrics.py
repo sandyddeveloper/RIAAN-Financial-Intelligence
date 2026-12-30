@@ -161,21 +161,71 @@ def compute_xirr(
     tol = max(_XIRR_TOL, CALC_CONTEXT.multiply(max_cf, Decimal("1e-12")))
 
     # 1. Establish sign-changing bracket(s) across [-0.9999, 100.0] first.
+    # For non-conventional cash flows (>1 sign change), also split any grid interval
+    # where dNPV/dr changes sign (Rolle's theorem) so two roots inside one interval
+    # (e.g. 11% and 19% inside [10%, 20%]) cannot hide behind same-sign endpoints.
+    sign_changes = sum(
+        1
+        for i in range(len(investor_flows) - 1)
+        if (investor_flows[i][1] > _ZERO) != (investor_flows[i + 1][1] > _ZERO)
+    )
+    probe_points: list[Decimal] = list(_XIRR_BRACKET_GRID)
+    if sign_changes > 1:
+        extra_pts = [Decimal(k) / Decimal("100") for k in range(-95, 200, 5)]
+        probe_points = sorted(set(probe_points) | set(extra_pts))
+
+    eval_points: list[tuple[Decimal, Decimal | None, Decimal | None]] = []
+    for x in probe_points:
+        res = _npv_and_deriv(scaled_flows, x)
+        if res is None:
+            eval_points.append((x, None, None))
+        else:
+            eval_points.append((x, res[0], res[1]))
+
+    # If non-conventional, bisect any interval where derivative changes sign and insert turning point.
+    if sign_changes > 1:
+        turning_points: list[tuple[Decimal, Decimal | None, Decimal | None]] = []
+        for i in range(len(eval_points) - 1):
+            x_lo, _f_lo, d_lo = eval_points[i]
+            x_hi, _f_hi, d_hi = eval_points[i + 1]
+            if d_lo is not None and d_hi is not None and (d_lo * d_hi) < _ZERO:
+                a, b, da = x_lo, x_hi, d_lo
+                for _ in range(45):
+                    mid = CALC_CONTEXT.divide(CALC_CONTEXT.add(a, b), _TWO)
+                    m_res = _npv_and_deriv(scaled_flows, mid)
+                    if m_res is None:
+                        break
+                    _, dm = m_res
+                    if abs(dm) <= _XIRR_TOL or abs(b - a) <= Decimal("1e-12"):
+                        turning_points.append((mid, m_res[0], dm))
+                        break
+                    if (da * dm) <= _ZERO:
+                        b = mid
+                    else:
+                        a, da = mid, dm
+                else:
+                    mid = CALC_CONTEXT.divide(CALC_CONTEXT.add(a, b), _TWO)
+                    m_res = _npv_and_deriv(scaled_flows, mid)
+                    if m_res is not None:
+                        turning_points.append((mid, m_res[0], m_res[1]))
+        if turning_points:
+            by_x = {pt[0]: pt for pt in eval_points}
+            for pt in turning_points:
+                by_x[pt[0]] = pt
+            eval_points = [by_x[k] for k in sorted(by_x.keys())]
+
     exact_hits: list[Decimal] = []
     brackets: list[tuple[Decimal, Decimal, Decimal, Decimal]] = []
 
-    grid_vals: list[tuple[Decimal, Decimal | None]] = [
-        (x, _npv_only(scaled_flows, x)) for x in _XIRR_BRACKET_GRID
-    ]
-    for i in range(len(grid_vals) - 1):
-        x_lo, f_lo = grid_vals[i]
-        x_hi, f_hi = grid_vals[i + 1]
+    for i in range(len(eval_points) - 1):
+        x_lo, f_lo, _ = eval_points[i]
+        x_hi, f_hi, _ = eval_points[i + 1]
         if f_lo is not None and abs(f_lo) <= tol:
             exact_hits.append(x_lo)
         if f_lo is not None and f_hi is not None and (f_lo * f_hi) < _ZERO:
             brackets.append((x_lo, x_hi, f_lo, f_hi))
 
-    last_x, last_f = grid_vals[-1]
+    last_x, last_f, _ = eval_points[-1]
     if last_f is not None and abs(last_f) <= tol:
         exact_hits.append(last_x)
 

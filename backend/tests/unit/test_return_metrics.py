@@ -112,6 +112,21 @@ def test_xirr_edge_cases_return_none_safely() -> None:
     assert r_mult is None
     assert w_mult is not None and w_mult["code"] == "XIRR_MULTIPLE_ROOTS"
 
+    # Multiple roots strictly inside the SAME grid interval [10%, 20%]:
+    # -1000 @ t=0, +2300 @ t=1yr, -1320.90 @ t=2yr -> roots 11% and 19% (same NPV sign at 10% and 20%).
+    r_inner, w_inner = compute_xirr(
+        daily_portfolio_flows={
+            date(2024, 1, 2): Decimal("1000"),
+            date(2025, 1, 1): Decimal("-2300"),
+            date(2026, 1, 1): Decimal("1320.90"),
+        },
+        valuation_date=date(2026, 1, 1),
+        total_market_value=Decimal("0"),
+        completeness_status="COMPLETE",
+    )
+    assert r_inner is None
+    assert w_inner is not None and w_inner["code"] == "XIRR_MULTIPLE_ROOTS"
+
 
 def test_cagr_single_initial_investment_rule() -> None:
     # 2-year 1.44x -> CAGR = 0.20000000
