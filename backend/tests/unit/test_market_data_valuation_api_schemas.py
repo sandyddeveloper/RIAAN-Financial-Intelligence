@@ -34,6 +34,12 @@ def test_valuation_request_schemas_reject_extra_fields_and_naive_timestamps() ->
         )
 
     with pytest.raises(ValidationError):
+        ComputeValuationRequest(
+            valuation_date=date(2026, 12, 24),
+            valuation_mode="live",  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ValidationError):
         PreviewValuationRequest(
             valuation_date=date(2026, 12, 24),
             unexpected_field="nope",  # type: ignore[call-arg]

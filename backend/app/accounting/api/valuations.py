@@ -65,7 +65,7 @@ async def compute_valuation(
         portfolio_id=portfolio_id,
         valuation_date=payload.valuation_date,
         as_of_ts=payload.as_of_ts,
-        valuation_mode=payload.valuation_mode,
+        valuation_mode="daily_snapshot",
     )
     return ok(to_valuation_attribution_output(result, persisted=True))
 

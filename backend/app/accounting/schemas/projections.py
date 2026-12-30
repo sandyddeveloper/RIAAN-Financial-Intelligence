@@ -94,7 +94,7 @@ class ComputeValuationRequest(StrictRequestModel):
 
     valuation_date: date
     as_of_ts: datetime | None = None
-    valuation_mode: Literal["daily_snapshot", "live"] = "daily_snapshot"
+    valuation_mode: Literal["daily_snapshot"] = "daily_snapshot"
 
     @field_validator("as_of_ts")
     @classmethod

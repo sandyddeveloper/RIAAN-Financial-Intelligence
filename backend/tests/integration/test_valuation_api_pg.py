@@ -519,7 +519,19 @@ async def test_market_data_and_valuation_api_end_to_end_and_security(
             assert latest_before.status_code == 200
             assert latest_before.json()["data"] is None
 
-            # 5. Compute valuation (persists snapshot) + read latest & list & holdings.
+            # 5. Compute valuation rejects 'live' mode (persisted snapshots must be daily_snapshot),
+            # then persists daily_snapshot cleanly.
+            bad_comp = await client.post(
+                f"{_PREFIX}/portfolios/{portfolio_id}/valuations/compute",
+                headers=owner_hdr,
+                json={
+                    "valuation_date": "2026-12-24",
+                    "as_of_ts": "2026-12-24T22:00:00Z",
+                    "valuation_mode": "live",
+                },
+            )
+            assert bad_comp.status_code == 422
+
             comp = await client.post(
                 f"{_PREFIX}/portfolios/{portfolio_id}/valuations/compute",
                 headers=owner_hdr,
