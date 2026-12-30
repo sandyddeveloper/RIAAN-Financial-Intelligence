@@ -127,6 +127,35 @@ def test_xirr_edge_cases_return_none_safely() -> None:
     assert r_inner is None
     assert w_inner is not None and w_inner["code"] == "XIRR_MULTIPLE_ROOTS"
 
+    # Tightly clustered roots (11.00% and 11.01%: -1000, +2220.10, -1232.211)
+    r_clust, w_clust = compute_xirr(
+        daily_portfolio_flows={
+            date(2024, 1, 2): Decimal("1000"),
+            date(2025, 1, 1): Decimal("-2220.10"),
+            date(2026, 1, 1): Decimal("1232.211"),
+        },
+        valuation_date=date(2026, 1, 1),
+        total_market_value=Decimal("0"),
+        completeness_status="COMPLETE",
+    )
+    assert r_clust is None
+    assert w_clust is not None and w_clust["code"] == "XIRR_MULTIPLE_ROOTS"
+
+    # Four alternating cash flows with roots at 10%, 20%, and 300% (above 195%)
+    r_four, w_four = compute_xirr(
+        daily_portfolio_flows={
+            date(2023, 1, 2): Decimal("1000"),
+            date(2024, 1, 2): Decimal("-6300"),
+            date(2025, 1, 1): Decimal("10520"),
+            date(2026, 1, 1): Decimal("-5280"),
+        },
+        valuation_date=date(2026, 1, 1),
+        total_market_value=Decimal("0"),
+        completeness_status="COMPLETE",
+    )
+    assert r_four is None
+    assert w_four is not None and w_four["code"] == "XIRR_MULTIPLE_ROOTS"
+
 
 def test_cagr_single_initial_investment_rule() -> None:
     # 2-year 1.44x -> CAGR = 0.20000000

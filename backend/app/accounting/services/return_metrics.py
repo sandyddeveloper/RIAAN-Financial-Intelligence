@@ -25,27 +25,10 @@ _DAYS_PER_YEAR = Decimal("365")
 _ZERO_RET = Decimal("0.00000000")
 
 _XIRR_TOL = Decimal("1e-10")
-_XIRR_BRACKET_GRID: tuple[Decimal, ...] = (
-    Decimal("-0.9999"),
-    Decimal("-0.99"),
-    Decimal("-0.9"),
-    Decimal("-0.75"),
-    Decimal("-0.5"),
-    Decimal("-0.25"),
-    Decimal("-0.1"),
-    Decimal("0"),
-    Decimal("0.05"),
-    Decimal("0.1"),
-    Decimal("0.2"),
-    Decimal("0.5"),
-    Decimal("1"),
-    Decimal("2"),
-    Decimal("5"),
-    Decimal("10"),
-    Decimal("25"),
-    Decimal("50"),
-    Decimal("100"),
-)
+_XIRR_MIN = Decimal("-0.9999")
+_XIRR_MAX = Decimal("100.0")
+_U_MIN = CALC_CONTEXT.divide(_ONE, CALC_CONTEXT.add(_ONE, _XIRR_MAX))  # 1 / 101
+_U_MAX = CALC_CONTEXT.divide(_ONE, CALC_CONTEXT.add(_ONE, _XIRR_MIN))  # 10000
 _MAX_RETURN_ABS = Decimal("999999")  # Fits NUMERIC(14, 8) safely.
 
 
@@ -105,6 +88,117 @@ def _npv_only(flows: list[tuple[Decimal, Decimal]], rate: Decimal) -> Decimal | 
     return res[0] if res is not None else None
 
 
+def _eval_u_enclosure(
+    pos_terms: list[tuple[Decimal, Decimal]],
+    neg_terms: list[tuple[Decimal, Decimal]],
+    u_lo: Decimal,
+    u_hi: Decimal,
+) -> tuple[Decimal, Decimal] | None:
+    """Return guaranteed [min, max] enclosure of sum(pos*u^t) - sum(neg*u^t) on [u_lo, u_hi]."""
+    try:
+        p_lo = _ZERO
+        p_hi = _ZERO
+        for t_years, coeff in pos_terms:
+            if t_years == _ZERO:
+                p_lo = CALC_CONTEXT.add(p_lo, coeff)
+                p_hi = CALC_CONTEXT.add(p_hi, coeff)
+            else:
+                p_lo = CALC_CONTEXT.add(p_lo, CALC_CONTEXT.multiply(coeff, CALC_CONTEXT.power(u_lo, t_years)))
+                p_hi = CALC_CONTEXT.add(p_hi, CALC_CONTEXT.multiply(coeff, CALC_CONTEXT.power(u_hi, t_years)))
+        n_lo = _ZERO
+        n_hi = _ZERO
+        for t_years, coeff in neg_terms:
+            if t_years == _ZERO:
+                n_lo = CALC_CONTEXT.add(n_lo, coeff)
+                n_hi = CALC_CONTEXT.add(n_hi, coeff)
+            else:
+                n_lo = CALC_CONTEXT.add(n_lo, CALC_CONTEXT.multiply(coeff, CALC_CONTEXT.power(u_lo, t_years)))
+                n_hi = CALC_CONTEXT.add(n_hi, CALC_CONTEXT.multiply(coeff, CALC_CONTEXT.power(u_hi, t_years)))
+        return CALC_CONTEXT.subtract(p_lo, n_hi), CALC_CONTEXT.subtract(p_hi, n_lo)
+    except (InvalidOperation, ZeroDivisionError):
+        return None
+
+
+def _isolate_xirr_brackets(
+    scaled_flows: list[tuple[Decimal, Decimal]],
+    *,
+    sign_changes: int,
+    tol: Decimal,
+) -> tuple[list[tuple[Decimal, Decimal, Decimal, Decimal]], dict[str, Any] | None]:
+    """Isolate all roots in [-0.9999, 100.0] using exact interval enclosure on u = 1/(1+r).
+
+    For conventional cash flows (``sign_changes <= 1``), Descartes' Rule of Signs guarantees
+    at most one real root in ``(-1, +inf)``. For non-conventional flows (``sign_changes > 1``),
+    recursive interval branch-and-bound on ``f(u)`` and ``u * f'(u)`` isolates every monotonic
+    root-bearing sub-interval without finite-grid blind spots.
+    """
+    if sign_changes <= 1:
+        f_lo = _npv_only(scaled_flows, _XIRR_MIN)
+        f_hi = _npv_only(scaled_flows, _XIRR_MAX)
+        if f_lo is not None and abs(f_lo) <= tol:
+            return [(_XIRR_MIN, _XIRR_MIN, f_lo, f_lo)], None
+        if f_hi is not None and abs(f_hi) <= tol:
+            return [(_XIRR_MAX, _XIRR_MAX, f_hi, f_hi)], None
+        if f_lo is not None and f_hi is not None and (f_lo * f_hi) < _ZERO:
+            return [(_XIRR_MIN, _XIRR_MAX, f_lo, f_hi)], None
+        return [], {"code": "XIRR_NON_CONVERGENT"}
+
+    # Split f(u) = sum(cf * u^t) and g1(u) = u * f'(u) = sum(cf * t * u^t) into positive/negative terms.
+    f_pos = [(t, cf) for t, cf in scaled_flows if cf > _ZERO]
+    f_neg = [(t, -cf) for t, cf in scaled_flows if cf < _ZERO]
+    d_pos = [(t, CALC_CONTEXT.multiply(cf, t)) for t, cf in scaled_flows if cf > _ZERO and t > _ZERO]
+    d_neg = [(t, CALC_CONTEXT.multiply(-cf, t)) for t, cf in scaled_flows if cf < _ZERO and t > _ZERO]
+
+    isolated_r_brackets: list[tuple[Decimal, Decimal, Decimal, Decimal]] = []
+    stack: list[tuple[Decimal, Decimal]] = [(_U_MIN, _U_MAX)]
+    max_iters = 600
+    iters = 0
+
+    while stack:
+        iters += 1
+        if iters > max_iters:
+            return [], {"code": "XIRR_MULTIPLE_ROOTS"}
+        u_lo, u_hi = stack.pop()
+
+        f_enc = _eval_u_enclosure(f_pos, f_neg, u_lo, u_hi)
+        if f_enc is None:
+            return [], {"code": "XIRR_MULTIPLE_ROOTS"}
+        if f_enc[0] > tol or f_enc[1] < -tol:
+            continue  # Mathematically guaranteed 0 roots in [u_lo, u_hi].
+
+        d_enc = _eval_u_enclosure(d_pos, d_neg, u_lo, u_hi)
+        if d_enc is not None and (d_enc[0] > _ZERO or d_enc[1] < _ZERO):
+            # Mathematically guaranteed strictly monotonic -> at most 1 root in [u_lo, u_hi].
+            r_lo = CALC_CONTEXT.subtract(CALC_CONTEXT.divide(_ONE, u_hi), _ONE)
+            r_hi = CALC_CONTEXT.subtract(CALC_CONTEXT.divide(_ONE, u_lo), _ONE)
+            f_r_lo = _npv_only(scaled_flows, r_lo)
+            f_r_hi = _npv_only(scaled_flows, r_hi)
+            if f_r_lo is not None and abs(f_r_lo) <= tol:
+                isolated_r_brackets.append((r_lo, r_lo, f_r_lo, f_r_lo))
+            elif f_r_hi is not None and abs(f_r_hi) <= tol:
+                isolated_r_brackets.append((r_hi, r_hi, f_r_hi, f_r_hi))
+            elif f_r_lo is not None and f_r_hi is not None and (f_r_lo * f_r_hi) < _ZERO:
+                isolated_r_brackets.append((r_lo, r_hi, f_r_lo, f_r_hi))
+            if len(isolated_r_brackets) > 1:
+                return [], {"code": "XIRR_MULTIPLE_ROOTS"}
+            continue
+
+        # Not yet pruned or certified monotonic: subdivide.
+        if CALC_CONTEXT.subtract(u_hi, u_lo) <= CALC_CONTEXT.multiply(
+            Decimal("1e-12"), max(_ONE, u_lo)
+        ):
+            return [], {"code": "XIRR_MULTIPLE_ROOTS"}
+        u_mid = CALC_CONTEXT.divide(CALC_CONTEXT.add(u_lo, u_hi), _TWO)
+        stack.append((u_mid, u_hi))
+        stack.append((u_lo, u_mid))
+
+    if not isolated_r_brackets:
+        return [], {"code": "XIRR_NON_CONVERGENT"}
+    if len(isolated_r_brackets) > 1:
+        return [], {"code": "XIRR_MULTIPLE_ROOTS"}
+    return isolated_r_brackets, None
+
+
 def compute_xirr(
     *,
     daily_portfolio_flows: dict[date, Decimal],
@@ -120,9 +214,9 @@ def compute_xirr(
     - Terminal ``total_market_value`` on ``valuation_date`` -> positive cash flow
 
     Root-selection policy:
-    - Scans ``[-0.9999, 100.0]`` to establish sign-changing brackets before iterating.
-    - If multiple roots are detected across the domain, returns ``None`` with
-      ``XIRR_MULTIPLE_ROOTS`` (per ``COST_BASIS_AND_PNL.md`` §6.1).
+    - Uses exact interval-arithmetic root isolation on ``[-0.9999, 100.0]``.
+    - If multiple roots are detected (or uniqueness cannot be certified), returns
+      ``None`` with ``XIRR_MULTIPLE_ROOTS`` (per ``COST_BASIS_AND_PNL.md`` §6.1).
     """
     if completeness_status == "INCOMPLETE" or total_market_value is None:
         return None, None
@@ -160,89 +254,24 @@ def compute_xirr(
     max_cf = max(abs(amt) for _, amt in scaled_flows)
     tol = max(_XIRR_TOL, CALC_CONTEXT.multiply(max_cf, Decimal("1e-12")))
 
-    # 1. Establish sign-changing bracket(s) across [-0.9999, 100.0] first.
-    # For non-conventional cash flows (>1 sign change), also split any grid interval
-    # where dNPV/dr changes sign (Rolle's theorem) so two roots inside one interval
-    # (e.g. 11% and 19% inside [10%, 20%]) cannot hide behind same-sign endpoints.
     sign_changes = sum(
         1
         for i in range(len(investor_flows) - 1)
         if (investor_flows[i][1] > _ZERO) != (investor_flows[i + 1][1] > _ZERO)
     )
-    probe_points: list[Decimal] = list(_XIRR_BRACKET_GRID)
-    if sign_changes > 1:
-        extra_pts = [Decimal(k) / Decimal("100") for k in range(-95, 200, 5)]
-        probe_points = sorted(set(probe_points) | set(extra_pts))
-
-    eval_points: list[tuple[Decimal, Decimal | None, Decimal | None]] = []
-    for x in probe_points:
-        res = _npv_and_deriv(scaled_flows, x)
-        if res is None:
-            eval_points.append((x, None, None))
-        else:
-            eval_points.append((x, res[0], res[1]))
-
-    # If non-conventional, bisect any interval where derivative changes sign and insert turning point.
-    if sign_changes > 1:
-        turning_points: list[tuple[Decimal, Decimal | None, Decimal | None]] = []
-        for i in range(len(eval_points) - 1):
-            x_lo, _f_lo, d_lo = eval_points[i]
-            x_hi, _f_hi, d_hi = eval_points[i + 1]
-            if d_lo is not None and d_hi is not None and (d_lo * d_hi) < _ZERO:
-                a, b, da = x_lo, x_hi, d_lo
-                for _ in range(45):
-                    mid = CALC_CONTEXT.divide(CALC_CONTEXT.add(a, b), _TWO)
-                    m_res = _npv_and_deriv(scaled_flows, mid)
-                    if m_res is None:
-                        break
-                    _, dm = m_res
-                    if abs(dm) <= _XIRR_TOL or abs(b - a) <= Decimal("1e-12"):
-                        turning_points.append((mid, m_res[0], dm))
-                        break
-                    if (da * dm) <= _ZERO:
-                        b = mid
-                    else:
-                        a, da = mid, dm
-                else:
-                    mid = CALC_CONTEXT.divide(CALC_CONTEXT.add(a, b), _TWO)
-                    m_res = _npv_and_deriv(scaled_flows, mid)
-                    if m_res is not None:
-                        turning_points.append((mid, m_res[0], m_res[1]))
-        if turning_points:
-            by_x = {pt[0]: pt for pt in eval_points}
-            for pt in turning_points:
-                by_x[pt[0]] = pt
-            eval_points = [by_x[k] for k in sorted(by_x.keys())]
-
-    exact_hits: list[Decimal] = []
-    brackets: list[tuple[Decimal, Decimal, Decimal, Decimal]] = []
-
-    for i in range(len(eval_points) - 1):
-        x_lo, f_lo, _ = eval_points[i]
-        x_hi, f_hi, _ = eval_points[i + 1]
-        if f_lo is not None and abs(f_lo) <= tol:
-            exact_hits.append(x_lo)
-        if f_lo is not None and f_hi is not None and (f_lo * f_hi) < _ZERO:
-            brackets.append((x_lo, x_hi, f_lo, f_hi))
-
-    last_x, last_f, _ = eval_points[-1]
-    if last_f is not None and abs(last_f) <= tol:
-        exact_hits.append(last_x)
-
-    if len(brackets) + len(exact_hits) > 1:
-        return None, {"code": "XIRR_MULTIPLE_ROOTS"}
-
-    if len(exact_hits) == 1 and not brackets:
-        hit = exact_hits[0]
-        if abs(hit) <= _MAX_RETURN_ABS:
-            return quantize_return(hit, field_name="xirr"), None
-        return None, {"code": "XIRR_OUT_OF_RANGE"}
-
-    if not brackets:
-        return None, {"code": "XIRR_NON_CONVERGENT"}
+    brackets, iso_warn = _isolate_xirr_brackets(
+        scaled_flows, sign_changes=sign_changes, tol=tol
+    )
+    if iso_warn is not None:
+        return None, iso_warn
 
     # 2. Bracketed Newton-Raphson (rtsafe) strictly inside [lo, hi] with bisection fallback.
     lo, hi, f_lo, _f_hi = brackets[0]
+    if lo == hi:
+        if abs(lo) <= _MAX_RETURN_ABS:
+            return quantize_return(lo, field_name="xirr"), None
+        return None, {"code": "XIRR_OUT_OF_RANGE"}
+
     r = CALC_CONTEXT.divide(CALC_CONTEXT.add(lo, hi), _TWO)
 
     for _ in range(100):
