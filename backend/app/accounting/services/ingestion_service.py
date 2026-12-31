@@ -266,17 +266,15 @@ class ImportFoundationService:
         existing = await self._repo.get_import_by_sha256(
             user_id=user_id, file_sha256=file_sha256
         )
+        retry_failed_row: ExternalImport | None = None
         if existing is not None:
-            if (
-                existing.portfolio_id == portfolio.id
-                and existing.account_id == account_id
-                and existing.status != "FAILED"
-            ):
-                return _to_stage_output(existing, idempotent_replay=True)
             if existing.portfolio_id != portfolio.id or existing.account_id != account_id:
                 raise ConflictError(
                     "A file with this SHA-256 already exists in another portfolio or account scope."
                 )
+            if existing.status != "FAILED":
+                return _to_stage_output(existing, idempotent_replay=True)
+            retry_failed_row = existing
 
         # Validate file guards (filename, MIME, magic bytes, macros, formulas).
         try:
@@ -287,44 +285,60 @@ class ImportFoundationService:
                 data=raw_bytes,
             )
         except InvalidFinancialValueError as exc:
-            await self._persist_failed_import_audit(
-                user_id=user_id,
-                portfolio_id=portfolio.id,
-                account_id=account_id,
-                source_type=source_type,
-                original_filename=original_filename,
-                file_sha256=file_sha256,
-                file_size_bytes=len(raw_bytes),
-                mime_type=mime_type,
-                statement_from=statement_from,
-                statement_to=statement_to,
-                error_summary=str(exc),
-            )
+            if retry_failed_row is None:
+                await self._persist_failed_import_audit(
+                    user_id=user_id,
+                    portfolio_id=portfolio.id,
+                    account_id=account_id,
+                    source_type=source_type,
+                    original_filename=original_filename,
+                    file_sha256=file_sha256,
+                    file_size_bytes=len(raw_bytes),
+                    mime_type=mime_type,
+                    statement_from=statement_from,
+                    statement_to=statement_to,
+                    error_summary=str(exc),
+                )
             raise
 
         rel_path, encrypted_vault_token = self._vault.write_encrypted(
             user_id=user_id, plaintext_bytes=raw_bytes, cipher=self._cipher
         )
         try:
-            row = ExternalImport(
-                user_id=user_id,
-                portfolio_id=portfolio.id,
-                account_id=account_id,
-                source_type=source_type,
-                original_filename=clean_name,
-                file_sha256=file_sha256,
-                file_size_bytes=len(raw_bytes),
-                mime_type=norm_mime,
-                vault_path_encrypted=encrypted_vault_token,
-                statement_from=statement_from,
-                statement_to=statement_to,
-                parser_version=_PARSER_VERSION,
-                status="UPLOADED",
-            )
-            saved = await self._repo.add_import(row)
+            if retry_failed_row is not None:
+                retry_failed_row.source_type = source_type
+                retry_failed_row.original_filename = clean_name
+                retry_failed_row.mime_type = norm_mime
+                retry_failed_row.vault_path_encrypted = encrypted_vault_token
+                retry_failed_row.statement_from = statement_from
+                retry_failed_row.statement_to = statement_to
+                retry_failed_row.parser_version = _PARSER_VERSION
+                retry_failed_row.status = "UPLOADED"
+                retry_failed_row.error_summary = None
+                saved = retry_failed_row
+                event_type = "import_retried_and_staged"
+            else:
+                row = ExternalImport(
+                    user_id=user_id,
+                    portfolio_id=portfolio.id,
+                    account_id=account_id,
+                    source_type=source_type,
+                    original_filename=clean_name,
+                    file_sha256=file_sha256,
+                    file_size_bytes=len(raw_bytes),
+                    mime_type=norm_mime,
+                    vault_path_encrypted=encrypted_vault_token,
+                    statement_from=statement_from,
+                    statement_to=statement_to,
+                    parser_version=_PARSER_VERSION,
+                    status="UPLOADED",
+                )
+                saved = await self._repo.add_import(row)
+                event_type = "import_staged"
+
             await append_audit_event(
                 self._db,
-                event_type="import_staged",
+                event_type=event_type,
                 actor_type="user",
                 actor_id=user_id,
                 resource_type="external_import",

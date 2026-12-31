@@ -364,6 +364,29 @@ async def test_stage1_providers_vault_raw_upload_guards_and_failed_audit_pg(
             assert clean_after.status_code == 200
             assert len(list((vault_dir / str(owner_id)).glob("*.enc"))) == 3
 
+            # 11. Failed-import retry: valid bytes initially rejected for bad MIME -> FAILED,
+            # then retried with corrected MIME -> updates existing record to UPLOADED cleanly.
+            retry_csv = b"date,symbol,qty,price\n2026-12-31,HDFCBANK,2,1750.00\n"
+            fail_mime = await client.post(
+                f"{_PREFIX}/portfolios/{p1}/imports",
+                headers={**owner_hdr, "Content-Type": "application/xml"},
+                params={"source_type": "groww_csv", "original_filename": "retry.csv"},
+                content=retry_csv,
+            )
+            assert fail_mime.status_code == 422
+
+            retry_ok = await client.post(
+                f"{_PREFIX}/portfolios/{p1}/imports",
+                headers={**owner_hdr, "Content-Type": "text/csv"},
+                params={"source_type": "groww_csv", "original_filename": "retry.csv"},
+                content=retry_csv,
+            )
+            assert retry_ok.status_code == 201
+            assert retry_ok.json()["data"]["status"] == "UPLOADED"
+            assert retry_ok.json()["data"]["error_summary"] is None
+            async with factory() as s:
+                assert (await verify_audit_chain(s)).valid is True
+
     # Verify zero plaintext temp files created and zero secrets/CSV data in logs.
     after_tmp = {p.name for p in tmp_root.iterdir()}
     assert after_tmp == before_tmp
