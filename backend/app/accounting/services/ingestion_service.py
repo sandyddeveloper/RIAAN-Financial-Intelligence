@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
-from datetime import date
+from datetime import date, timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
@@ -18,13 +19,19 @@ from app.accounting.schemas.ingestion import (
     DataProviderOutput,
     ExternalImportStageOutput,
 )
+from app.accounting.services.import_dedup import classify_batch_duplicates
 from app.accounting.services.import_guards import sanitize_filename, validate_import_payload
+from app.accounting.services.import_normalization import (
+    _ASSET_REQUIRING_TXN_TYPES,
+    normalize_parsed_row,
+)
+from app.accounting.services.import_parsers import parse_import_bytes
 from app.accounting.services.vault import EncryptedFileVault
 from app.core.audit import append_audit_event
 from app.core.crypto import SecretCipher, mask_reference
 from app.core.exceptions import ConflictError, ForbiddenFinancialOperationError, NotFoundError
 from app.core.logging import redact_text
-from app.db.models.accounting import ExternalImport
+from app.db.models.accounting import ExternalImport, ImportRecord
 from app.db.models.connections import BrokerConnection, DataProvider
 from app.db.session import get_session_factory
 
@@ -442,3 +449,187 @@ class ImportFoundationService:
                     "Cannot verify vault file references; aborting orphan cleanup."
                 ) from exc
         return self._vault.cleanup_orphans(user_id=user_id, referenced_rel_paths=referenced)
+
+    async def parse_and_normalize_import(
+        self, *, user_id: UUID, portfolio_id: UUID, import_id: UUID
+    ) -> ExternalImportStageOutput:
+        """Decrypt a staged vault file in memory, parse, normalize, and classify duplicates."""
+        portfolio = await self._port_repo.get_by_id(
+            user_id=user_id, portfolio_id=portfolio_id
+        )
+        if portfolio is None:
+            raise NotFoundError("Portfolio not found.")
+
+        await self._port_repo.acquire_portfolio_lock(portfolio_id=portfolio.id)
+        imp = await self._repo.get_import_for_update(
+            user_id=user_id, portfolio_id=portfolio.id, import_id=import_id
+        )
+        if imp is None:
+            raise NotFoundError("ExternalImport not found.")
+
+        if imp.status == "VALIDATED" and await self._repo.has_import_records(import_id=imp.id):
+            return _to_stage_output(imp, idempotent_replay=True)
+
+        if imp.status != "UPLOADED" or not imp.vault_path_encrypted:
+            raise ConflictError(
+                f"Import {imp.id} in status {imp.status!r} cannot be parsed."
+            )
+
+        try:
+            raw_bytes = self._vault.read_decrypted(
+                encrypted_path_token=imp.vault_path_encrypted, cipher=self._cipher
+            )
+            raw_rows = parse_import_bytes(source_type=imp.source_type, data=raw_bytes)
+        except Exception as exc:
+            await self._db.rollback()
+            await self._mark_parse_failed(
+                user_id=user_id,
+                portfolio_id=portfolio.id,
+                import_id=imp.id,
+                error_summary=str(exc),
+            )
+            raise
+
+        normalized_rows = [normalize_parsed_row(r) for r in raw_rows]
+
+        for row in normalized_rows:
+            if not row.is_valid or not row.instrument_hints or row.trade_date is None:
+                continue
+            ambiguous = False
+            resolved_id: UUID | None = None
+            for id_type, id_val in row.instrument_hints:
+                inst_id, is_ambig = await self._repo.resolve_instrument_identifier(
+                    id_type=id_type, id_value=id_val, as_of_date=row.trade_date
+                )
+                if is_ambig:
+                    ambiguous = True
+                    break
+                if inst_id is not None:
+                    resolved_id = inst_id
+                    break
+            if ambiguous:
+                row.add_error(
+                    "AMBIGUOUS_INSTRUMENT",
+                    "Multiple active instruments matched external identifier.",
+                )
+                row.status = "INVALID"
+            elif resolved_id is not None:
+                row.instrument_id = resolved_id
+            elif row.txn_type in _ASSET_REQUIRING_TXN_TYPES:
+                row.add_error(
+                    "UNRESOLVED_INSTRUMENT",
+                    "Could not resolve financial instrument from provided identifiers.",
+                )
+                row.status = "INVALID"
+
+        if imp.account_id is not None:
+            existing_ext_refs = await self._repo.get_non_reversed_external_refs(
+                user_id=user_id, portfolio_id=portfolio.id, account_id=imp.account_id
+            )
+            existing_economic_counts = await self._repo.get_non_reversed_economic_counts(
+                user_id=user_id, portfolio_id=portfolio.id, account_id=imp.account_id
+            )
+            dates = [r.trade_date for r in normalized_rows if r.trade_date is not None]
+            fuzzy_candidates = (
+                await self._repo.get_fuzzy_ledger_candidates(
+                    user_id=user_id,
+                    portfolio_id=portfolio.id,
+                    account_id=imp.account_id,
+                    min_date=min(dates) - timedelta(days=1),
+                    max_date=max(dates) + timedelta(days=1),
+                )
+                if dates
+                else []
+            )
+        else:
+            existing_ext_refs = set()
+            existing_economic_counts = {}
+            fuzzy_candidates = []
+
+        classify_batch_duplicates(
+            rows=normalized_rows,
+            portfolio_id=portfolio.id,
+            account_id=imp.account_id,
+            source_type=imp.source_type,
+            existing_ext_refs=existing_ext_refs,
+            existing_economic_counts=existing_economic_counts,
+            fuzzy_candidates=fuzzy_candidates,
+        )
+
+        record_models: list[ImportRecord] = []
+        valid_count = 0
+        dup_count = 0
+        err_count = 0
+        for raw_row, norm_row in zip(raw_rows, normalized_rows, strict=True):
+            if norm_row.status == "VALID":
+                valid_count += 1
+            elif norm_row.status in {"DUPLICATE_EXACT", "DUPLICATE_SUSPECTED"}:
+                dup_count += 1
+            else:
+                err_count += 1
+
+            record_models.append(
+                ImportRecord(
+                    import_id=imp.id,
+                    user_id=user_id,
+                    portfolio_id=portfolio.id,
+                    row_number=norm_row.row_number,
+                    record_kind=norm_row.record_kind,
+                    raw_payload_encrypted=self._cipher.encrypt(
+                        json.dumps(raw_row.raw_fields, sort_keys=True)
+                    ),
+                    normalized_json=norm_row.to_normalized_json(),
+                    candidate_dedup_hash=norm_row.candidate_dedup_hash,
+                    status=norm_row.status,
+                    validation_errors_json=norm_row.validation_errors,
+                )
+            )
+
+        await self._repo.add_import_records(record_models)
+        imp.total_rows = len(record_models)
+        imp.valid_rows = valid_count
+        imp.duplicate_rows = dup_count
+        imp.error_rows = err_count
+        imp.parser_version = "stage2_norm_v1"
+        imp.status = "VALIDATED"
+        imp.error_summary = None
+
+        await append_audit_event(
+            self._db,
+            event_type="import_parsed_and_validated",
+            actor_type="user",
+            actor_id=user_id,
+            resource_type="external_import",
+            resource_id=str(imp.id),
+            action_metadata={
+                "total_rows": imp.total_rows,
+                "valid_rows": imp.valid_rows,
+                "duplicate_rows": imp.duplicate_rows,
+                "error_rows": imp.error_rows,
+                "parser_version": imp.parser_version,
+            },
+        )
+        await self._db.flush()
+        return _to_stage_output(imp, idempotent_replay=False)
+
+    async def _mark_parse_failed(
+        self, *, user_id: UUID, portfolio_id: UUID, import_id: UUID, error_summary: str
+    ) -> None:
+        factory = get_session_factory()
+        async with factory() as audit_session:
+            row = await IngestionRepository(audit_session).get_import_by_id(
+                user_id=user_id, portfolio_id=portfolio_id, import_id=import_id
+            )
+            if row is not None and row.status == "UPLOADED":
+                row.status = "FAILED"
+                row.error_summary = redact_text(error_summary)[:500]
+                await append_audit_event(
+                    audit_session,
+                    event_type="import_parse_failed",
+                    actor_type="user",
+                    actor_id=user_id,
+                    resource_type="external_import",
+                    resource_id=str(row.id),
+                    action_metadata={"error_summary": row.error_summary},
+                )
+                await audit_session.commit()
