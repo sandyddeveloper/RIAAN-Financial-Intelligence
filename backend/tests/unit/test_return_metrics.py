@@ -269,6 +269,40 @@ def test_interval_enclosure_is_outward_rounded_against_100_digit_reference() -> 
         assert p_lo < Decimal("1")
 
 
+def test_endpoint_sign_certification_handles_near_zero_sign_flip_conservatively() -> None:
+    """Endpoint near zero where 34-digit CALC_CONTEXT and 100-digit reference disagree in sign."""
+    from app.accounting.services.return_metrics import (
+        _XIRR_MAX,
+        _certify_r_endpoint_sign,
+        _isolate_xirr_brackets,
+    )
+
+    hi_ctx = Context(prec=100)
+    t_frac = Decimal("123") / Decimal("365")
+    # Between 34-digit 101^t (...699) and 100-digit 101^t (...6994709...)
+    c1_between = Decimal("4.7361870556360309015515629878396992")
+    scaled_flows = [(Decimal("0"), Decimal("-1")), (t_frac, c1_between)]
+
+    # Verify 34-digit _npv_only collapses to exact 0 while 100-digit reference is strictly negative
+    npv_34 = _npv_only(scaled_flows, _XIRR_MAX)
+    u_100 = hi_ctx.divide(Decimal("1"), Decimal("101"))
+    npv_100 = hi_ctx.add(Decimal("-1"), hi_ctx.multiply(c1_between, hi_ctx.power(u_100, t_frac)))
+    assert npv_34 is not None and npv_34 == Decimal("0")
+    assert npv_100 < Decimal("0")
+
+    f_pos = [(t_frac, c1_between, c1_between)]
+    f_neg = [(Decimal("0"), Decimal("1"), Decimal("1"))]
+    sign_res, _ = _certify_r_endpoint_sign(f_pos, f_neg, _XIRR_MAX)
+    assert sign_res == "CONTAINS_ZERO"
+
+    # When tol is tighter than endpoint uncertainty, isolation returns XIRR_ENDPOINT_UNCERTAIN
+    brackets, warn = _isolate_xirr_brackets(
+        scaled_flows, sign_changes=1, tol=Decimal("1e-36")
+    )
+    assert brackets == []
+    assert warn is not None and warn["code"] == "XIRR_ENDPOINT_UNCERTAIN"
+
+
 def test_cagr_single_initial_investment_rule() -> None:
     # 2-year 1.44x -> CAGR = 0.20000000
     cagr, warn = compute_cagr(

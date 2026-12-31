@@ -294,6 +294,49 @@ def _eval_u_enclosure(
         return None
 
 
+def _certify_u_endpoint_sign(
+    f_pos: list[tuple[Decimal, Decimal, Decimal]],
+    f_neg: list[tuple[Decimal, Decimal, Decimal]],
+    u: Decimal,
+) -> tuple[str, Decimal | None]:
+    """Certify the sign of f(u) using outward-rounded interval evaluation.
+
+    Returns ``("POS", min_val)`` only if the entire enclosure is ``> 0``,
+    ``("NEG", max_val)`` only if the entire enclosure is ``< 0``,
+    ``("CONTAINS_ZERO", max_abs_bound)`` if the enclosure straddles ``0``, or
+    ``("UNDECIDABLE", None)`` if evaluation fails.
+    """
+    enc = _eval_u_enclosure(f_pos, f_neg, u, u)
+    if enc is None:
+        return "UNDECIDABLE", None
+    if enc[0] > _ZERO:
+        return "POS", enc[0]
+    if enc[1] < _ZERO:
+        return "NEG", enc[1]
+    return "CONTAINS_ZERO", max(abs(enc[0]), abs(enc[1]))
+
+
+def _certify_r_endpoint_sign(
+    f_pos: list[tuple[Decimal, Decimal, Decimal]],
+    f_neg: list[tuple[Decimal, Decimal, Decimal]],
+    r: Decimal,
+) -> tuple[str, Decimal | None]:
+    """Certify the sign of NPV(r) using outward-rounded [u_lo, u_hi] enclosure."""
+    denom = CALC_CONTEXT.add(_ONE, r)
+    if denom <= _ZERO:
+        return "UNDECIDABLE", None
+    u_lo = _FLOOR_CTX.divide(_ONE, denom)
+    u_hi = _CEIL_CTX.divide(_ONE, denom)
+    enc = _eval_u_enclosure(f_pos, f_neg, u_lo, u_hi)
+    if enc is None:
+        return "UNDECIDABLE", None
+    if enc[0] > _ZERO:
+        return "POS", enc[0]
+    if enc[1] < _ZERO:
+        return "NEG", enc[1]
+    return "CONTAINS_ZERO", max(abs(enc[0]), abs(enc[1]))
+
+
 def _isolate_xirr_brackets(
     scaled_flows: list[tuple[Decimal, Decimal]],
     *,
@@ -306,22 +349,32 @@ def _isolate_xirr_brackets(
     at most one real root in ``(-1, +inf)``. For non-conventional flows (``sign_changes > 1``),
     recursive interval branch-and-bound on ``f(u)`` and ``u * f'(u)`` isolates every monotonic
     root-bearing sub-interval without finite-grid blind spots.
-    """
-    if sign_changes <= 1:
-        f_lo = _npv_only(scaled_flows, _XIRR_MIN)
-        f_hi = _npv_only(scaled_flows, _XIRR_MAX)
-        if f_lo is not None and abs(f_lo) <= tol:
-            return [(_XIRR_MIN, _XIRR_MIN, f_lo, f_lo)], None
-        if f_hi is not None and abs(f_hi) <= tol:
-            return [(_XIRR_MAX, _XIRR_MAX, f_hi, f_hi)], None
-        if f_lo is not None and f_hi is not None and (f_lo * f_hi) < _ZERO:
-            return [(_XIRR_MIN, _XIRR_MAX, f_lo, f_hi)], None
-        return [], {"code": "XIRR_NON_CONVERGENT"}
 
-    # Split f(u) = sum(cf * u^t) and g1(u) = u * f'(u) = sum(cf * t * u^t) into positive/negative terms
-    # with outward-rounded coefficient bounds [coeff_lo, coeff_hi] so >34-digit cf*t products remain enclosed.
+    All endpoint sign decisions use outward-rounded interval NPV evaluation; an endpoint
+    sign is accepted only when the entire enclosure is strictly positive or strictly negative.
+    """
     f_pos = [(t, cf, cf) for t, cf in scaled_flows if cf > _ZERO]
     f_neg = [(t, cf.copy_negate(), cf.copy_negate()) for t, cf in scaled_flows if cf < _ZERO]
+
+    if sign_changes <= 1:
+        s_lo, b_lo = _certify_r_endpoint_sign(f_pos, f_neg, _XIRR_MIN)
+        s_hi, b_hi = _certify_r_endpoint_sign(f_pos, f_neg, _XIRR_MAX)
+        if s_lo == "UNDECIDABLE" or s_hi == "UNDECIDABLE":
+            return [], {"code": "XIRR_ENDPOINT_UNCERTAIN"}
+        if s_lo == "CONTAINS_ZERO" or s_hi == "CONTAINS_ZERO":
+            if s_lo == "CONTAINS_ZERO" and s_hi != "CONTAINS_ZERO":
+                if b_lo is not None and b_lo <= tol:
+                    return [(_XIRR_MIN, _XIRR_MIN, _ZERO, _ZERO)], None
+            if s_hi == "CONTAINS_ZERO" and s_lo != "CONTAINS_ZERO":
+                if b_hi is not None and b_hi <= tol:
+                    return [(_XIRR_MAX, _XIRR_MAX, _ZERO, _ZERO)], None
+            return [], {"code": "XIRR_ENDPOINT_UNCERTAIN"}
+        if s_lo != s_hi and b_lo is not None and b_hi is not None:
+            return [(_XIRR_MIN, _XIRR_MAX, b_lo, b_hi)], None
+        return [], {"code": "XIRR_NON_CONVERGENT"}
+
+    # Split g1(u) = u * f'(u) = sum(cf * t * u^t) into positive/negative terms with
+    # outward-rounded coefficient bounds [coeff_lo, coeff_hi] so >34-digit cf*t products remain enclosed.
     d_pos = [
         (t, _FLOOR_CTX.multiply(cf, t), _CEIL_CTX.multiply(cf, t))
         for t, cf in scaled_flows
@@ -334,6 +387,7 @@ def _isolate_xirr_brackets(
     ]
 
     isolated_r_brackets: list[tuple[Decimal, Decimal, Decimal, Decimal]] = []
+    seen_point_u: list[Decimal] = []
     stack: list[tuple[Decimal, Decimal]] = [(_U_MIN, _U_MAX)]
     max_iters = 600
     iters = 0
@@ -347,24 +401,42 @@ def _isolate_xirr_brackets(
         f_enc = _eval_u_enclosure(f_pos, f_neg, u_lo, u_hi)
         if f_enc is None:
             return [], {"code": "XIRR_MULTIPLE_ROOTS"}
-        if f_enc[0] > tol or f_enc[1] < -tol:
+        if f_enc[0] > _ZERO or f_enc[1] < _ZERO:
             continue  # Mathematically guaranteed 0 roots in [u_lo, u_hi].
 
         d_enc = _eval_u_enclosure(d_pos, d_neg, u_lo, u_hi)
         if d_enc is not None and (d_enc[0] > _ZERO or d_enc[1] < _ZERO):
             # Mathematically guaranteed strictly monotonic -> at most 1 root in [u_lo, u_hi].
-            r_lo = _FLOOR_CTX.subtract(_FLOOR_CTX.divide(_ONE, u_hi), _ONE)
-            r_hi = _CEIL_CTX.subtract(_CEIL_CTX.divide(_ONE, u_lo), _ONE)
-            f_r_lo = _npv_only(scaled_flows, r_lo)
-            f_r_hi = _npv_only(scaled_flows, r_hi)
-            if f_r_lo is not None and abs(f_r_lo) <= tol:
-                isolated_r_brackets.append((r_lo, r_lo, f_r_lo, f_r_lo))
-            elif f_r_hi is not None and abs(f_r_hi) <= tol:
-                isolated_r_brackets.append((r_hi, r_hi, f_r_hi, f_r_hi))
-            elif f_r_lo is not None and f_r_hi is not None and (f_r_lo * f_r_hi) < _ZERO:
-                isolated_r_brackets.append((r_lo, r_hi, f_r_lo, f_r_hi))
-            if len(isolated_r_brackets) > 1:
-                return [], {"code": "XIRR_MULTIPLE_ROOTS"}
+            s_u_lo, b_u_lo = _certify_u_endpoint_sign(f_pos, f_neg, u_lo)
+            s_u_hi, b_u_hi = _certify_u_endpoint_sign(f_pos, f_neg, u_hi)
+            if s_u_lo == "UNDECIDABLE" or s_u_hi == "UNDECIDABLE":
+                return [], {"code": "XIRR_ENDPOINT_UNCERTAIN"}
+
+            if s_u_lo == "CONTAINS_ZERO" or s_u_hi == "CONTAINS_ZERO":
+                # Endpoint interval contains zero: deduplicate shared u_mid if already recorded,
+                # or resolve safely only if the entire enclosure is within tol; otherwise fail conservatively.
+                for u_pt, s_pt, b_pt in ((u_lo, s_u_lo, b_u_lo), (u_hi, s_u_hi, b_u_hi)):
+                    if s_pt != "CONTAINS_ZERO":
+                        continue
+                    if any(u_pt == prev for prev in seen_point_u):
+                        continue
+                    if b_pt is not None and b_pt <= tol:
+                        r_pt = CALC_CONTEXT.subtract(CALC_CONTEXT.divide(_ONE, u_pt), _ONE)
+                        seen_point_u.append(u_pt)
+                        isolated_r_brackets.append((r_pt, r_pt, _ZERO, _ZERO))
+                    else:
+                        return [], {"code": "XIRR_ENDPOINT_UNCERTAIN"}
+                if len(isolated_r_brackets) > 1:
+                    return [], {"code": "XIRR_MULTIPLE_ROOTS"}
+                continue
+
+            if s_u_lo != s_u_hi and b_u_lo is not None and b_u_hi is not None:
+                r_lo = _FLOOR_CTX.subtract(_FLOOR_CTX.divide(_ONE, u_hi), _ONE)
+                r_hi = _CEIL_CTX.subtract(_CEIL_CTX.divide(_ONE, u_lo), _ONE)
+                # Note: r_lo corresponds to u_hi (b_u_hi) and r_hi corresponds to u_lo (b_u_lo).
+                isolated_r_brackets.append((r_lo, r_hi, b_u_hi, b_u_lo))
+                if len(isolated_r_brackets) > 1:
+                    return [], {"code": "XIRR_MULTIPLE_ROOTS"}
             continue
 
         # Not yet pruned or certified monotonic: subdivide.
