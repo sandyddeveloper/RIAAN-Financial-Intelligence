@@ -19,7 +19,7 @@ from app.accounting.services.vault import EncryptedFileVault
 from app.core.audit import verify_audit_chain
 from app.core.crypto import SecretCipher
 from app.core.security import create_access_token, hash_password
-from app.db.models.accounting import ExternalImport
+from app.db.models.accounting import ExternalImport, ImportRecord
 from app.db.models.connections import BrokerConnection
 from app.db.models.user import AuthSession, User
 from app.main import create_app
@@ -384,7 +384,56 @@ async def test_stage1_providers_vault_raw_upload_guards_and_failed_audit_pg(
             assert retry_ok.status_code == 201
             assert retry_ok.json()["data"]["status"] == "UPLOADED"
             assert retry_ok.json()["data"]["error_summary"] is None
+
+            # 12. Failed import with staged ImportRecord / counters / vault ref cannot be retried in place.
+            non_retryable_csv = b"date,symbol,qty,price\n2026-12-31,INFY,3,1900.00\n"
+            staged_then_failed = await client.post(
+                f"{_PREFIX}/portfolios/{p1}/imports",
+                headers={**owner_hdr, "Content-Type": "text/csv"},
+                params={"source_type": "groww_csv", "original_filename": "parse_fail.csv"},
+                content=non_retryable_csv,
+            )
+            assert staged_then_failed.status_code == 201
+            parse_fail_id = UUID(staged_then_failed.json()["data"]["id"])
+            vault_count_before = len(list((vault_dir / str(owner_id)).glob("*.enc")))
+
             async with factory() as s:
+                imp = await s.get(ExternalImport, parse_fail_id)
+                assert imp is not None
+                original_vault_token = imp.vault_path_encrypted
+                assert original_vault_token is not None
+                imp.status = "FAILED"
+                imp.total_rows = 1
+                imp.error_rows = 1
+                imp.error_summary = "Parse failure after staging"
+                s.add(
+                    ImportRecord(
+                        import_id=imp.id,
+                        user_id=owner_id,
+                        portfolio_id=UUID(p1),
+                        row_number=1,
+                        record_kind="transaction",
+                        status="INVALID",
+                        raw_payload_encrypted="enc:row1",
+                    )
+                )
+                await s.commit()
+
+            rejected_retry = await client.post(
+                f"{_PREFIX}/portfolios/{p1}/imports",
+                headers={**owner_hdr, "Content-Type": "text/csv"},
+                params={"source_type": "groww_csv", "original_filename": "parse_fail.csv"},
+                content=non_retryable_csv,
+            )
+            assert rejected_retry.status_code == 409
+            assert len(list((vault_dir / str(owner_id)).glob("*.enc"))) == vault_count_before
+
+            async with factory() as s:
+                preserved = await s.get(ExternalImport, parse_fail_id)
+                assert preserved is not None
+                assert preserved.status == "FAILED"
+                assert preserved.vault_path_encrypted == original_vault_token
+                assert preserved.total_rows == 1
                 assert (await verify_audit_chain(s)).valid is True
 
     # Verify zero plaintext temp files created and zero secrets/CSV data in logs.

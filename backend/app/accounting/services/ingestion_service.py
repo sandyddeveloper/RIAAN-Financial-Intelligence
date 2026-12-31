@@ -274,6 +274,11 @@ class ImportFoundationService:
                 )
             if existing.status != "FAILED":
                 return _to_stage_output(existing, idempotent_replay=True)
+            if not await self._is_safely_retryable_failed_import(existing):
+                raise ConflictError(
+                    "This failed import already has staged records, processing counters, "
+                    "or an existing vault file and cannot be retried in place."
+                )
             retry_failed_row = existing
 
         # Validate file guards (filename, MIME, magic bytes, macros, formulas).
@@ -363,9 +368,16 @@ class ImportFoundationService:
                     and raced.status != "FAILED"
                 ):
                     return _to_stage_output(raced, idempotent_replay=True)
-                if raced.portfolio_id != portfolio.id or raced.account_id != account_id:
+                if (
+                    raced.portfolio_id != portfolio.id
+                    or raced.account_id != account_id
+                    or (
+                        raced.status == "FAILED"
+                        and not await self._is_safely_retryable_failed_import(raced)
+                    )
+                ):
                     raise ConflictError(
-                        "A file with this SHA-256 already exists in another portfolio or account scope."
+                        "A file with this SHA-256 already exists in another scope or as a non-retryable failed import."
                     ) from exc
             raise
         except Exception:
@@ -380,6 +392,27 @@ class ImportFoundationService:
             len(raw_bytes),
         )
         return _to_stage_output(saved, idempotent_replay=False)
+
+    async def _is_safely_retryable_failed_import(self, existing: ExternalImport) -> bool:
+        """Allow in-place retry only for pre-vault validation failures with zero staged state."""
+        if existing.status != "FAILED":
+            return False
+        if existing.vault_path_encrypted is not None:
+            return False
+        if any(
+            count != 0
+            for count in (
+                existing.total_rows,
+                existing.valid_rows,
+                existing.duplicate_rows,
+                existing.error_rows,
+                existing.committed_rows,
+            )
+        ):
+            return False
+        if existing.committed_at is not None or bool(existing.summary_json):
+            return False
+        return not await self._repo.has_import_records(import_id=existing.id)
 
     async def get_import(
         self, *, user_id: UUID, portfolio_id: UUID, import_id: UUID

@@ -7,7 +7,7 @@ from uuid import UUID
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models.accounting import ExternalImport
+from app.db.models.accounting import ExternalImport, ImportRecord
 from app.db.models.connections import BrokerConnection, DataProvider
 
 
@@ -107,3 +107,8 @@ class IngestionRepository:
         self._db.add(row)
         await self._db.flush()
         return row
+
+    async def has_import_records(self, *, import_id: UUID) -> bool:
+        """Return True if any staged ``ImportRecord`` rows exist for ``import_id``."""
+        stmt = select(ImportRecord.id).where(ImportRecord.import_id == import_id).limit(1)
+        return (await self._db.execute(stmt)).scalar_one_or_none() is not None
