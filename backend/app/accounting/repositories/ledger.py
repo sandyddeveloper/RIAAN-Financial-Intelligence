@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import date, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -471,6 +472,31 @@ class CorporateActionRepository:
     async def create_reconciliation_record(
         self, record: ReconciliationRecord
     ) -> ReconciliationRecord:
+        if record.run_id is None:
+            record.run_id = uuid4()
+        if record.statement_date is None:
+            record.statement_date = record.as_of_date
+        if not record.tolerance_policy_version:
+            record.tolerance_policy_version = "v1"
+        if not record.run_key_sha256:
+            raw = "|".join(
+                [
+                    str(record.user_id),
+                    str(record.portfolio_id),
+                    str(record.account_id) if record.account_id else "",
+                    record.source_side,
+                    str(record.import_id) if record.import_id else "",
+                    record.statement_date.isoformat(),
+                    record.as_of_date.isoformat(),
+                    record.reconciliation_scope,
+                    str(record.instrument_id) if record.instrument_id else "",
+                    record.external_position_key or "",
+                    record.unit_or_currency or "",
+                    record.tolerance_policy_version,
+                    str(record.run_id),
+                ]
+            )
+            record.run_key_sha256 = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         self._db.add(record)
         await self._db.flush()
         return record

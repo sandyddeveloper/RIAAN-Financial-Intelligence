@@ -15,10 +15,13 @@ from app.accounting.services.import_dedup import (
     build_economic_tuple_key,
 )
 from app.db.models.accounting import (
+    CorporateAction,
+    CorporateActionApplication,
     ExternalImport,
     FinancialInstrument,
     ImportRecord,
     InstrumentIdentifier,
+    ReconciliationRecord,
     Transaction,
     TransactionEntry,
 )
@@ -129,6 +132,79 @@ class IngestionRepository:
 
     async def delete_import_records(self, *, import_id: UUID) -> None:
         await self._db.execute(delete(ImportRecord).where(ImportRecord.import_id == import_id))
+
+    async def get_import_records_for_update(self, *, import_id: UUID) -> list[ImportRecord]:
+        stmt = (
+            select(ImportRecord)
+            .where(ImportRecord.import_id == import_id)
+            .order_by(ImportRecord.row_number.asc())
+            .with_for_update()
+        )
+        return list((await self._db.execute(stmt)).scalars().all())
+
+    async def has_applied_dividend_ca(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        account_id: UUID,
+        instrument_id: UUID,
+        min_date: date,
+        max_date: date,
+    ) -> bool:
+        stmt = (
+            select(CorporateActionApplication.id)
+            .join(
+                CorporateAction,
+                CorporateAction.id == CorporateActionApplication.corporate_action_id,
+            )
+            .where(
+                CorporateActionApplication.user_id == user_id,
+                CorporateActionApplication.portfolio_id == portfolio_id,
+                CorporateActionApplication.account_id == account_id,
+                CorporateActionApplication.application_status == "APPLIED",
+                CorporateAction.instrument_id == instrument_id,
+                CorporateAction.action_type == "DIVIDEND",
+                CorporateAction.ex_date >= min_date,
+                CorporateAction.ex_date <= max_date,
+            )
+            .limit(1)
+        )
+        return (await self._db.execute(stmt)).scalar_one_or_none() is not None
+
+    async def get_reconciliation_by_run_key(
+        self, *, portfolio_id: UUID, run_key_sha256: str
+    ) -> ReconciliationRecord | None:
+        stmt = (
+            select(ReconciliationRecord)
+            .where(
+                ReconciliationRecord.portfolio_id == portfolio_id,
+                ReconciliationRecord.run_key_sha256 == run_key_sha256,
+            )
+            .with_for_update()
+        )
+        return (await self._db.execute(stmt)).scalar_one_or_none()
+
+    async def get_reconciliation_for_update(
+        self, *, user_id: UUID, portfolio_id: UUID, record_id: UUID
+    ) -> ReconciliationRecord | None:
+        stmt = (
+            select(ReconciliationRecord)
+            .where(
+                ReconciliationRecord.id == record_id,
+                ReconciliationRecord.user_id == user_id,
+                ReconciliationRecord.portfolio_id == portfolio_id,
+            )
+            .with_for_update()
+        )
+        return (await self._db.execute(stmt)).scalar_one_or_none()
+
+    async def add_reconciliation_record(
+        self, record: ReconciliationRecord
+    ) -> ReconciliationRecord:
+        self._db.add(record)
+        await self._db.flush()
+        return record
 
     async def add_import_records(self, rows: list[ImportRecord]) -> None:
         self._db.add_all(rows)

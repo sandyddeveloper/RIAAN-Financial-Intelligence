@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     Date,
     DateTime,
@@ -219,6 +220,8 @@ class ReconciliationRecord(Base, UtcTimestampMixin):
             "'RESOLVED_BY_ADJUSTMENT', 'RESOLVED_BY_IMPORT', 'ACCEPTED_VARIANCE')",
             name="valid_status",
         ),
+        CheckConstraint("char_length(run_key_sha256) = 64", name="run_key_sha256_len"),
+        UniqueConstraint("portfolio_id", "run_key_sha256", name="portfolio_run_key"),
         Index(
             "ix_recon_open",
             "user_id",
@@ -231,6 +234,7 @@ class ReconciliationRecord(Base, UtcTimestampMixin):
             "import_id",
             postgresql_where=text("import_id IS NOT NULL"),
         ),
+        Index("ix_recon_run_id", "run_id"),
     )
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
@@ -247,9 +251,17 @@ class ReconciliationRecord(Base, UtcTimestampMixin):
         ForeignKey("financial_instruments.id", ondelete="SET NULL"),
         nullable=True,
     )
+    run_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    statement_date: Mapped[date] = mapped_column(Date, nullable=False)
     as_of_date: Mapped[date] = mapped_column(Date, nullable=False)
     reconciliation_scope: Mapped[str] = mapped_column(String(24), nullable=False)
     source_side: Mapped[str] = mapped_column(String(24), nullable=False)
+    tolerance_policy_version: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="v1"
+    )
+    external_position_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    run_key_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    is_legacy_backfill: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     ledger_value: Mapped[Decimal | None] = mapped_column(Numeric(28, 12), nullable=True)
     external_value: Mapped[Decimal | None] = mapped_column(Numeric(28, 12), nullable=True)
     difference: Mapped[Decimal | None] = mapped_column(Numeric(28, 12), nullable=True)
