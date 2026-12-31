@@ -81,6 +81,10 @@ class Settings(BaseSettings):
     redis_enabled: bool = False
     redis_url: str = "redis://127.0.0.1:6379/0"
 
+    # Encrypted local vault for imported financial statements
+    vault_dir: str = "./data/vault"
+    max_import_bytes: int = Field(default=20 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
+
     @field_validator("api_prefix")
     @classmethod
     def _validate_api_prefix(cls, value: str) -> str:

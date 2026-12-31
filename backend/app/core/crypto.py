@@ -27,6 +27,19 @@ class SecretCipher:
         except InvalidToken as exc:
             raise ValueError("Failed to decrypt secret value (invalid token or wrong master key).") from exc
 
+    def encrypt_bytes(self, plaintext: bytes) -> bytes:
+        """Encrypt raw bytes into Fernet ciphertext bytes."""
+        if not plaintext:
+            raise ValueError("Cannot encrypt empty byte payload.")
+        return self._fernet.encrypt(plaintext)
+
+    def decrypt_bytes(self, ciphertext: bytes) -> bytes:
+        """Decrypt Fernet ciphertext bytes back into raw bytes."""
+        try:
+            return self._fernet.decrypt(ciphertext)
+        except InvalidToken as exc:
+            raise ValueError("Failed to decrypt byte payload (invalid token or wrong master key).") from exc
+
 
 def mask_reference(secret_ref: str | None) -> str | None:
     """Mask a secret reference identifier for safe display."""

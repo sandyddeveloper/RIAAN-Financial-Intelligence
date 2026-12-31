@@ -26,10 +26,10 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\beyJ[A-Za-z0-9\-_]+\.eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\b"), REDACTED),
     # Connection strings containing passwords (scheme://user:password@host)
     (re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/@\s]+:)([^@\s]+)(@)"), r"\1" + REDACTED + r"\3"),
-    # Inline key=value / key: value secrets
+    # Inline key=value / key: value secrets (including X-PDF-Password header)
     (
         re.compile(
-            r"(?i)(password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|jwt[_-]?secret)"
+            r"(?i)(x-pdf-password|password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|jwt[_-]?secret)"
             r"([\"']?\s*[:=]\s*[\"']?)([^\s\"',;}]+)"
         ),
         r"\1\2" + REDACTED,

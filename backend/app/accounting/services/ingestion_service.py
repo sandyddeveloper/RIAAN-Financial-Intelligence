@@ -1,0 +1,371 @@
+"""Stage 1 Provider Health, Broker Connection, and Secure Import Foundation Services."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from datetime import date
+from uuid import UUID, uuid4
+
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.accounting.errors import InvalidFinancialValueError
+from app.accounting.repositories.containers import AccountRepository, PortfolioRepository
+from app.accounting.repositories.ingestion import IngestionRepository, ProviderRepository
+from app.accounting.schemas.ingestion import (
+    BrokerConnectionOutput,
+    DataProviderOutput,
+    ExternalImportStageOutput,
+)
+from app.accounting.services.import_guards import sanitize_filename, validate_import_payload
+from app.accounting.services.vault import EncryptedFileVault
+from app.core.audit import append_audit_event
+from app.core.crypto import SecretCipher, mask_reference
+from app.core.exceptions import ConflictError, ForbiddenFinancialOperationError, NotFoundError
+from app.core.logging import redact_text
+from app.db.models.accounting import ExternalImport
+from app.db.models.connections import BrokerConnection, DataProvider
+from app.db.session import get_session_factory
+
+logger = logging.getLogger(__name__)
+_PARSER_VERSION = "stage1_raw_v1"
+
+
+def _to_provider_output(p: DataProvider) -> DataProviderOutput:
+    return DataProviderOutput(
+        id=p.id,
+        code=p.code,
+        name=p.name,
+        category=p.category,
+        base_url=p.base_url,
+        requires_auth=p.requires_auth,
+        is_read_only=p.is_read_only,
+        is_enabled=p.is_enabled,
+        rate_limit_rpm=p.rate_limit_rpm,
+        circuit_state=p.circuit_state,
+        cooldown_until=p.cooldown_until,
+        last_success_at=p.last_success_at,
+        notes=p.notes,
+    )
+
+
+def _to_connection_output(
+    conn: BrokerConnection, *, cipher: SecretCipher
+) -> BrokerConnectionOutput:
+    masked: str | None = None
+    if conn.secret_ref_encrypted:
+        try:
+            masked = mask_reference(cipher.decrypt(conn.secret_ref_encrypted))
+        except ValueError:
+            masked = "****"
+    return BrokerConnectionOutput(
+        id=conn.id,
+        broker_code=conn.broker_code,
+        label=conn.label,
+        access_mode=conn.access_mode,
+        capabilities=list(conn.capabilities),
+        secret_ref_masked=masked,
+        status=conn.status,
+        last_synced_at=conn.last_synced_at,
+        metadata_json=dict(conn.metadata_json),
+    )
+
+
+def _to_stage_output(
+    imp: ExternalImport, *, idempotent_replay: bool = False
+) -> ExternalImportStageOutput:
+    return ExternalImportStageOutput(
+        id=imp.id,
+        portfolio_id=imp.portfolio_id,
+        account_id=imp.account_id,
+        source_type=imp.source_type,
+        original_filename=imp.original_filename,
+        file_sha256=imp.file_sha256,
+        file_size_bytes=imp.file_size_bytes,
+        mime_type=imp.mime_type,
+        statement_from=imp.statement_from,
+        statement_to=imp.statement_to,
+        parser_version=imp.parser_version,
+        status=imp.status,
+        total_rows=imp.total_rows,
+        valid_rows=imp.valid_rows,
+        duplicate_rows=imp.duplicate_rows,
+        error_rows=imp.error_rows,
+        committed_rows=imp.committed_rows,
+        error_summary=imp.error_summary,
+        created_at=imp.created_at,
+        idempotent_replay=idempotent_replay,
+    )
+
+
+class ProviderHealthService:
+    """Read-only service for DataProvider health and BrokerConnection metadata."""
+
+    def __init__(self, db: AsyncSession, *, cipher: SecretCipher | None = None) -> None:
+        self._repo = ProviderRepository(db)
+        self._cipher = cipher
+
+    async def list_providers(self, *, enabled_only: bool = False) -> list[DataProviderOutput]:
+        rows = await self._repo.list_providers(enabled_only=enabled_only)
+        return [_to_provider_output(r) for r in rows]
+
+    async def get_provider_health(self, *, code: str) -> DataProviderOutput:
+        row = await self._repo.get_provider_by_code(code=code.strip())
+        if row is None:
+            raise NotFoundError(f"DataProvider {code!r} not found.")
+        return _to_provider_output(row)
+
+    async def list_broker_connections(self, *, user_id: UUID) -> list[BrokerConnectionOutput]:
+        if self._cipher is None:
+            raise ValueError("SecretCipher is required to list broker connections.")
+        rows = await self._repo.list_broker_connections(user_id=user_id)
+        for row in rows:
+            if row.access_mode != "read_only":
+                raise ForbiddenFinancialOperationError(
+                    "Non-read-only broker connection detected and blocked."
+                )
+        return [_to_connection_output(r, cipher=self._cipher) for r in rows]
+
+
+class ImportFoundationService:
+    """Secure raw-body import staging, Fernet vault storage, and failed-audit persistence."""
+
+    def __init__(
+        self,
+        db: AsyncSession,
+        *,
+        cipher: SecretCipher,
+        vault: EncryptedFileVault,
+    ) -> None:
+        self._db = db
+        self._cipher = cipher
+        self._vault = vault
+        self._repo = IngestionRepository(db)
+        self._port_repo = PortfolioRepository(db)
+        self._acct_repo = AccountRepository(db)
+
+    async def _persist_failed_import_audit(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        account_id: UUID | None,
+        source_type: str,
+        original_filename: str | None,
+        file_sha256: str,
+        file_size_bytes: int,
+        mime_type: str | None,
+        statement_from: date | None,
+        statement_to: date | None,
+        error_summary: str,
+    ) -> None:
+        """Persist a FAILED ExternalImport + audit event in an isolated committed transaction."""
+        safe_name: str | None = None
+        if original_filename:
+            try:
+                safe_name = sanitize_filename(original_filename)
+            except InvalidFinancialValueError:
+                safe_name = original_filename.replace("\\", "/").rsplit("/", 1)[-1][:120] or "rejected"
+
+        norm_source = source_type if len(source_type) <= 24 else source_type[:24]
+        valid_sources = {
+            "groww_csv", "groww_xlsx", "groww_pdf", "cas_cams", "cas_kfintech",
+            "cas_nsdl_cdsl", "generic_csv", "generic_xlsx", "broker_sync", "manual_nav",
+        }
+        if norm_source not in valid_sources:
+            norm_source = "generic_csv"
+
+        redacted_err = redact_text(error_summary)[:500]
+        factory = get_session_factory()
+        try:
+            async with factory() as audit_session:
+                async with audit_session.begin():
+                    imp_id = uuid4()
+                    failed_row = ExternalImport(
+                        id=imp_id,
+                        user_id=user_id,
+                        portfolio_id=portfolio_id,
+                        account_id=account_id,
+                        source_type=norm_source,
+                        original_filename=safe_name,
+                        file_sha256=file_sha256,
+                        file_size_bytes=max(0, file_size_bytes),
+                        mime_type=(mime_type or "application/octet-stream")[:100],
+                        vault_path_encrypted=None,
+                        statement_from=statement_from,
+                        statement_to=statement_to,
+                        parser_version=_PARSER_VERSION,
+                        status="FAILED",
+                        error_summary=redacted_err,
+                    )
+                    audit_session.add(failed_row)
+                    await audit_session.flush()
+                    await append_audit_event(
+                        audit_session,
+                        event_type="import_failed",
+                        actor_type="user",
+                        actor_id=user_id,
+                        resource_type="external_import",
+                        resource_id=str(imp_id),
+                        action_metadata={
+                            "source_type": norm_source,
+                            "file_sha256": file_sha256,
+                            "error": redacted_err,
+                        },
+                    )
+        except IntegrityError:
+            # If the exact same failed file_sha256 was already recorded, do not mask original error.
+            logger.info(
+                "Skipped duplicate failed-import audit record for existing file_sha256."
+            )
+
+    async def stage_raw_upload(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        account_id: UUID | None,
+        source_type: str,
+        original_filename: str | None,
+        mime_type: str | None,
+        statement_from: date | None,
+        statement_to: date | None,
+        raw_bytes: bytes,
+    ) -> ExternalImportStageOutput:
+        """Validate, hash, deduplicate, and Fernet-encrypt an uploaded financial file."""
+        portfolio = await self._port_repo.get_by_id(
+            user_id=user_id, portfolio_id=portfolio_id
+        )
+        if portfolio is None:
+            raise NotFoundError("Portfolio not found.")
+
+        if account_id is not None:
+            acct = await self._acct_repo.get_by_id(
+                user_id=user_id, portfolio_id=portfolio.id, account_id=account_id
+            )
+            if acct is None:
+                raise NotFoundError("Account not found in portfolio.")
+
+        if (
+            statement_from is not None
+            and statement_to is not None
+            and statement_to < statement_from
+        ):
+            raise InvalidFinancialValueError(
+                "statement_to must be greater than or equal to statement_from."
+            )
+
+        file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+        # Check batch-level SHA-256 deduplication before vault/guard writes.
+        existing = await self._repo.get_import_by_sha256(
+            user_id=user_id, file_sha256=file_sha256
+        )
+        if existing is not None:
+            if (
+                existing.portfolio_id == portfolio.id
+                and existing.account_id == account_id
+                and existing.status != "FAILED"
+            ):
+                return _to_stage_output(existing, idempotent_replay=True)
+            if existing.portfolio_id != portfolio.id or existing.account_id != account_id:
+                raise ConflictError(
+                    "A file with this SHA-256 already exists in another portfolio or account scope."
+                )
+
+        # Validate file guards (filename, MIME, magic bytes, macros, formulas).
+        try:
+            clean_name, norm_mime = validate_import_payload(
+                source_type=source_type,
+                original_filename=original_filename,
+                mime_type=mime_type,
+                data=raw_bytes,
+            )
+        except InvalidFinancialValueError as exc:
+            await self._persist_failed_import_audit(
+                user_id=user_id,
+                portfolio_id=portfolio.id,
+                account_id=account_id,
+                source_type=source_type,
+                original_filename=original_filename,
+                file_sha256=file_sha256,
+                file_size_bytes=len(raw_bytes),
+                mime_type=mime_type,
+                statement_from=statement_from,
+                statement_to=statement_to,
+                error_summary=str(exc),
+            )
+            raise
+
+        rel_path, encrypted_vault_token = self._vault.write_encrypted(
+            user_id=user_id, plaintext_bytes=raw_bytes, cipher=self._cipher
+        )
+        try:
+            row = ExternalImport(
+                user_id=user_id,
+                portfolio_id=portfolio.id,
+                account_id=account_id,
+                source_type=source_type,
+                original_filename=clean_name,
+                file_sha256=file_sha256,
+                file_size_bytes=len(raw_bytes),
+                mime_type=norm_mime,
+                vault_path_encrypted=encrypted_vault_token,
+                statement_from=statement_from,
+                statement_to=statement_to,
+                parser_version=_PARSER_VERSION,
+                status="UPLOADED",
+            )
+            saved = await self._repo.add_import(row)
+            await append_audit_event(
+                self._db,
+                event_type="import_staged",
+                actor_type="user",
+                actor_id=user_id,
+                resource_type="external_import",
+                resource_id=str(saved.id),
+                action_metadata={
+                    "source_type": source_type,
+                    "parser_version": _PARSER_VERSION,
+                    "file_size_bytes": len(raw_bytes),
+                },
+            )
+            await self._db.flush()
+        except Exception:
+            self._vault.delete_relative_path(rel_path)
+            raise
+
+        logger.info(
+            "Staged import batch_id=%s source_type=%s parser_version=%s size_bytes=%d",
+            saved.id,
+            source_type,
+            _PARSER_VERSION,
+            len(raw_bytes),
+        )
+        return _to_stage_output(saved, idempotent_replay=False)
+
+    async def get_import(
+        self, *, user_id: UUID, portfolio_id: UUID, import_id: UUID
+    ) -> ExternalImportStageOutput:
+        portfolio = await self._port_repo.get_by_id(
+            user_id=user_id, portfolio_id=portfolio_id
+        )
+        if portfolio is None:
+            raise NotFoundError("Portfolio not found.")
+        row = await self._repo.get_import_by_id(
+            user_id=user_id, portfolio_id=portfolio.id, import_id=import_id
+        )
+        if row is None:
+            raise NotFoundError("ExternalImport not found.")
+        return _to_stage_output(row)
+
+    async def cleanup_orphan_vault_files(self, *, user_id: UUID) -> int:
+        tokens = await self._repo.list_encrypted_vault_paths(user_id=user_id)
+        referenced: set[str] = set()
+        for tok in tokens:
+            try:
+                referenced.add(self._cipher.decrypt(tok))
+            except ValueError:
+                continue
+        return self._vault.cleanup_orphans(user_id=user_id, referenced_rel_paths=referenced)
