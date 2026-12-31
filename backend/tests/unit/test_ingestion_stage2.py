@@ -117,6 +117,24 @@ def test_parsers_csv_xlsx_and_cas_and_formula_rejection() -> None:
         with pytest.raises(InvalidFinancialValueError, match="not yet supported"):
             parse_import_bytes(source_type=cas_src, data=b"%PDF-1.4\n...")
 
+    # Multi-sheet XLSX workbooks must be rejected explicitly rather than silently omitting sheets.
+    buf_multi = io.BytesIO()
+    with zipfile.ZipFile(buf_multi, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>',
+        )
+        empty_sheet = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            "<sheetData/></worksheet>"
+        )
+        zf.writestr("xl/worksheets/sheet1.xml", empty_sheet)
+        zf.writestr("xl/worksheets/sheet2.xml", empty_sheet)
+    with pytest.raises(InvalidFinancialValueError, match="Multi-sheet XLSX"):
+        parse_import_bytes(source_type="generic_xlsx", data=buf_multi.getvalue())
+
 
 def test_xlsx_1900_and_1904_serial_dates() -> None:
     styles_xml = (
@@ -242,6 +260,50 @@ def test_normalization_decimal_precision_and_workflow_routing() -> None:
     assert not overlong_ref.is_valid
     assert overlong_ref.external_ref_id is None
     assert any(e["code"] == "EXTERNAL_REF_TOO_LONG" for e in overlong_ref.validation_errors)
+
+    explicit_unknown = normalize_parsed_row(
+        ParsedRawRow(
+            row_number=7,
+            source_type="groww_csv",
+            raw_fields={
+                "date": "2026-12-30",
+                "record_kind": "unknown",
+                "type": "Buy",
+                "isin": "INE002A01018",
+                "quantity": "1",
+                "price": "100.00",
+            },
+        )
+    )
+    assert explicit_unknown.record_kind == "unknown"
+    assert not explicit_unknown.is_valid
+    assert explicit_unknown.status == "INVALID"
+    assert any(
+        e["code"] == "EXPLICIT_UNKNOWN_RECORD_KIND"
+        for e in explicit_unknown.validation_errors
+    )
+
+    arbitrary_kind = normalize_parsed_row(
+        ParsedRawRow(
+            row_number=8,
+            source_type="groww_csv",
+            raw_fields={
+                "date": "2026-12-30",
+                "record_kind": "custom_unsupported",
+                "type": "Buy",
+                "isin": "INE002A01018",
+                "quantity": "1",
+                "price": "100.00",
+            },
+        )
+    )
+    assert arbitrary_kind.record_kind == "unknown"
+    assert not arbitrary_kind.is_valid
+    assert arbitrary_kind.status == "INVALID"
+    assert any(
+        e["code"] == "UNSUPPORTED_RECORD_KIND"
+        for e in arbitrary_kind.validation_errors
+    )
 
 
 def test_two_layer_deduplication_occurrence_and_fuzzy_matching() -> None:

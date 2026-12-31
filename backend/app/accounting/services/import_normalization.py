@@ -276,46 +276,64 @@ def normalize_parsed_row(raw: ParsedRawRow) -> NormalizedImportRow:
     record_kind = "unknown"
     txn_type: str | None = None
 
-    if raw_kind in RECORD_KIND_WORKFLOW_MATRIX and raw_kind != "unknown":
-        record_kind = raw_kind
-        if raw_kind in {"transaction", "dividend"}:
-            mapped = _LABEL_TO_KIND_AND_TYPE.get(raw_type)
-            if mapped is not None:
-                _, txn_type = mapped
-            elif raw_type.upper() in {t.value for t in FORBIDDEN_IMPORT_TXN_TYPES}:
-                errors.append(
-                    {
-                        "code": "FORBIDDEN_IMPORT_TXN_TYPE",
-                        "message": f"Transaction type {raw_type.upper()} cannot be imported directly.",
-                    }
-                )
-            elif raw_type.upper() in {t.value for t in CORPORATE_ACTION_IMPORT_TYPES}:
-                record_kind = "corporate_action"
-                txn_type = raw_type.upper()
-            else:
-                errors.append(
-                    {
-                        "code": "UNKNOWN_RECORD_KIND_OR_TXN_TYPE",
-                        "message": f"Unsupported transaction type {raw_type!r}.",
-                    }
-                )
-        elif raw_kind == "corporate_action":
-            mapped_ca = _LABEL_TO_KIND_AND_TYPE.get(raw_type)
-            if (
-                mapped_ca is not None
-                and mapped_ca[0] == "corporate_action"
-                and mapped_ca[1] in {t.value for t in CORPORATE_ACTION_IMPORT_TYPES}
-            ):
-                txn_type = mapped_ca[1]
-            elif raw_type.upper() in {t.value for t in CORPORATE_ACTION_IMPORT_TYPES}:
-                txn_type = raw_type.upper()
-            else:
-                errors.append(
-                    {
-                        "code": "WORKFLOW_MATRIX_VIOLATION",
-                        "message": f"Unsupported corporate_action type {raw_type!r}; allowed: SPLIT, BONUS, MERGER, REINVESTMENT.",
-                    }
-                )
+    if raw_kind != "":
+        if raw_kind == "unknown":
+            errors.append(
+                {
+                    "code": "EXPLICIT_UNKNOWN_RECORD_KIND",
+                    "message": "Explicit record_kind='unknown' is non-committable and always INVALID.",
+                }
+            )
+        elif raw_kind not in RECORD_KIND_WORKFLOW_MATRIX:
+            errors.append(
+                {
+                    "code": "UNSUPPORTED_RECORD_KIND",
+                    "message": f"Unsupported explicit record_kind {raw_kind!r}.",
+                }
+            )
+        else:
+            record_kind = raw_kind
+            if raw_kind in {"transaction", "dividend"}:
+                mapped = _LABEL_TO_KIND_AND_TYPE.get(raw_type)
+                if mapped is not None:
+                    _, txn_type = mapped
+                elif raw_type.upper() in {t.value for t in FORBIDDEN_IMPORT_TXN_TYPES}:
+                    errors.append(
+                        {
+                            "code": "FORBIDDEN_IMPORT_TXN_TYPE",
+                            "message": f"Transaction type {raw_type.upper()} cannot be imported directly.",
+                        }
+                    )
+                elif raw_type.upper() in {t.value for t in CORPORATE_ACTION_IMPORT_TYPES}:
+                    record_kind = "corporate_action"
+                    txn_type = raw_type.upper()
+                else:
+                    errors.append(
+                        {
+                            "code": "UNKNOWN_RECORD_KIND_OR_TXN_TYPE",
+                            "message": f"Unsupported transaction type {raw_type!r}.",
+                        }
+                    )
+            elif raw_kind == "corporate_action":
+                mapped_ca = _LABEL_TO_KIND_AND_TYPE.get(raw_type)
+                if (
+                    mapped_ca is not None
+                    and mapped_ca[0] == "corporate_action"
+                    and mapped_ca[1] in {t.value for t in CORPORATE_ACTION_IMPORT_TYPES}
+                ):
+                    txn_type = mapped_ca[1]
+                elif raw_type.upper() in {t.value for t in CORPORATE_ACTION_IMPORT_TYPES}:
+                    txn_type = raw_type.upper()
+                else:
+                    errors.append(
+                        {
+                            "code": "WORKFLOW_MATRIX_VIOLATION",
+                            "message": (
+                                f"Unsupported corporate_action type {raw_type!r}; "
+                                "allowed: SPLIT, BONUS, MERGER, REINVESTMENT."
+                            ),
+                        }
+                    )
     else:
         mapped = _LABEL_TO_KIND_AND_TYPE.get(raw_type)
         if mapped is not None:

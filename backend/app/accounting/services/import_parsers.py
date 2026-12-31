@@ -251,6 +251,10 @@ def _parse_xlsx_bytes(*, source_type: str, data: bytes) -> list[ParsedRawRow]:
         )
         if not sheet_names:
             raise InvalidFinancialValueError("XLSX workbook contains no worksheets.")
+        if len(sheet_names) > 1:
+            raise InvalidFinancialValueError(
+                "Multi-sheet XLSX workbooks are not supported; consolidate data into a single worksheet."
+            )
 
         # Pass 1: strict formula check across all worksheets before reading values.
         for sheet_name in sheet_names:
@@ -299,6 +303,10 @@ def _parse_xlsx_bytes(*, source_type: str, data: bytes) -> list[ParsedRawRow]:
                 if col_idx > max_col:
                     max_col = col_idx
             if any(v.strip() for v in row_cells.values()):
+                if len(extracted_rows) >= _MAX_IMPORT_ROWS + 1:
+                    raise InvalidFinancialValueError(
+                        f"Import exceeds maximum allowed data rows ({_MAX_IMPORT_ROWS})."
+                    )
                 extracted_rows.append((row_num, row_cells))
 
     if not extracted_rows:
