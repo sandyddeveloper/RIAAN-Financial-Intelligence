@@ -54,6 +54,8 @@ class ExistingLedgerCandidate:
     trade_date: date
     currency: str
     net_amount: Decimal
+    quantity: Decimal = _ZERO_QTY
+    unit_price: Decimal = _ZERO_PRICE
 
 
 def compute_candidate_dedup_hash(
@@ -148,12 +150,12 @@ def classify_batch_duplicates(
     portfolio_id: UUID,
     account_id: UUID | None,
     source_type: str,
-    existing_ext_refs: set[tuple[str, str]],
+    existing_ext_refs: dict[tuple[str, str], list[ExistingLedgerCandidate]],
     existing_economic_counts: dict[EconomicTupleKey, int],
     fuzzy_candidates: list[ExistingLedgerCandidate],
 ) -> None:
     """Assign ``candidate_dedup_hash`` and duplicate status deterministically in place."""
-    seen_ext_refs_in_batch: set[tuple[str, str]] = set()
+    seen_ext_refs_in_batch: dict[tuple[str, str], list[EconomicTupleKey]] = {}
     no_ref_groups: dict[EconomicTupleKey, list[NormalizedImportRow]] = {}
 
     for row in rows:
@@ -196,10 +198,47 @@ def classify_batch_duplicates(
                 occurrence_index=0,
             )
             ref_key = (source_type, row.external_ref_id)
-            if ref_key in existing_ext_refs or ref_key in seen_ext_refs_in_batch:
-                row.status = "DUPLICATE_EXACT"
+            row_econ_key = build_economic_tuple_key(
+                portfolio_id=portfolio_id,
+                account_id=account_id,
+                instrument_id=row.instrument_id,
+                txn_type=row.txn_type,
+                trade_date=row.trade_date,
+                quantity=row.quantity,
+                unit_price=row.unit_price,
+                net_amount=row.net_amount,
+                currency=row.currency,
+            )
+            ledger_matches = existing_ext_refs.get(ref_key, [])
+            if ledger_matches:
+                exact_ledger = any(
+                    build_economic_tuple_key(
+                        portfolio_id=portfolio_id,
+                        account_id=account_id,
+                        instrument_id=c.instrument_id,
+                        txn_type=c.txn_type,
+                        trade_date=c.trade_date,
+                        quantity=c.quantity,
+                        unit_price=c.unit_price,
+                        net_amount=c.net_amount,
+                        currency=c.currency,
+                    )
+                    == row_econ_key
+                    for c in ledger_matches
+                )
+                if exact_ledger:
+                    row.status = "DUPLICATE_EXACT"
+                else:
+                    row.status = "DUPLICATE_SUSPECTED"
+                    row.suspected_match_txn_id = str(ledger_matches[0].txn_id)
+            elif ref_key in seen_ext_refs_in_batch:
+                if row_econ_key in seen_ext_refs_in_batch[ref_key]:
+                    row.status = "DUPLICATE_EXACT"
+                else:
+                    row.status = "DUPLICATE_SUSPECTED"
+                seen_ext_refs_in_batch[ref_key].append(row_econ_key)
             else:
-                seen_ext_refs_in_batch.add(ref_key)
+                seen_ext_refs_in_batch[ref_key] = [row_econ_key]
                 fuzzy = _find_fuzzy_match(
                     row=row, source_type=source_type, fuzzy_candidates=fuzzy_candidates
                 )

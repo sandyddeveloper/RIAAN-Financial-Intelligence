@@ -319,10 +319,12 @@ async def test_stage2_parse_normalize_dedup_and_reversal_exclusion_pg(
             )
             await s.commit()
 
-        # 3. Parse a second CSV testing exact ref dup, no-ref occurrence dup, fuzzy match, and reversed-txn exclusion
+        # 3. Parse a second CSV testing exact ref dup, partial-fill ref conflict, no-ref occurrence dup,
+        # and reversed-txn exclusion
         csv_2 = (
             "date,type,isin,quantity,price,order_id\n"
             f"2026-12-10,Buy,{isin},2,1000.00,LEDGER-REF-1\n"
+            f"2026-12-10,Buy,{isin},5,1000.00,LEDGER-REF-1\n"
             f"2026-12-10,Buy,{isin},2,1000.00,\n"
             f"2026-12-10,Buy,{isin},2,1000.00,\n"
             f"2026-12-15,Buy,{isin},3,1000.00,REV-REF-9\n"
@@ -344,7 +346,7 @@ async def test_stage2_parse_normalize_dedup_and_reversal_exclusion_pg(
                 user_id=user_id, portfolio_id=portfolio_id, import_id=staged2.id
             )
             assert parsed2.status == "VALIDATED"
-            assert parsed2.duplicate_rows == 3
+            assert parsed2.duplicate_rows == 4
             assert parsed2.valid_rows == 1
             await s.commit()
 
@@ -361,7 +363,8 @@ async def test_stage2_parse_normalize_dedup_and_reversal_exclusion_pg(
                 .all()
             )
             assert [r.status for r in recs2] == [
-                "DUPLICATE_EXACT",     # LEDGER-REF-1 matches existing external_ref_id
+                "DUPLICATE_EXACT",     # LEDGER-REF-1 with matching economics
+                "DUPLICATE_SUSPECTED", # LEDGER-REF-1 partial fill with conflicting qty -> requires review
                 "DUPLICATE_EXACT",     # no-ref occurrence 1 <= E=1
                 "DUPLICATE_SUSPECTED", # no-ref occurrence 2 > E=1
                 "VALID",               # REV-REF-9 was reversed -> excluded from dedup!

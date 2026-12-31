@@ -116,8 +116,6 @@ _LABEL_TO_KIND_AND_TYPE: dict[str, tuple[str, str | None]] = {
     "bonus": ("corporate_action", TxnType.BONUS.value),
     "merger": ("corporate_action", TxnType.MERGER.value),
     "reinvestment": ("corporate_action", TxnType.REINVESTMENT.value),
-    "rights": ("corporate_action", "RIGHTS_ISSUE"),
-    "demerger": ("corporate_action", "DEMERGER"),
     "holding": ("holding_snapshot", None),
     "holding_snapshot": ("holding_snapshot", None),
     "closing_balance": ("holding_snapshot", None),
@@ -302,7 +300,22 @@ def normalize_parsed_row(raw: ParsedRawRow) -> NormalizedImportRow:
                     }
                 )
         elif raw_kind == "corporate_action":
-            txn_type = raw_type.upper() or None
+            mapped_ca = _LABEL_TO_KIND_AND_TYPE.get(raw_type)
+            if (
+                mapped_ca is not None
+                and mapped_ca[0] == "corporate_action"
+                and mapped_ca[1] in {t.value for t in CORPORATE_ACTION_IMPORT_TYPES}
+            ):
+                txn_type = mapped_ca[1]
+            elif raw_type.upper() in {t.value for t in CORPORATE_ACTION_IMPORT_TYPES}:
+                txn_type = raw_type.upper()
+            else:
+                errors.append(
+                    {
+                        "code": "WORKFLOW_MATRIX_VIOLATION",
+                        "message": f"Unsupported corporate_action type {raw_type!r}; allowed: SPLIT, BONUS, MERGER, REINVESTMENT.",
+                    }
+                )
     else:
         mapped = _LABEL_TO_KIND_AND_TYPE.get(raw_type)
         if mapped is not None:
@@ -322,16 +335,17 @@ def normalize_parsed_row(raw: ParsedRawRow) -> NormalizedImportRow:
                 }
             )
 
-    # Enforce matrix rule for transaction/dividend
-    if record_kind in {"transaction", "dividend"} and txn_type is not None:
+    # Enforce matrix rule for transaction/dividend/corporate_action
+    if record_kind in {"transaction", "dividend", "corporate_action"}:
         allowed = RECORD_KIND_WORKFLOW_MATRIX[record_kind]["allowed_txn_types"]
-        if txn_type not in {t.value for t in allowed}:
-            errors.append(
-                {
-                    "code": "WORKFLOW_MATRIX_VIOLATION",
-                    "message": f"{txn_type} is not permitted for record_kind={record_kind}.",
-                }
-            )
+        if txn_type is None or txn_type not in {t.value for t in allowed}:
+            if not any(e["code"] == "WORKFLOW_MATRIX_VIOLATION" for e in errors):
+                errors.append(
+                    {
+                        "code": "WORKFLOW_MATRIX_VIOLATION",
+                        "message": f"{txn_type!r} is not permitted for record_kind={record_kind}.",
+                    }
+                )
 
     # Date / Timestamp
     raw_date = _lookup(
@@ -463,6 +477,14 @@ def normalize_parsed_row(raw: ParsedRawRow) -> NormalizedImportRow:
     ext_ref = _lookup(
         fields, "external_ref_id", "order_id", "trade_id", "exchange_order_id", "ref_id"
     )
+    if ext_ref is not None and len(ext_ref) > 120:
+        errors.append(
+            {
+                "code": "EXTERNAL_REF_TOO_LONG",
+                "message": "external_ref_id exceeds maximum length of 120 characters.",
+            }
+        )
+        ext_ref = None
 
     row = NormalizedImportRow(
         row_number=raw.row_number,
@@ -477,7 +499,7 @@ def normalize_parsed_row(raw: ParsedRawRow) -> NormalizedImportRow:
         fees_amount=fees_amount,
         taxes_amount=taxes_amount,
         net_amount=net_amount,
-        external_ref_id=ext_ref[:120] if ext_ref else None,
+        external_ref_id=ext_ref,
         instrument_hints=hints,
         instrument_id=None,
         validation_errors=errors,

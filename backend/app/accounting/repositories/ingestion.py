@@ -189,19 +189,59 @@ class IngestionRepository:
 
     async def get_non_reversed_external_refs(
         self, *, user_id: UUID, portfolio_id: UUID, account_id: UUID
-    ) -> set[tuple[str, str]]:
+    ) -> dict[tuple[str, str], list[ExistingLedgerCandidate]]:
         from sqlalchemy.orm import aliased
 
         rev = aliased(Transaction)
-        stmt = select(Transaction.source_type, Transaction.external_ref_id).where(
-            Transaction.user_id == user_id,
-            Transaction.portfolio_id == portfolio_id,
-            Transaction.account_id == account_id,
-            Transaction.is_reversal.is_(False),
-            Transaction.external_ref_id.is_not(None),
-            ~exists().where(rev.reverses_txn_id == Transaction.id),
+        asset_entry = aliased(TransactionEntry)
+        stmt = (
+            select(
+                Transaction.id,
+                Transaction.source_type,
+                Transaction.external_ref_id,
+                Transaction.txn_type,
+                Transaction.trade_date,
+                Transaction.currency,
+                Transaction.net_amount,
+                asset_entry.instrument_id,
+                asset_entry.quantity,
+                asset_entry.unit_price,
+            )
+            .outerjoin(
+                asset_entry,
+                and_(
+                    asset_entry.transaction_id == Transaction.id,
+                    asset_entry.entry_account_type == "ASSET_POSITION",
+                    asset_entry.instrument_id.is_not(None),
+                ),
+            )
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.portfolio_id == portfolio_id,
+                Transaction.account_id == account_id,
+                Transaction.is_reversal.is_(False),
+                Transaction.external_ref_id.is_not(None),
+                ~exists().where(rev.reverses_txn_id == Transaction.id),
+            )
         )
-        return {(r.source_type, r.external_ref_id) for r in (await self._db.execute(stmt)).all()}
+        grouped: dict[tuple[str, str], list[ExistingLedgerCandidate]] = {}
+        for r in (await self._db.execute(stmt)).all():
+            key = (r.source_type, r.external_ref_id)
+            grouped.setdefault(key, []).append(
+                ExistingLedgerCandidate(
+                    txn_id=r.id,
+                    source_type=r.source_type,
+                    external_ref_id=r.external_ref_id,
+                    instrument_id=r.instrument_id,
+                    txn_type=r.txn_type,
+                    trade_date=r.trade_date,
+                    currency=r.currency,
+                    net_amount=r.net_amount,
+                    quantity=r.quantity if r.quantity is not None else Decimal("0"),
+                    unit_price=r.unit_price if r.unit_price is not None else Decimal("0"),
+                )
+            )
+        return grouped
 
     async def get_non_reversed_economic_counts(
         self, *, user_id: UUID, portfolio_id: UUID, account_id: UUID

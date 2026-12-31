@@ -460,7 +460,8 @@ class ImportFoundationService:
         if portfolio is None:
             raise NotFoundError("Portfolio not found.")
 
-        await self._port_repo.acquire_portfolio_lock(portfolio_id=portfolio.id)
+        # Stage 2 uses only the import-row lock (SELECT ... FOR UPDATE) so unrelated
+        # portfolio operations are never blocked during parsing and instrument lookup.
         imp = await self._repo.get_import_for_update(
             user_id=user_id, portfolio_id=portfolio.id, import_id=import_id
         )
@@ -542,7 +543,7 @@ class ImportFoundationService:
                 else []
             )
         else:
-            existing_ext_refs = set()
+            existing_ext_refs = {}
             existing_economic_counts = {}
             fuzzy_candidates = []
 

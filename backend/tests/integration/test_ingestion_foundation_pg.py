@@ -124,16 +124,21 @@ async def test_stage1_providers_vault_raw_upload_guards_and_failed_audit_pg(
     db_engine: AsyncEngine,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner_hdr, viewer_hdr, owner_id = await _seed_users_and_connections(db_engine)
     vault_dir = tmp_path / "vault"
+    isolated_tmp = tmp_path / "isolated_tmp"
+    isolated_tmp.mkdir()
+    for env_var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(env_var, str(isolated_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(isolated_tmp))
+
     settings = make_test_settings(vault_dir=str(vault_dir), max_import_bytes=4096)
     app = create_app(settings=settings)
     factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
 
     caplog.set_level(logging.INFO)
-    tmp_root = Path(tempfile.gettempdir())
-    before_tmp = {p.name for p in tmp_root.iterdir()}
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
@@ -436,8 +441,7 @@ async def test_stage1_providers_vault_raw_upload_guards_and_failed_audit_pg(
                 assert preserved.total_rows == 1
                 assert (await verify_audit_chain(s)).valid is True
 
-    # Verify zero plaintext temp files created and zero secrets/CSV data in logs.
-    after_tmp = {p.name for p in tmp_root.iterdir()}
-    assert after_tmp == before_tmp
+    # Verify zero plaintext temp files created in isolated temp dir and zero secrets/CSV data in logs.
+    assert list(isolated_tmp.iterdir()) == []
     assert "SuperSecretPdfPassword99" not in caplog.text
     assert "1850.50" not in caplog.text

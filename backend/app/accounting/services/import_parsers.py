@@ -1,10 +1,11 @@
 """Pure, plaintext-in-memory parsers for Stage 2 financial statement imports.
 
 Supports:
-- ``groww_csv`` / ``generic_csv`` (UTF-8 / UTF-8-SIG CSV)
-- ``groww_xlsx`` / ``generic_xlsx`` (OOXML ZIP/XML, two-pass formula-free)
-- ``cas_cams`` / ``cas_kfintech`` / ``cas_nsdl_cdsl`` (CAS foundation text/stream parser)
+- ``groww_csv`` / ``generic_csv`` (streaming UTF-8 / UTF-8-SIG CSV)
+- ``groww_xlsx`` / ``generic_xlsx`` (OOXML ZIP/XML, two-pass formula-free, 1900/1904 dates)
 
+CAS PDF source types (``cas_cams``, ``cas_kfintech``, ``cas_nsdl_cdsl``) are explicitly
+marked as unsupported foundations until in-memory PDF extraction is implemented.
 All parsing operates strictly on in-memory ``bytes`` without touching disk.
 """
 
@@ -15,13 +16,22 @@ import io
 import re
 import zipfile
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from xml.etree import ElementTree as ET
 
 from app.accounting.errors import InvalidFinancialValueError
 
 _MAX_IMPORT_ROWS = 50_000
 _CELL_REF_RE = re.compile(r"^([A-Z]+)(\d+)$")
-_CAS_KV_RE = re.compile(r"([A-Za-z0-9_]+)\s*=\s*([^|]+)")
+_QUOTED_OR_BRACKET_RE = re.compile(r'"[^"]*"|\[[^\]]*\]')
+_DATE_TOKEN_RE = re.compile(r"[ymdhMs]", re.IGNORECASE)
+_BUILTIN_DATE_NUM_FMTS: frozenset[int] = frozenset(
+    set(range(14, 23)) | set(range(27, 37)) | {45, 46, 47} | set(range(50, 59))
+)
+_UNSUPPORTED_CAS_SOURCES: frozenset[str] = frozenset(
+    {"cas_cams", "cas_kfintech", "cas_nsdl_cdsl"}
+)
 
 
 @dataclass(frozen=True)
@@ -48,31 +58,36 @@ def _parse_csv_bytes(*, source_type: str, data: bytes) -> list[ParsedRawRow]:
 
     reader = csv.reader(io.StringIO(text, newline=""))
     try:
-        rows = list(reader)
+        header_row = next(reader, None)
     except csv.Error as exc:
         raise InvalidFinancialValueError(f"Malformed CSV structure: {exc}") from exc
 
-    if not rows:
+    if header_row is None:
         raise InvalidFinancialValueError("CSV payload contains no header row.")
 
-    raw_headers = [h.strip() for h in rows[0]]
+    raw_headers = [h.strip() for h in header_row]
     if not any(raw_headers):
         raise InvalidFinancialValueError("CSV header row is empty.")
 
     parsed: list[ParsedRawRow] = []
-    for idx, row in enumerate(rows[1:], start=2):
-        if len(parsed) >= _MAX_IMPORT_ROWS:
-            raise InvalidFinancialValueError(
-                f"Import exceeds maximum allowed data rows ({_MAX_IMPORT_ROWS})."
-            )
-        if not any(cell.strip() for cell in row):
-            continue
-        fields: dict[str, str] = {}
-        for col_idx, header in enumerate(raw_headers):
-            if not header:
+    try:
+        for idx, row in enumerate(reader, start=2):
+            if not any(cell.strip() for cell in row):
                 continue
-            fields[header] = row[col_idx].strip() if col_idx < len(row) else ""
-        parsed.append(ParsedRawRow(row_number=idx, raw_fields=fields, source_type=source_type))
+            if len(parsed) >= _MAX_IMPORT_ROWS:
+                raise InvalidFinancialValueError(
+                    f"Import exceeds maximum allowed data rows ({_MAX_IMPORT_ROWS})."
+                )
+            fields: dict[str, str] = {}
+            for col_idx, header in enumerate(raw_headers):
+                if not header:
+                    continue
+                fields[header] = row[col_idx].strip() if col_idx < len(row) else ""
+            parsed.append(
+                ParsedRawRow(row_number=idx, raw_fields=fields, source_type=source_type)
+            )
+    except csv.Error as exc:
+        raise InvalidFinancialValueError(f"Malformed CSV structure: {exc}") from exc
 
     if not parsed:
         raise InvalidFinancialValueError("CSV payload contains no data rows.")
@@ -92,9 +107,94 @@ def _read_xlsx_shared_strings(zf: zipfile.ZipFile) -> list[str]:
     return strings
 
 
-def _extract_xlsx_cell_value(cell: ET.Element, shared_strings: list[str]) -> str:
+def _is_1904_date_system(zf: zipfile.ZipFile) -> bool:
+    if "xl/workbook.xml" not in zf.namelist():
+        return False
+    root = ET.fromstring(zf.read("xl/workbook.xml"))
+    for elem in root.iter():
+        if elem.tag.rsplit("}", 1)[-1] == "workbookPr":
+            return elem.attrib.get("date1904", "0").strip().lower() in {"1", "true"}
+    return False
+
+
+def _is_custom_date_format(fmt_code: str) -> bool:
+    cleaned = _QUOTED_OR_BRACKET_RE.sub("", fmt_code)
+    return bool(_DATE_TOKEN_RE.search(cleaned))
+
+
+def _read_xlsx_date_style_indices(zf: zipfile.ZipFile) -> set[int]:
+    if "xl/styles.xml" not in zf.namelist():
+        return set()
+    root = ET.fromstring(zf.read("xl/styles.xml"))
+    date_num_fmts = set(_BUILTIN_DATE_NUM_FMTS)
+    for elem in root.iter():
+        if elem.tag.rsplit("}", 1)[-1] == "numFmt":
+            fmt_id_raw = elem.attrib.get("numFmtId")
+            fmt_code = elem.attrib.get("formatCode", "")
+            if fmt_id_raw is not None and _is_custom_date_format(fmt_code):
+                try:
+                    date_num_fmts.add(int(fmt_id_raw))
+                except ValueError:
+                    pass
+
+    date_xf_indices: set[int] = set()
+    for elem in root.iter():
+        if elem.tag.rsplit("}", 1)[-1] == "cellXfs":
+            xf_idx = 0
+            for child in elem:
+                if child.tag.rsplit("}", 1)[-1] != "xf":
+                    continue
+                fmt_id_raw = child.attrib.get("numFmtId")
+                if fmt_id_raw is not None:
+                    try:
+                        if int(fmt_id_raw) in date_num_fmts:
+                            date_xf_indices.add(xf_idx)
+                    except ValueError:
+                        pass
+                xf_idx += 1
+    return date_xf_indices
+
+
+def _excel_serial_to_iso(serial_raw: str, *, is_1904: bool) -> str:
+    try:
+        serial = Decimal(serial_raw)
+    except InvalidOperation as exc:
+        raise InvalidFinancialValueError(
+            f"Unsupported Excel date serial {serial_raw!r}."
+        ) from exc
+    if not serial.is_finite() or serial < 0 or serial > Decimal("2958465"):
+        raise InvalidFinancialValueError(
+            f"Excel date serial {serial_raw!r} is out of supported range."
+        )
+    days = int(serial)
+    frac = serial - days
+    if is_1904:
+        base_date = date(1904, 1, 1) + timedelta(days=days)
+    else:
+        if days == 60:
+            raise InvalidFinancialValueError("Invalid Excel 1900 leap-day serial 60.")
+        if days < 60:
+            base_date = date(1899, 12, 31) + timedelta(days=days)
+        else:
+            base_date = date(1899, 12, 30) + timedelta(days=days)
+
+    if frac > 0:
+        seconds = int((frac * Decimal("86400")).to_integral_value())
+        dt = datetime(
+            base_date.year, base_date.month, base_date.day, tzinfo=timezone.utc
+        ) + timedelta(seconds=seconds)
+        return dt.isoformat()
+    return base_date.isoformat()
+
+
+def _extract_xlsx_cell_value(
+    cell: ET.Element,
+    shared_strings: list[str],
+    *,
+    date_xf_indices: set[int],
+    is_1904: bool,
+) -> str:
     cell_type = cell.attrib.get("t", "")
-    # Pass 1 already rejects <f>, but guard defensively here as well.
     for child in cell:
         tag = child.tag.rsplit("}", 1)[-1]
         if tag == "f":
@@ -125,6 +225,15 @@ def _extract_xlsx_cell_value(cell: ET.Element, shared_strings: list[str]) -> str
         return "TRUE" if raw_val == "1" else "FALSE"
     if raw_val.startswith("="):
         raise InvalidFinancialValueError("XLSX cell formula rejected.")
+
+    if cell_type in {"", "n"}:
+        style_raw = cell.attrib.get("s")
+        if style_raw is not None:
+            try:
+                if int(style_raw) in date_xf_indices:
+                    return _excel_serial_to_iso(raw_val, is_1904=is_1904)
+            except ValueError:
+                pass
     return raw_val
 
 
@@ -157,8 +266,10 @@ def _parse_xlsx_bytes(*, source_type: str, data: bytes) -> list[ParsedRawRow]:
                         "XLSX contains formula-like cell value, which is rejected."
                     )
 
-        # Pass 2: read static cell values from the primary worksheet.
+        # Pass 2: read static cell values & Excel 1900/1904 date styles from primary worksheet.
         shared_strings = _read_xlsx_shared_strings(zf)
+        is_1904 = _is_1904_date_system(zf)
+        date_xf_indices = _read_xlsx_date_style_indices(zf)
         sheet_root = ET.fromstring(zf.read(sheet_names[0]))
         extracted_rows: list[tuple[int, dict[int, str]]] = []
         max_col = 0
@@ -178,7 +289,12 @@ def _parse_xlsx_bytes(*, source_type: str, data: bytes) -> list[ParsedRawRow]:
                     if match is not None
                     else len(row_cells)
                 )
-                val = _extract_xlsx_cell_value(cell, shared_strings)
+                val = _extract_xlsx_cell_value(
+                    cell,
+                    shared_strings,
+                    date_xf_indices=date_xf_indices,
+                    is_1904=is_1904,
+                )
                 row_cells[col_idx] = val
                 if col_idx > max_col:
                     max_col = col_idx
@@ -214,38 +330,6 @@ def _parse_xlsx_bytes(*, source_type: str, data: bytes) -> list[ParsedRawRow]:
     return parsed
 
 
-def _parse_cas_foundation_bytes(*, source_type: str, data: bytes) -> list[ParsedRawRow]:
-    """Foundation parser for CAS statements (CAMS / KFintech / NSDL-CDSL).
-
-    Extracts structured ``key=value | ...`` lines from normalized CAS text/PDF
-    streams without writing any plaintext to disk.
-    """
-    text = data.decode("latin-1")
-    parsed: list[ParsedRawRow] = []
-    for line_no, raw_line in enumerate(text.splitlines(), start=1):
-        line = raw_line.strip()
-        if not line or line.startswith("%") or "CAS_ROW|" not in line:
-            continue
-        payload = line.split("CAS_ROW|", 1)[1]
-        fields: dict[str, str] = {}
-        for key, val in _CAS_KV_RE.findall(payload):
-            fields[key.strip()] = val.strip()
-        if fields:
-            if len(parsed) >= _MAX_IMPORT_ROWS:
-                raise InvalidFinancialValueError(
-                    f"CAS import exceeds maximum allowed data rows ({_MAX_IMPORT_ROWS})."
-                )
-            parsed.append(
-                ParsedRawRow(row_number=line_no, raw_fields=fields, source_type=source_type)
-            )
-
-    if not parsed:
-        raise InvalidFinancialValueError(
-            f"No parseable CAS records found in {source_type} payload."
-        )
-    return parsed
-
-
 def parse_import_bytes(*, source_type: str, data: bytes) -> list[ParsedRawRow]:
     """Parse uploaded statement bytes into raw rows deterministically in memory."""
     if not data:
@@ -254,6 +338,9 @@ def parse_import_bytes(*, source_type: str, data: bytes) -> list[ParsedRawRow]:
         return _parse_csv_bytes(source_type=source_type, data=data)
     if source_type in {"groww_xlsx", "generic_xlsx"}:
         return _parse_xlsx_bytes(source_type=source_type, data=data)
-    if source_type in {"cas_cams", "cas_kfintech", "cas_nsdl_cdsl"}:
-        return _parse_cas_foundation_bytes(source_type=source_type, data=data)
+    if source_type in _UNSUPPORTED_CAS_SOURCES:
+        raise InvalidFinancialValueError(
+            f"CAS PDF parsing for {source_type!r} is not yet supported; "
+            "upload a Groww or Generic CSV/XLSX statement."
+        )
     raise InvalidFinancialValueError(f"No Stage 2 parser available for source_type {source_type!r}.")
