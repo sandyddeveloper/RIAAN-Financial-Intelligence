@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from app.accounting.errors import InvalidFinancialValueError
+from app.accounting.repositories.ingestion import IngestionRepository
+from app.accounting.services.ingestion_service import ImportFoundationService
 from app.accounting.services.vault import EncryptedFileVault
 from app.core.audit import verify_audit_chain
 from app.core.crypto import SecretCipher
@@ -17,6 +23,7 @@ from app.db.models.accounting import ExternalImport
 from app.db.models.connections import BrokerConnection
 from app.db.models.user import AuthSession, User
 from app.main import create_app
+from cryptography.fernet import Fernet
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -269,13 +276,93 @@ async def test_stage1_providers_vault_raw_upload_guards_and_failed_audit_pg(
                 audit_res = await verify_audit_chain(s)
                 assert audit_res.valid is True
 
-            # 7. Orphan vault cleanup removes unreferenced .enc/.enc.tmp while keeping valid .enc.
+            # 7. Orphan vault cleanup removes unreferenced .enc & stale .enc.tmp while keeping valid .enc & fresh .enc.tmp.
             (vault_dir / str(owner_id) / "stale_orphan.enc").write_bytes(b"orphan")
-            (vault_dir / str(owner_id) / "crashed.enc.tmp").write_bytes(b"tmp")
+            stale_tmp = vault_dir / str(owner_id) / "crashed.enc.tmp"
+            stale_tmp.write_bytes(b"tmp")
+            old_ts = time.time() - 600
+            os.utime(stale_tmp, (old_ts, old_ts))
+            fresh_tmp = vault_dir / str(owner_id) / "active_upload.enc.tmp"
+            fresh_tmp.write_bytes(b"active")
+
             clean_res = await client.post(f"{_PREFIX}/vault/cleanup-orphans", headers=owner_hdr)
             assert clean_res.status_code == 200
             assert clean_res.json()["data"]["removed_files"] == 2
             assert len(list((vault_dir / str(owner_id)).glob("*.enc"))) == 1
+            assert fresh_tmp.exists()
+            fresh_tmp.unlink()
+
+            # 8. Fail-closed orphan cleanup when decryption key does not match DB token.
+            wrong_cipher = SecretCipher(Fernet.generate_key().decode("utf-8"))
+            async with factory() as s:
+                async with s.begin():
+                    svc = ImportFoundationService(
+                        s, cipher=wrong_cipher, vault=EncryptedFileVault(vault_dir)
+                    )
+                    with pytest.raises(InvalidFinancialValueError, match="aborting orphan cleanup"):
+                        await svc.cleanup_orphan_vault_files(user_id=owner_id)
+            assert len(list((vault_dir / str(owner_id)).glob("*.enc"))) == 1
+
+            # 9. Concurrent upload deduplication: same portfolio (1 created + 1 replay) & cross-portfolio (1 created + 1 409).
+            conc_csv = b"date,symbol,qty,price\n2026-12-31,TCS,5,4100.00\n"
+            r_a, r_b = await asyncio.gather(
+                client.post(
+                    f"{_PREFIX}/portfolios/{p1}/imports",
+                    headers={**owner_hdr, "Content-Type": "text/csv"},
+                    params={"source_type": "groww_csv", "original_filename": "conc1.csv"},
+                    content=conc_csv,
+                ),
+                client.post(
+                    f"{_PREFIX}/portfolios/{p1}/imports",
+                    headers={**owner_hdr, "Content-Type": "text/csv"},
+                    params={"source_type": "groww_csv", "original_filename": "conc1.csv"},
+                    content=conc_csv,
+                ),
+            )
+            assert r_a.status_code == 201 and r_b.status_code == 201
+            assert r_a.json()["data"]["id"] == r_b.json()["data"]["id"]
+            assert {r_a.json()["data"]["idempotent_replay"], r_b.json()["data"]["idempotent_replay"]} == {False, True}
+
+            cross_csv = b"date,symbol,qty,price\n2026-12-31,RELIANCE,3,2900.00\n"
+            c_a, c_b = await asyncio.gather(
+                client.post(
+                    f"{_PREFIX}/portfolios/{p1}/imports",
+                    headers={**owner_hdr, "Content-Type": "text/csv"},
+                    params={"source_type": "groww_csv", "original_filename": "cross.csv"},
+                    content=cross_csv,
+                ),
+                client.post(
+                    f"{_PREFIX}/portfolios/{p2}/imports",
+                    headers={**owner_hdr, "Content-Type": "text/csv"},
+                    params={"source_type": "groww_csv", "original_filename": "cross.csv"},
+                    content=cross_csv,
+                ),
+            )
+            assert sorted([c_a.status_code, c_b.status_code]) == [201, 409]
+
+            # 10. Cleanup waits for active upload holding shared vault lock.
+            lock_acquired = asyncio.Event()
+            release_upload = asyncio.Event()
+
+            async def _hold_shared_vault_lock() -> None:
+                async with factory() as s_lock:
+                    async with s_lock.begin():
+                        await IngestionRepository(s_lock).acquire_vault_shared_lock(user_id=owner_id)
+                        lock_acquired.set()
+                        await release_upload.wait()
+
+            holder_task = asyncio.create_task(_hold_shared_vault_lock())
+            await lock_acquired.wait()
+            cleanup_task = asyncio.create_task(
+                client.post(f"{_PREFIX}/vault/cleanup-orphans", headers=owner_hdr)
+            )
+            await asyncio.sleep(0.15)
+            assert not cleanup_task.done()
+            release_upload.set()
+            await holder_task
+            clean_after = await cleanup_task
+            assert clean_after.status_code == 200
+            assert len(list((vault_dir / str(owner_id)).glob("*.enc"))) == 3
 
     # Verify zero plaintext temp files created and zero secrets/CSV data in logs.
     after_tmp = {p.name for p in tmp_root.iterdir()}

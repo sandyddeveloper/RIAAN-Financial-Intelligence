@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.accounting import ExternalImport
@@ -69,6 +69,39 @@ class IngestionRepository:
         if user_id is not None:
             stmt = stmt.where(ExternalImport.user_id == user_id)
         return [p for p in (await self._db.execute(stmt)).scalars().all() if p]
+
+    async def acquire_import_sha_lock(self, *, user_id: UUID, file_sha256: str) -> None:
+        """Serialize concurrent uploads of the same ``(user_id, file_sha256)``."""
+        await self._db.execute(
+            text(
+                "SELECT pg_advisory_xact_lock("
+                "hashtextextended('riaan:import_sha:' || :key, 0)"
+                ")"
+            ),
+            {"key": f"{user_id}:{file_sha256}"},
+        )
+
+    async def acquire_vault_shared_lock(self, *, user_id: UUID) -> None:
+        """Acquire shared vault lock during active upload writes (allows concurrent uploads)."""
+        await self._db.execute(
+            text(
+                "SELECT pg_advisory_xact_lock_shared("
+                "hashtextextended('riaan:vault:' || :key, 0)"
+                ")"
+            ),
+            {"key": str(user_id)},
+        )
+
+    async def acquire_vault_exclusive_lock(self, *, user_id: UUID) -> None:
+        """Acquire exclusive vault lock for orphan cleanup (waits for active uploads)."""
+        await self._db.execute(
+            text(
+                "SELECT pg_advisory_xact_lock("
+                "hashtextextended('riaan:vault:' || :key, 0)"
+                ")"
+            ),
+            {"key": str(user_id)},
+        )
 
     async def add_import(self, row: ExternalImport) -> ExternalImport:
         self._db.add(row)

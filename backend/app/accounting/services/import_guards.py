@@ -95,24 +95,34 @@ def _validate_csv_payload(data: bytes) -> None:
     except UnicodeDecodeError as exc:
         raise InvalidFinancialValueError("CSV payload must be valid UTF-8 text.") from exc
 
-    reader = csv.reader(io.StringIO(text))
+    reader = csv.reader(io.StringIO(text, newline=""))
     row_count = 0
-    for row in reader:
-        row_count += 1
-        if row_count > _MAX_IMPORT_ROWS:
-            raise InvalidFinancialValueError(
-                f"CSV exceeds maximum allowed rows ({_MAX_IMPORT_ROWS})."
-            )
-        for cell in row:
-            if not cell:
-                continue
-            first = cell[0]
-            if first in {"=", "@", "\t", "\r"} or (
-                first in {"+", "-"} and not _is_signed_numeric_cell(cell)
-            ):
+    try:
+        for row in reader:
+            row_count += 1
+            if row_count > _MAX_IMPORT_ROWS:
                 raise InvalidFinancialValueError(
-                    "CSV contains potential formula-injection prefix and was rejected."
+                    f"CSV exceeds maximum allowed rows ({_MAX_IMPORT_ROWS})."
                 )
+            for cell in row:
+                if not cell:
+                    continue
+                if cell[0] in {"\t", "\r"}:
+                    raise InvalidFinancialValueError(
+                        "CSV contains potential formula-injection control prefix and was rejected."
+                    )
+                stripped = cell.lstrip(" \t\r\n\x0b\x0c")
+                if not stripped:
+                    continue
+                first = stripped[0]
+                if first in {"=", "@"} or (
+                    first in {"+", "-"} and not _is_signed_numeric_cell(stripped)
+                ):
+                    raise InvalidFinancialValueError(
+                        "CSV contains potential formula-injection prefix and was rejected."
+                    )
+    except csv.Error as exc:
+        raise InvalidFinancialValueError(f"Malformed CSV structure: {exc}") from exc
 
 
 def _validate_xlsx_payload(data: bytes) -> None:

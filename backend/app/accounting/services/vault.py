@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -93,20 +94,38 @@ class EncryptedFileVault:
         return False
 
     def cleanup_orphans(
-        self, *, user_id: UUID | None, referenced_rel_paths: set[str]
+        self,
+        *,
+        user_id: UUID | None,
+        referenced_rel_paths: set[str],
+        min_tmp_age_seconds: float = 300.0,
     ) -> int:
-        """Remove unreferenced ``.enc`` and ``.enc.tmp`` files from the vault."""
+        """Remove unreferenced ``.enc`` files and stale ``.enc.tmp`` files from the vault."""
         base = self._root / str(user_id) if user_id is not None else self._root
         if not base.exists():
             return 0
+        now = time.time()
         removed = 0
         for item in base.rglob("*"):
             if not item.is_file():
                 continue
-            if not (item.name.endswith(".enc") or item.name.endswith(".enc.tmp")):
+            if item.name.endswith(".enc.tmp"):
+                try:
+                    age = now - item.stat().st_mtime
+                except OSError:
+                    continue
+                if age < min_tmp_age_seconds:
+                    continue
+                try:
+                    item.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+                continue
+            if not item.name.endswith(".enc"):
                 continue
             rel = item.relative_to(self._root).as_posix()
-            if item.name.endswith(".enc.tmp") or rel not in referenced_rel_paths:
+            if rel not in referenced_rel_paths:
                 try:
                     item.unlink()
                     removed += 1

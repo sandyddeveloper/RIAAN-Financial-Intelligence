@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import os
+import time
 import zipfile
 from pathlib import Path
 from uuid import uuid4
@@ -60,16 +62,22 @@ def test_encrypted_vault_atomic_roundtrip_and_orphan_cleanup(tmp_path: Path) -> 
     assert b"INFY" not in disk_file.read_bytes()
     assert vault.read_decrypted(encrypted_path_token=token, cipher=cipher) == plaintext
 
-    # Orphan .enc and .enc.tmp cleanup
+    # Fresh .enc.tmp is preserved (active upload safety), stale .enc.tmp and orphan .enc are removed.
     orphan_enc = vault.root / str(uid) / "orphan.enc"
-    orphan_tmp = vault.root / str(uid) / "crashed.enc.tmp"
+    fresh_tmp = vault.root / str(uid) / "active.enc.tmp"
+    stale_tmp = vault.root / str(uid) / "crashed.enc.tmp"
     orphan_enc.write_bytes(b"junk")
-    orphan_tmp.write_bytes(b"tmp")
+    fresh_tmp.write_bytes(b"active")
+    stale_tmp.write_bytes(b"tmp")
+    old_ts = time.time() - 600
+    os.utime(stale_tmp, (old_ts, old_ts))
+
     removed = vault.cleanup_orphans(user_id=uid, referenced_rel_paths={rel_path})
     assert removed == 2
     assert disk_file.exists()
+    assert fresh_tmp.exists()
     assert not orphan_enc.exists()
-    assert not orphan_tmp.exists()
+    assert not stale_tmp.exists()
 
     with pytest.raises(ValueError, match="escapes"):
         vault.delete_relative_path("../outside.enc")
@@ -99,19 +107,27 @@ def test_import_guards_filename_mime_magic_macro_and_formula_checks() -> None:
             data=b"<html><script>alert(1)</script></html>",
         )
 
-    # CSV formula injection rejected; signed numeric cells allowed
-    with pytest.raises(InvalidFinancialValueError):
-        validate_import_payload(
-            source_type="groww_csv",
-            original_filename="bad.csv",
-            mime_type="text/csv",
-            data=b"symbol,note\nINFY,=CMD('calc')\n",
-        )
+    # CSV formula injection rejected (including leading whitespace/tabs/CR); signed numeric cells allowed
+    for bad_csv_bytes in (
+        b"symbol,note\nINFY,=CMD('calc')\n",
+        b"symbol,note\nINFY,  =CMD('calc')\n",
+        b"symbol,note\nINFY,\t=1+1\n",
+        b"symbol,note\nINFY,\r@SUM(1,2)\n",
+        b"symbol,note\nINFY,  +cmd|'/C calc'!A0\n",
+        b"symbol,note\nINFY,  -cmd\n",
+    ):
+        with pytest.raises(InvalidFinancialValueError):
+            validate_import_payload(
+                source_type="groww_csv",
+                original_filename="bad.csv",
+                mime_type="text/csv",
+                data=bad_csv_bytes,
+            )
     name, mime = validate_import_payload(
         source_type="groww_csv",
         original_filename="ok.csv",
         mime_type="text/csv",
-        data=b"symbol,pnl\nINFY,-1500.50\nTCS,+250.00\n",
+        data=b"symbol,pnl\nINFY, -1500.50 \nTCS, +250.00 \n",
     )
     assert name == "ok.csv"
     assert mime == "text/csv"

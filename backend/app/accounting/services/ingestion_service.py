@@ -258,6 +258,10 @@ class ImportFoundationService:
 
         file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
+        # Serialize concurrent uploads of the same (user_id, file_sha256) and coordinate with vault cleanup.
+        await self._repo.acquire_import_sha_lock(user_id=user_id, file_sha256=file_sha256)
+        await self._repo.acquire_vault_shared_lock(user_id=user_id)
+
         # Check batch-level SHA-256 deduplication before vault/guard writes.
         existing = await self._repo.get_import_by_sha256(
             user_id=user_id, file_sha256=file_sha256
@@ -332,6 +336,24 @@ class ImportFoundationService:
                 },
             )
             await self._db.flush()
+        except IntegrityError as exc:
+            self._vault.delete_relative_path(rel_path)
+            await self._db.rollback()
+            raced = await self._repo.get_import_by_sha256(
+                user_id=user_id, file_sha256=file_sha256
+            )
+            if raced is not None:
+                if (
+                    raced.portfolio_id == portfolio.id
+                    and raced.account_id == account_id
+                    and raced.status != "FAILED"
+                ):
+                    return _to_stage_output(raced, idempotent_replay=True)
+                if raced.portfolio_id != portfolio.id or raced.account_id != account_id:
+                    raise ConflictError(
+                        "A file with this SHA-256 already exists in another portfolio or account scope."
+                    ) from exc
+            raise
         except Exception:
             self._vault.delete_relative_path(rel_path)
             raise
@@ -361,11 +383,15 @@ class ImportFoundationService:
         return _to_stage_output(row)
 
     async def cleanup_orphan_vault_files(self, *, user_id: UUID) -> int:
+        await self._repo.acquire_vault_exclusive_lock(user_id=user_id)
         tokens = await self._repo.list_encrypted_vault_paths(user_id=user_id)
         referenced: set[str] = set()
         for tok in tokens:
             try:
                 referenced.add(self._cipher.decrypt(tok))
-            except ValueError:
-                continue
+            except ValueError as exc:
+                # Fail closed: never delete vault files when any DB reference cannot be verified.
+                raise InvalidFinancialValueError(
+                    "Cannot verify vault file references; aborting orphan cleanup."
+                ) from exc
         return self._vault.cleanup_orphans(user_id=user_id, referenced_rel_paths=referenced)
