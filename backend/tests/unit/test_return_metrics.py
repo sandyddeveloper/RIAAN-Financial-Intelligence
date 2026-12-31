@@ -250,6 +250,24 @@ def test_interval_enclosure_is_outward_rounded_against_100_digit_reference() -> 
     )
     assert d_enc[0] <= d_exact <= d_enc[1]
 
+    # 5. Boundary u immediately below 1 (where ceil(u * scale) == 1 while floor(u * scale) < 1).
+    from app.accounting.services.return_metrics import _ln_enclosure, _pow_ceil, _pow_floor
+
+    for u_near_1 in (
+        Decimal("0.99999999999999999999999999999999999"),
+        Decimal("0.49999999999999999999999999999999999"),
+    ):
+        ln_lo, ln_hi = _ln_enclosure(u_near_1)
+        ln_exact = hi_ctx.ln(u_near_1)
+        assert ln_lo <= ln_exact <= ln_hi
+        assert ln_lo < Decimal("0")
+
+        p_lo = _pow_floor(u_near_1, t1)
+        p_hi = _pow_ceil(u_near_1, t1)
+        p_exact = hi_ctx.power(u_near_1, t1)
+        assert p_lo <= p_exact <= p_hi
+        assert p_lo < Decimal("1")
+
 
 def test_cagr_single_initial_investment_rule() -> None:
     # 2-year 1.44x -> CAGR = 0.20000000

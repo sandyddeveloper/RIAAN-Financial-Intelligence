@@ -116,7 +116,7 @@ def _ln_series_reduced(m_lo: Decimal, m_hi: Decimal) -> tuple[Decimal, Decimal]:
     s_lo = _FLOOR_CTX.divide(_FLOOR_CTX.subtract(m_lo, _ONE), _CEIL_CTX.add(m_lo, _ONE))
     s_hi = _CEIL_CTX.divide(_CEIL_CTX.subtract(m_hi, _ONE), _FLOOR_CTX.add(m_hi, _ONE))
     if s_lo < _ZERO:
-        s_lo = _ZERO
+        raise ValueError(f"_ln_series_reduced requires m_lo >= 1; got {m_lo!r}")
 
     s2_lo = _FLOOR_CTX.multiply(s_lo, s_lo)
     s2_hi = _CEIL_CTX.multiply(s_hi, s_hi)
@@ -156,7 +156,7 @@ def _ln_enclosure(u: Decimal) -> tuple[Decimal, Decimal]:
         m_lo = _FLOOR_CTX.divide(u, scale)
         m_hi = _CEIL_CTX.divide(u, scale)
     elif u < _ONE:
-        while _CEIL_CTX.multiply(u, scale) < _ONE:
+        while _FLOOR_CTX.multiply(u, scale) < _ONE:
             scale = scale * 2
             k -= 1
         m_lo = _FLOOR_CTX.multiply(u, scale)
