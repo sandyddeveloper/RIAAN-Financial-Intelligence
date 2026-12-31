@@ -21,8 +21,8 @@ The following ORM models, constraints, and services already exist in the reposit
 | `SecretCipher` | `backend/app/core/crypto.py` | Fernet authenticated encryption (AES-128-CBC + HMAC-SHA256). |
 
 ### Schema Migration Assessment
-- **No new tables are required.**
-- During Stage 3 implementation, we will verify whether a small targeted migration (e.g., a unique index/constraint on `reconciliation_records` for repeatable run identity) is warranted; no other schema changes are anticipated.
+- **Stage 1 & Stage 2**: Zero new tables or schema migrations are required.
+- **Stage 3 (Targeted Reconciliation Migration)**: Because `ReconciliationRecord` does not yet have dedicated columns for `run_id`, `statement_date`, `tolerance_policy_version`, `external_position_key`, or a repeatable run key, Stage 3 will add a targeted Alembic migration extending `reconciliation_records` (detailed in Section 5.1). No other schema changes are anticipated.
 
 ---
 
@@ -32,12 +32,14 @@ External rows are strictly segregated by `record_kind`. **Only ledger-eligible t
 
 | `record_kind` | Permitted Workflow | Allowed to Commit to `transactions`? | Target Downstream Engine |
 |---|---|---|---|
-| `transaction` | Normalize → Deduplicate → Preview → Explicit Commit | **Yes** (only allowed `TxnType`s: `BUY`, `SELL`, `DEPOSIT`, `WITHDRAWAL`, `FEE`, `TAX`, `INTEREST`, `TRANSFER_IN`, `TRANSFER_OUT`) | `PostingService.post_transaction()` |
+| `transaction` | Normalize → Deduplicate → Preview → Explicit Commit | **Yes** (only allowed `TxnType` enum members: `BUY`, `SELL`, `DEPOSIT`, `WITHDRAWAL`, `FEES`, `TAX`, `INTEREST`, `TRANSFER_IN`, `TRANSFER_OUT`; `SPLIT`/`BONUS`/`MERGER`/`REINVESTMENT` must route via `corporate_action`, `ADJUSTMENT` only via explicit reconciliation resolution, `REVERSAL` only via `ReversalService`) | `PostingService.post_transaction()` |
 | `dividend` | Normalize → Deduplicate → Preview → Explicit Commit (or CA cross-check) | **Yes** (`TxnType.DIVIDEND` only; checked against existing `CorporateActionApplication` to prevent duplicate dividend posting) | `PostingService.post_transaction()` |
 | `holding_snapshot` | Normalize → Stage as Reference Snapshot | **Never** | `ReconciliationService` (`HOLDING_QTY`, `COST_BASIS`, `MISSING_IN_LEDGER`, `MISSING_IN_EXTERNAL`, `FOLIO_MISMATCH`) |
 | `cash_balance` | Normalize → Stage as Reference Snapshot | **Never** | `ReconciliationService` (`CASH_BALANCE`) |
 | `corporate_action` | Normalize → Route to Corporate Actions Workflow | **Never directly** (must create/link `CorporateAction` + `CorporateActionApplication` for preview/approval/apply) | `CorporateActionEventService` / `CorporateActionApplicationService` |
 | `unknown` | Preserve in staging with validation error | **Never** (always marked `INVALID`, non-committable) | Manual inspection only |
+
+> **Matrix-to-Enum Consistency Invariant**: Every allowed transaction type in this matrix maps 1-to-1 to `app.accounting.types.TxnType` (`StrEnum`). Stage 2 must include a unit test asserting that all matrix entries are valid `TxnType` members and that no unmapped/non-`PostingService` types are permitted.
 
 ---
 
@@ -109,11 +111,17 @@ External rows are strictly segregated by `record_kind`. **Only ledger-eligible t
 
 ## 5. Repeatable Reconciliation & Source-Specific Semantics (P2)
 
-### 5.1 Reconciliation Run Identity
-- Every reconciliation comparison is keyed deterministically by:
-  - `(user_id, portfolio_id, account_id, source_side, import_id_or_null, statement_date, as_of_date, reconciliation_scope, instrument_id_or_null, unit_or_currency, tolerance_policy_version)`
+### 5.1 Reconciliation Run Identity & Persistence (Stage 3 Migration)
+- **Targeted `reconciliation_records` Migration**: Add the following columns and constraint to `reconciliation_records`:
+  - `run_id` (`UUID`, `NOT NULL`, indexed) — identifies a single reconciliation execution batch.
+  - `statement_date` (`Date`, `NOT NULL`) — authoritative external statement date.
+  - `tolerance_policy_version` (`String(16)`, `NOT NULL`, server_default `'v1'`) — pins the tolerance ruleset used.
+  - `external_position_key` (`String(128)`, `NULL`) — external folio / demat BOID / sub-account holding key so distinct external positions for the same `instrument_id` never collide.
+  - `run_key_sha256` (`String(64)`, `NOT NULL`, `CHECK (char_length(run_key_sha256) = 64)`) with `UNIQUE(portfolio_id, run_key_sha256)`.
+- **Deterministic `run_key_sha256`**:
+  - SHA-256 of `(user_id, portfolio_id, account_id_or_empty, source_side, import_id_or_empty, statement_date, as_of_date, reconciliation_scope, instrument_id_or_empty, external_position_key_or_empty, unit_or_currency_or_empty, tolerance_policy_version)`.
 - **Statement Date vs Upload Date**: `statement_date` (from the external file/snapshot) is the authoritative comparison date for `as_of_date` ledger reconstruction (`PositionSnapshot` / `CashBalance` on or before `as_of_date`), never the upload timestamp.
-- Re-running reconciliation for the same pinned run key **updates/refreshes** `MATCHED`, `WITHIN_TOLERANCE`, or `DISCREPANCY_OPEN` records in place rather than inserting duplicate `ReconciliationRecord`s, while **never overwriting** already-resolved records (`RESOLVED_BY_ADJUSTMENT`, `RESOLVED_BY_IMPORT`, `ACCEPTED_VARIANCE`) unless explicitly re-opened.
+- Re-running reconciliation for the same `run_key_sha256` **updates/refreshes** `MATCHED`, `WITHIN_TOLERANCE`, or `DISCREPANCY_OPEN` records in place (and updates `run_id`) rather than inserting duplicate `ReconciliationRecord`s, while **never overwriting** already-resolved records (`RESOLVED_BY_ADJUSTMENT`, `RESOLVED_BY_IMPORT`, `ACCEPTED_VARIANCE`).
 - **Instrument & FX Policy**: Comparisons pin `FinancialInstrument.id` (resolved via `InstrumentIdentifier`) and compare in native instrument/cash currency first; base-currency `COST_BASIS` comparisons convert using the `ValuationService` bounded FX policy as of `as_of_date` and flag `MISSING_FX` rather than assuming parity.
 
 ### 5.2 Source-, Currency-, Asset-Class- & Scope-Specific Tolerances
@@ -154,16 +162,20 @@ Tolerances are selected by `(source_side, asset_group, currency, reconciliation_
 
 ---
 
-## 8. Vault Failure & Crash-Recovery Contract (P2)
+## 8. Plaintext-Free Streaming Upload, Vault Failure & Crash-Recovery Contract (P1/P2)
 
-Plaintext uploaded bytes and PDF passwords **never** touch disk, PostgreSQL, Redis, or logs.
+Plaintext uploaded bytes and PDF passwords **never** touch disk (including OS temp directories), PostgreSQL, Redis, or logs.
 
-1. **Order of Operations (Upload → Vault → DB)**:
+1. **Streaming In-Memory Upload (No `UploadFile` / `SpooledTemporaryFile`)**:
+   - FastAPI `UploadFile` / `python-multipart` uses `SpooledTemporaryFile`, which spools uploads exceeding 1 MiB to temporary disk storage.
+   - Instead, the upload endpoint reads `request.stream()` directly into a bounded in-memory buffer (`bytearray`), checking `Content-Length` upfront and aborting **immediately** with `413 Payload Too Large` if cumulative streamed bytes exceed the 20 MiB cap—without ever instantiating `SpooledTemporaryFile` or writing temp files.
+   - Stage 1 tests must explicitly verify (for both normal and >20 MiB oversized uploads) that zero plaintext files are created in `TMPDIR`/`TEMP`, application vault storage, or logs.
+2. **Order of Operations (Stream → Hash → Encrypt → Vault → DB)**:
    - Validate size/MIME/filename and compute `file_sha256` **in memory**.
    - Check `UNIQUE(user_id, file_sha256)` first.
    - Encrypt bytes in memory via `SecretCipher` and write atomically (`<uuid>.enc.tmp` → `os.replace` → `<uuid>.enc`, `0600` perms).
    - Execute DB transaction to insert `ExternalImport` + `ImportRecord`s + `audit_events`.
-2. **Failure & Recovery Matrix**:
+3. **Failure & Recovery Matrix**:
    - **Vault write succeeds, DB transaction fails/rolls back**: `finally` cleanup deletes `<uuid>.enc` immediately; any crash-left orphan `.enc` files not referenced by any `ExternalImport.vault_path_encrypted` are swept by an idempotent orphan-cleanup routine.
    - **DB row created, encryption/vault write fails**: DB transaction rolls back; a separate committed audit transaction records `ExternalImport.status = 'FAILED'` (`vault_path_encrypted = None`) + `audit_events` before returning HTTP error.
    - **Crash during parsing after partial staging**: Parsing runs inside a single DB transaction (or marks `ExternalImport.status = 'FAILED'` on exception via separate committed transaction); incomplete `UPLOADED`/`PARSED` batches older than recovery threshold can be cleanly retried or marked `FAILED` without leaving partial `transactions`.
