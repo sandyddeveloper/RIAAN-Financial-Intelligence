@@ -267,27 +267,28 @@ def _pow_ceil(u: Decimal, t: Decimal) -> Decimal:
 
 
 def _eval_u_enclosure(
-    pos_terms: list[tuple[Decimal, Decimal]],
-    neg_terms: list[tuple[Decimal, Decimal]],
+    pos_terms: list[tuple[Decimal, Decimal, Decimal]],
+    neg_terms: list[tuple[Decimal, Decimal, Decimal]],
     u_lo: Decimal,
     u_hi: Decimal,
 ) -> tuple[Decimal, Decimal] | None:
     """Return outward-rounded [min, max] enclosure of sum(pos*u^t) - sum(neg*u^t) on [u_lo, u_hi].
 
+    Each term is ``(t_years, coeff_lo, coeff_hi)`` with ``0 <= coeff_lo <= coeff_hi``.
     Every lower-bound operation rounds toward -infinity (``ROUND_FLOOR``) and every
     upper-bound operation rounds toward +infinity (``ROUND_CEILING``).
     """
     try:
         p_lo = _ZERO
         p_hi = _ZERO
-        for t_years, coeff in pos_terms:
-            p_lo = _FLOOR_CTX.add(p_lo, _FLOOR_CTX.multiply(coeff, _pow_floor(u_lo, t_years)))
-            p_hi = _CEIL_CTX.add(p_hi, _CEIL_CTX.multiply(coeff, _pow_ceil(u_hi, t_years)))
+        for t_years, c_lo, c_hi in pos_terms:
+            p_lo = _FLOOR_CTX.add(p_lo, _FLOOR_CTX.multiply(c_lo, _pow_floor(u_lo, t_years)))
+            p_hi = _CEIL_CTX.add(p_hi, _CEIL_CTX.multiply(c_hi, _pow_ceil(u_hi, t_years)))
         n_lo = _ZERO
         n_hi = _ZERO
-        for t_years, coeff in neg_terms:
-            n_lo = _FLOOR_CTX.add(n_lo, _FLOOR_CTX.multiply(coeff, _pow_floor(u_lo, t_years)))
-            n_hi = _CEIL_CTX.add(n_hi, _CEIL_CTX.multiply(coeff, _pow_ceil(u_hi, t_years)))
+        for t_years, c_lo, c_hi in neg_terms:
+            n_lo = _FLOOR_CTX.add(n_lo, _FLOOR_CTX.multiply(c_lo, _pow_floor(u_lo, t_years)))
+            n_hi = _CEIL_CTX.add(n_hi, _CEIL_CTX.multiply(c_hi, _pow_ceil(u_hi, t_years)))
         return _FLOOR_CTX.subtract(p_lo, n_hi), _CEIL_CTX.subtract(p_hi, n_lo)
     except (InvalidOperation, ZeroDivisionError):
         return None
@@ -317,11 +318,20 @@ def _isolate_xirr_brackets(
             return [(_XIRR_MIN, _XIRR_MAX, f_lo, f_hi)], None
         return [], {"code": "XIRR_NON_CONVERGENT"}
 
-    # Split f(u) = sum(cf * u^t) and g1(u) = u * f'(u) = sum(cf * t * u^t) into positive/negative terms.
-    f_pos = [(t, cf) for t, cf in scaled_flows if cf > _ZERO]
-    f_neg = [(t, -cf) for t, cf in scaled_flows if cf < _ZERO]
-    d_pos = [(t, CALC_CONTEXT.multiply(cf, t)) for t, cf in scaled_flows if cf > _ZERO and t > _ZERO]
-    d_neg = [(t, CALC_CONTEXT.multiply(-cf, t)) for t, cf in scaled_flows if cf < _ZERO and t > _ZERO]
+    # Split f(u) = sum(cf * u^t) and g1(u) = u * f'(u) = sum(cf * t * u^t) into positive/negative terms
+    # with outward-rounded coefficient bounds [coeff_lo, coeff_hi] so >34-digit cf*t products remain enclosed.
+    f_pos = [(t, cf, cf) for t, cf in scaled_flows if cf > _ZERO]
+    f_neg = [(t, cf.copy_negate(), cf.copy_negate()) for t, cf in scaled_flows if cf < _ZERO]
+    d_pos = [
+        (t, _FLOOR_CTX.multiply(cf, t), _CEIL_CTX.multiply(cf, t))
+        for t, cf in scaled_flows
+        if cf > _ZERO and t > _ZERO
+    ]
+    d_neg = [
+        (t, _FLOOR_CTX.multiply(cf.copy_negate(), t), _CEIL_CTX.multiply(cf.copy_negate(), t))
+        for t, cf in scaled_flows
+        if cf < _ZERO and t > _ZERO
+    ]
 
     isolated_r_brackets: list[tuple[Decimal, Decimal, Decimal, Decimal]] = []
     stack: list[tuple[Decimal, Decimal]] = [(_U_MIN, _U_MAX)]

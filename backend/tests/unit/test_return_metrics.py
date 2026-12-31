@@ -164,8 +164,8 @@ def test_interval_enclosure_is_outward_rounded_against_100_digit_reference() -> 
     t1 = Decimal("73") / Decimal("365")
     t2 = Decimal("219") / Decimal("365")
     t3 = Decimal("500") / Decimal("365")
-    pos_terms = [(t1, Decimal("2300.123456")), (t3, Decimal("500.654321"))]
-    neg_terms = [(Decimal("0"), Decimal("1000")), (t2, Decimal("1800.777777"))]
+    pos_terms = [(t1, Decimal("2300.123456"), Decimal("2300.123456")), (t3, Decimal("500.654321"), Decimal("500.654321"))]
+    neg_terms = [(Decimal("0"), Decimal("1000"), Decimal("1000")), (t2, Decimal("1800.777777"), Decimal("1800.777777"))]
 
     # 1. Exact point [u, u]: enclosure must contain 100-digit evaluation at u.
     u = Decimal("1") / Decimal("1.137")
@@ -214,14 +214,14 @@ def test_interval_enclosure_is_outward_rounded_against_100_digit_reference() -> 
         (
             _U_MIN,
             _U_MIN + Decimal("1e-6"),
-            [(Decimal("1") / Decimal("3650"), Decimal("1000000000.123456")), (Decimal("50"), Decimal("12.34"))],
-            [(Decimal("0"), Decimal("1000000000.000000")), (Decimal("25.5"), Decimal("9.87"))],
+            [(Decimal("1") / Decimal("3650"), Decimal("1000000000.123456"), Decimal("1000000000.123456")), (Decimal("50"), Decimal("12.34"), Decimal("12.34"))],
+            [(Decimal("0"), Decimal("1000000000.000000"), Decimal("1000000000.000000")), (Decimal("25.5"), Decimal("9.87"), Decimal("9.87"))],
         ),
         (
             _U_MAX - Decimal("1"),
             _U_MAX,
-            [(Decimal("0.00273972602739726"), Decimal("500000000")), (Decimal("2"), Decimal("100"))],
-            [(Decimal("0"), Decimal("500000000")), (Decimal("3.75"), Decimal("250"))],
+            [(Decimal("0.00273972602739726"), Decimal("500000000"), Decimal("500000000")), (Decimal("2"), Decimal("100"), Decimal("100"))],
+            [(Decimal("0"), Decimal("500000000"), Decimal("500000000")), (Decimal("3.75"), Decimal("250"), Decimal("250"))],
         ),
     ]
     for u_a, u_b, p_terms, n_terms in extreme_cases:
@@ -229,13 +229,26 @@ def test_interval_enclosure_is_outward_rounded_against_100_digit_reference() -> 
         assert e_res is not None
         for u_sample in (u_a, (u_a + u_b) / Decimal("2"), u_b):
             pos_exact = Decimal("0")
-            for t_y, c in p_terms:
+            for t_y, c, _ in p_terms:
                 pos_exact = hi_ctx.add(pos_exact, hi_ctx.multiply(c, hi_ctx.power(u_sample, t_y)))
             neg_exact = Decimal("0")
-            for t_y, c in n_terms:
+            for t_y, c, _ in n_terms:
                 neg_exact = hi_ctx.add(neg_exact, hi_ctx.multiply(c, hi_ctx.power(u_sample, t_y)))
             ref_val = hi_ctx.subtract(pos_exact, neg_exact)
             assert e_res[0] <= ref_val <= e_res[1]
+
+    # 4. Derivative coefficient cf * t requiring >34 significant digits must remain enclosed.
+    cf_big = Decimal("123456789012345678.901234567891")  # 30 digits
+    t_frac = Decimal("123") / Decimal("365")  # 28 digits -> product needs >34 digits
+    d_pos_terms = [(t_frac, _FLOOR_CTX.multiply(cf_big, t_frac), _CEIL_CTX.multiply(cf_big, t_frac))]
+    d_neg_terms = [(t2, _FLOOR_CTX.multiply(cf_big, t2), _CEIL_CTX.multiply(cf_big, t2))]
+    d_enc = _eval_u_enclosure(d_pos_terms, d_neg_terms, u_lo, u_hi)
+    assert d_enc is not None
+    d_exact = hi_ctx.subtract(
+        hi_ctx.multiply(hi_ctx.multiply(cf_big, t_frac), hi_ctx.power(exact_u, t_frac)),
+        hi_ctx.multiply(hi_ctx.multiply(cf_big, t2), hi_ctx.power(exact_u, t2)),
+    )
+    assert d_enc[0] <= d_exact <= d_enc[1]
 
 
 def test_cagr_single_initial_investment_rule() -> None:
