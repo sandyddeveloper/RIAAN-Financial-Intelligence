@@ -112,12 +112,15 @@ External rows are strictly segregated by `record_kind`. **Only ledger-eligible t
 ## 5. Repeatable Reconciliation & Source-Specific Semantics (P2)
 
 ### 5.1 Reconciliation Run Identity & Persistence (Stage 3 Migration)
-- **Targeted `reconciliation_records` Migration**: Add the following columns and constraint to `reconciliation_records`:
-  - `run_id` (`UUID`, `NOT NULL`, indexed) — identifies a single reconciliation execution batch.
-  - `statement_date` (`Date`, `NOT NULL`) — authoritative external statement date.
-  - `tolerance_policy_version` (`String(16)`, `NOT NULL`, server_default `'v1'`) — pins the tolerance ruleset used.
-  - `external_position_key` (`String(128)`, `NULL`) — external folio / demat BOID / sub-account holding key so distinct external positions for the same `instrument_id` never collide.
-  - `run_key_sha256` (`String(64)`, `NOT NULL`, `CHECK (char_length(run_key_sha256) = 64)`) with `UNIQUE(portfolio_id, run_key_sha256)`.
+- **Targeted `reconciliation_records` Migration & Safe Backfill**: Add the following columns and constraint to `reconciliation_records` in four safe steps:
+  1. **Add nullable columns**: `run_id` (`UUID`, nullable), `statement_date` (`Date`, nullable), `tolerance_policy_version` (`String(16)`, nullable, server_default `'v1'`), `external_position_key` (`String(128)`, nullable — folio / demat BOID / sub-account holding key), and `run_key_sha256` (`String(64)`, nullable).
+  2. **Deterministic SQL backfill** for any pre-existing `reconciliation_records` rows:
+     - `run_id = id`
+     - `statement_date = as_of_date`
+     - `tolerance_policy_version = 'v1'`
+     - `run_key_sha256 = encode(sha256(convert_to(concat_ws('|', user_id::text, portfolio_id::text, COALESCE(account_id::text, ''), source_side, COALESCE(import_id::text, ''), as_of_date::text, as_of_date::text, reconciliation_scope, COALESCE(instrument_id::text, ''), '', COALESCE(unit_or_currency, ''), 'v1', id::text), 'UTF8')), 'hex')` *(appending `id::text` for legacy rows guarantees collision-free backfill; new Stage 3 runs omit `id`)*.
+  3. **Enforce `NOT NULL`**: Alter `run_id`, `statement_date`, `tolerance_policy_version`, and `run_key_sha256` to `NOT NULL`.
+  4. **Constraints & Indexes**: Add `CHECK (char_length(run_key_sha256) = 64)`, index on `run_id`, and `UNIQUE(portfolio_id, run_key_sha256)`, with a reversible `downgrade()` tested via `upgrade -> downgrade -> upgrade` against non-empty rows in PostgreSQL 18.
 - **Deterministic `run_key_sha256`**:
   - SHA-256 of `(user_id, portfolio_id, account_id_or_empty, source_side, import_id_or_empty, statement_date, as_of_date, reconciliation_scope, instrument_id_or_empty, external_position_key_or_empty, unit_or_currency_or_empty, tolerance_policy_version)`.
 - **Statement Date vs Upload Date**: `statement_date` (from the external file/snapshot) is the authoritative comparison date for `as_of_date` ledger reconstruction (`PositionSnapshot` / `CashBalance` on or before `as_of_date`), never the upload timestamp.
@@ -166,9 +169,10 @@ Tolerances are selected by `(source_side, asset_group, currency, reconciliation_
 
 Plaintext uploaded bytes and PDF passwords **never** touch disk (including OS temp directories), PostgreSQL, Redis, or logs.
 
-1. **Streaming In-Memory Upload (No `UploadFile` / `SpooledTemporaryFile`)**:
-   - FastAPI `UploadFile` / `python-multipart` uses `SpooledTemporaryFile`, which spools uploads exceeding 1 MiB to temporary disk storage.
-   - Instead, the upload endpoint reads `request.stream()` directly into a bounded in-memory buffer (`bytearray`), checking `Content-Length` upfront and aborting **immediately** with `413 Payload Too Large` if cumulative streamed bytes exceed the 20 MiB cap—without ever instantiating `SpooledTemporaryFile` or writing temp files.
+1. **Raw-Body Streaming In-Memory Upload (No `multipart/form-data`, `UploadFile`, or `SpooledTemporaryFile`)**:
+   - `POST /portfolios/{portfolio_id}/imports` accepts a **raw binary request body** (`application/octet-stream` or explicit source MIME) with metadata (`source_type`, `original_filename`, optional `account_id`, `statement_from`, `statement_to`) passed as validated query parameters and optional PDF password passed in `X-PDF-Password` (consumed strictly in memory, never logged or stored).
+   - Because `multipart/form-data` / `UploadFile` / `python-multipart` is **never invoked**, `SpooledTemporaryFile` disk spooling cannot occur.
+   - The endpoint reads `request.stream()` directly into a bounded in-memory `bytearray`, checking `Content-Length` upfront and aborting **immediately** with `413 Payload Too Large` if cumulative streamed bytes exceed the 20 MiB cap.
    - Stage 1 tests must explicitly verify (for both normal and >20 MiB oversized uploads) that zero plaintext files are created in `TMPDIR`/`TEMP`, application vault storage, or logs.
 2. **Order of Operations (Stream → Hash → Encrypt → Vault → DB)**:
    - Validate size/MIME/filename and compute `file_sha256` **in memory**.
