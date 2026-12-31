@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Context, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, InvalidOperation
 from typing import Any
 
 from app.accounting.decimal_ctx import CALC_CONTEXT, quantize_return
@@ -26,9 +26,6 @@ _ZERO_RET = Decimal("0.00000000")
 
 _FLOOR_CTX = Context(prec=34, rounding=ROUND_FLOOR)
 _CEIL_CTX = Context(prec=34, rounding=ROUND_CEILING)
-_HI_POW_CTX = Context(prec=60, rounding=ROUND_HALF_EVEN)
-_POW_ERR_LO = Decimal("0.9999999999999999999999999999999999999999")  # 1 - 1e-40
-_POW_ERR_HI = Decimal("1.0000000000000000000000000000000000000001")  # 1 + 1e-40
 
 _XIRR_TOL = Decimal("1e-10")
 _XIRR_MIN = Decimal("-0.9999")
@@ -108,13 +105,133 @@ def _int_pow_directed(u: Decimal, n: int, ctx: Context) -> Decimal:
     return result
 
 
+def _ln_series_reduced(m_lo: Decimal, m_hi: Decimal) -> tuple[Decimal, Decimal]:
+    """Proven directed-rounded enclosure of ln(m) for 1 <= m_lo <= m_hi <= 2.
+
+    Uses ln(m) = 2 * sum_{j=0..N} s^(2j+1)/(2j+1) + R_N(s) with s = (m-1)/(m+1) in [0, 1/3]
+    and exact geometric series remainder bound R_N(s) <= 9/4 * s^(2N+3) / (2N+3).
+    Every step uses only +, -, *, / under ROUND_FLOOR / ROUND_CEILING.
+    """
+    n_terms = 40  # 2*N + 3 = 83 -> (1/3)^83 < 2.5e-40
+    s_lo = _FLOOR_CTX.divide(_FLOOR_CTX.subtract(m_lo, _ONE), _CEIL_CTX.add(m_lo, _ONE))
+    s_hi = _CEIL_CTX.divide(_CEIL_CTX.subtract(m_hi, _ONE), _FLOOR_CTX.add(m_hi, _ONE))
+    if s_lo < _ZERO:
+        s_lo = _ZERO
+
+    s2_lo = _FLOOR_CTX.multiply(s_lo, s_lo)
+    s2_hi = _CEIL_CTX.multiply(s_hi, s_hi)
+
+    sum_lo = _ZERO
+    sum_hi = _ZERO
+    pow_lo = s_lo
+    pow_hi = s_hi
+    for j in range(n_terms + 1):
+        denom = Decimal(2 * j + 1)
+        sum_lo = _FLOOR_CTX.add(sum_lo, _FLOOR_CTX.divide(pow_lo, denom))
+        sum_hi = _CEIL_CTX.add(sum_hi, _CEIL_CTX.divide(pow_hi, denom))
+        pow_lo = _FLOOR_CTX.multiply(pow_lo, s2_lo)
+        pow_hi = _CEIL_CTX.multiply(pow_hi, s2_hi)
+
+    # Remainder bound for upper bound: 2 * pow_hi / ((2*n_terms + 3) * (1 - s2_hi))
+    rem_hi = _CEIL_CTX.divide(
+        _CEIL_CTX.multiply(_TWO, pow_hi),
+        _FLOOR_CTX.multiply(Decimal(2 * n_terms + 3), _FLOOR_CTX.subtract(_ONE, s2_hi)),
+    )
+    ln_lo = _FLOOR_CTX.multiply(_TWO, sum_lo)
+    ln_hi = _CEIL_CTX.add(_CEIL_CTX.multiply(_TWO, sum_hi), rem_hi)
+    return ln_lo, ln_hi
+
+
+_LN2_LO, _LN2_HI = _ln_series_reduced(_TWO, _TWO)
+
+
+def _ln_enclosure(u: Decimal) -> tuple[Decimal, Decimal]:
+    """Proven outward-rounded enclosure [ln_lo, ln_hi] for u > 0 using only +, -, *, /."""
+    k = 0
+    scale = _ONE
+    if u >= _TWO:
+        while _FLOOR_CTX.divide(u, scale) >= _TWO:
+            scale = scale * 2
+            k += 1
+        m_lo = _FLOOR_CTX.divide(u, scale)
+        m_hi = _CEIL_CTX.divide(u, scale)
+    elif u < _ONE:
+        while _CEIL_CTX.multiply(u, scale) < _ONE:
+            scale = scale * 2
+            k -= 1
+        m_lo = _FLOOR_CTX.multiply(u, scale)
+        m_hi = _CEIL_CTX.multiply(u, scale)
+    else:
+        m_lo = _FLOOR_CTX.plus(u)
+        m_hi = _CEIL_CTX.plus(u)
+
+    ln_m_lo, ln_m_hi = _ln_series_reduced(m_lo, m_hi)
+    if k == 0:
+        return ln_m_lo, ln_m_hi
+    k_dec = Decimal(k)
+    if k > 0:
+        ln_lo = _FLOOR_CTX.add(ln_m_lo, _FLOOR_CTX.multiply(k_dec, _LN2_LO))
+        ln_hi = _CEIL_CTX.add(ln_m_hi, _CEIL_CTX.multiply(k_dec, _LN2_HI))
+    else:
+        ln_lo = _FLOOR_CTX.add(ln_m_lo, _FLOOR_CTX.multiply(k_dec, _LN2_HI))
+        ln_hi = _CEIL_CTX.add(ln_m_hi, _CEIL_CTX.multiply(k_dec, _LN2_LO))
+    return ln_lo, ln_hi
+
+
+def _exp_nonneg_reduced(r_lo: Decimal, r_hi: Decimal) -> tuple[Decimal, Decimal]:
+    """Proven enclosure of exp(r) for 0 <= r_lo <= r_hi <= 0.5 using Taylor series + Lagrange bound."""
+    m_terms = 28  # 2 * 0.5^29 / 29! < 4.2e-40
+    sum_lo = _ONE
+    sum_hi = _ONE
+    term_lo = _ONE
+    term_hi = _ONE
+    for j in range(1, m_terms + 1):
+        j_dec = Decimal(j)
+        term_lo = _FLOOR_CTX.divide(_FLOOR_CTX.multiply(term_lo, r_lo), j_dec)
+        term_hi = _CEIL_CTX.divide(_CEIL_CTX.multiply(term_hi, r_hi), j_dec)
+        sum_lo = _FLOOR_CTX.add(sum_lo, term_lo)
+        sum_hi = _CEIL_CTX.add(sum_hi, term_hi)
+    # Lagrange remainder <= 2 * r_hi^(M+1) / (M+1)! = 2 * term_hi_next
+    next_term_hi = _CEIL_CTX.divide(
+        _CEIL_CTX.multiply(term_hi, r_hi), Decimal(m_terms + 1)
+    )
+    rem_hi = _CEIL_CTX.multiply(_TWO, next_term_hi)
+    return sum_lo, _CEIL_CTX.add(sum_hi, rem_hi)
+
+
+def _exp_enclosure(x_lo: Decimal, x_hi: Decimal) -> tuple[Decimal, Decimal]:
+    """Proven outward-rounded enclosure [exp_lo, exp_hi] for x in [x_lo, x_hi] using only +, -, *, /."""
+    def _exp_point(x: Decimal) -> tuple[Decimal, Decimal]:
+        if x == _ZERO:
+            return _ONE, _ONE
+        neg = x < _ZERO
+        ax = x.copy_negate() if neg else x
+        k = 0
+        scale = _ONE
+        while _CEIL_CTX.divide(ax, scale) > _HALF:
+            scale = scale * 2
+            k += 1
+        r_lo = _FLOOR_CTX.divide(ax, scale)
+        r_hi = _CEIL_CTX.divide(ax, scale)
+        e_lo, e_hi = _exp_nonneg_reduced(r_lo, r_hi)
+        for _ in range(k):
+            e_lo = _FLOOR_CTX.multiply(e_lo, e_lo)
+            e_hi = _CEIL_CTX.multiply(e_hi, e_hi)
+        if neg:
+            return _FLOOR_CTX.divide(_ONE, e_hi), _CEIL_CTX.divide(_ONE, e_lo)
+        return e_lo, e_hi
+
+    lo_a, _ = _exp_point(x_lo)
+    _, hi_b = _exp_point(x_hi)
+    return lo_a, hi_b
+
+
 def _pow_floor(u: Decimal, t: Decimal) -> Decimal:
-    """Outward lower bound on u^t.
+    """Proven outward lower bound on u^t for u > 0, t >= 0.
 
     Integer exponents use exact repeated squaring under ``ROUND_FLOOR``.
-    Fractional exponents evaluate at 60-digit precision and widen downward by
-    relative margin ``1e-40`` (18+ orders of magnitude above 60-digit ULP error)
-    before rounding toward -infinity.
+    Fractional exponents compute exp(t * ln(u)) via proven arithmetic-only
+    range-reduced series enclosures under ``ROUND_FLOOR`` / ``ROUND_CEILING``.
     """
     if t == _ZERO:
         return _ONE
@@ -122,17 +239,19 @@ def _pow_floor(u: Decimal, t: Decimal) -> Decimal:
         return _FLOOR_CTX.plus(u)
     if t == t.to_integral_value() and t > _ZERO:
         return _int_pow_directed(u, int(t), _FLOOR_CTX)
-    y = _HI_POW_CTX.power(u, t)
-    return _FLOOR_CTX.multiply(y, _POW_ERR_LO)
+    ln_lo, ln_hi = _ln_enclosure(u)
+    x_lo = _FLOOR_CTX.multiply(t, ln_lo)
+    x_hi = _CEIL_CTX.multiply(t, ln_hi)
+    exp_lo, _ = _exp_enclosure(x_lo, x_hi)
+    return exp_lo
 
 
 def _pow_ceil(u: Decimal, t: Decimal) -> Decimal:
-    """Outward upper bound on u^t.
+    """Proven outward upper bound on u^t for u > 0, t >= 0.
 
     Integer exponents use exact repeated squaring under ``ROUND_CEILING``.
-    Fractional exponents evaluate at 60-digit precision and widen upward by
-    relative margin ``1e-40`` (18+ orders of magnitude above 60-digit ULP error)
-    before rounding toward +infinity.
+    Fractional exponents compute exp(t * ln(u)) via proven arithmetic-only
+    range-reduced series enclosures under ``ROUND_FLOOR`` / ``ROUND_CEILING``.
     """
     if t == _ZERO:
         return _ONE
@@ -140,8 +259,11 @@ def _pow_ceil(u: Decimal, t: Decimal) -> Decimal:
         return _CEIL_CTX.plus(u)
     if t == t.to_integral_value() and t > _ZERO:
         return _int_pow_directed(u, int(t), _CEIL_CTX)
-    y = _HI_POW_CTX.power(u, t)
-    return _CEIL_CTX.multiply(y, _POW_ERR_HI)
+    ln_lo, ln_hi = _ln_enclosure(u)
+    x_lo = _FLOOR_CTX.multiply(t, ln_lo)
+    x_hi = _CEIL_CTX.multiply(t, ln_hi)
+    _, exp_hi = _exp_enclosure(x_lo, x_hi)
+    return exp_hi
 
 
 def _eval_u_enclosure(
