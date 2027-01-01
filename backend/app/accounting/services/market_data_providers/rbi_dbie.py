@@ -24,16 +24,16 @@ from app.accounting.services.market_data_providers.resilience import (
     ProviderResilienceCoordinator,
 )
 
-_RBI_REF_URL = "https://data.rbi.org.in/DBIE/fx-reference-rates"
+_FBIL_REF_URL = "https://www.fbil.org.in/was/rest/refRate"
 
-# Versioned RBI/FBIL Mumbai bank working-day calendar (2024-2026).
+# Versioned RBI/FBIL Mumbai bank working-day calendar (2024-2026, Maharashtra NI Act).
 # Uncovered dates outside [RBI_CALENDAR_START, RBI_CALENDAR_END] fail closed.
-RBI_CALENDAR_VERSION = "rbi_fbil_2024_2026_v1"
+RBI_CALENDAR_VERSION = "rbi_fbil_2024_2026_v2"
 RBI_CALENDAR_START = date(2024, 1, 1)
 RBI_CALENDAR_END = date(2026, 12, 31)
 
 # Supported RBI/FBIL direct reference pairs: (base_currency, quote_currency) -> unit divisor
-# Note: RBI publishes JPY per 100 JPY, so JPY/INR is divided by 100 to store 1 JPY = rate INR.
+# Note: FBIL publishes JPY per 100 JPY ("100 JPY / INR"), so JPY/INR is divided by 100.
 _RBI_SUPPORTED_PAIRS: dict[tuple[str, str], Decimal] = {
     ("USD", "INR"): Decimal("1"),
     ("EUR", "INR"): Decimal("1"),
@@ -43,8 +43,10 @@ _RBI_SUPPORTED_PAIRS: dict[tuple[str, str], Decimal] = {
 
 _RBI_HOLIDAYS: frozenset[date] = frozenset(
     {
-        # 2024
+        # 2024 (Maharashtra NI Act / Mumbai RBI)
+        date(2024, 1, 22),
         date(2024, 1, 26),
+        date(2024, 2, 19),
         date(2024, 3, 8),
         date(2024, 3, 25),
         date(2024, 3, 29),
@@ -57,11 +59,13 @@ _RBI_HOLIDAYS: frozenset[date] = frozenset(
         date(2024, 6, 17),
         date(2024, 7, 17),
         date(2024, 8, 15),
+        date(2024, 9, 16),
+        date(2024, 9, 18),
         date(2024, 10, 2),
         date(2024, 11, 1),
         date(2024, 11, 15),
         date(2024, 12, 25),
-        # 2025
+        # 2025 (Maharashtra NI Act / Mumbai RBI)
         date(2025, 2, 19),
         date(2025, 2, 26),
         date(2025, 3, 14),
@@ -75,13 +79,15 @@ _RBI_HOLIDAYS: frozenset[date] = frozenset(
         date(2025, 8, 15),
         date(2025, 8, 27),
         date(2025, 9, 5),
+        date(2025, 9, 8),
         date(2025, 10, 2),
         date(2025, 10, 21),
         date(2025, 10, 22),
         date(2025, 11, 5),
         date(2025, 12, 25),
-        # 2026
+        # 2026 (Maharashtra NI Act / Mumbai RBI)
         date(2026, 1, 26),
+        date(2026, 2, 19),
         date(2026, 3, 3),
         date(2026, 3, 19),
         date(2026, 3, 26),
@@ -92,6 +98,7 @@ _RBI_HOLIDAYS: frozenset[date] = frozenset(
         date(2026, 5, 1),
         date(2026, 5, 28),
         date(2026, 6, 26),
+        date(2026, 8, 26),
         date(2026, 9, 14),
         date(2026, 10, 2),
         date(2026, 10, 20),
@@ -115,6 +122,16 @@ def is_rbi_business_day(day: date) -> bool:
     return True
 
 
+def _parse_fbil_date(raw_dt: str) -> date:
+    s = raw_dt.strip()
+    for fmt in ("%d-%m-%Y", "%Y-%m-%d", "%d-%b-%Y"):
+        try:
+            return datetime.strptime(s[:11], fmt).date()
+        except ValueError:
+            continue
+    return date.fromisoformat(s[:10])
+
+
 def parse_rbi_fx_payload(
     *,
     payload: Any,
@@ -125,55 +142,67 @@ def parse_rbi_fx_payload(
     expected_business_days: list[date],
     fetched_at: datetime,
 ) -> list[NormalizedFxQuote]:
-    """Validate and normalize an RBI/FBIL FX reference-rate JSON payload."""
-    if not isinstance(payload, dict):
-        raise ProviderDataValidationError("RBI/FBIL FX payload must be a JSON object.")
-    rows = payload.get("rates")
-    if rows is None:
-        rows = payload.get("data")
+    """Validate and normalize an official FBIL Reference Rate JSON payload.
+
+    Supports FBIL's ``[{"processRunDate": "DD-MM-YYYY", "currencyPair": "USD / INR", "rate": 85.50}, ...]``
+    list schema (including ``"100 JPY / INR"`` -> divided by 100).
+    """
+    rows = payload if isinstance(payload, list) else (
+        payload.get("data") if isinstance(payload, dict) else None
+    )
     if not isinstance(rows, list):
-        raise ProviderDataValidationError("RBI/FBIL FX payload missing 'rates'/'data' list.")
+        raise ProviderDataValidationError("FBIL FX payload must be a list or object with 'data' list.")
 
     parsed_by_key: dict[tuple[str, str, date], Decimal] = {}
+    requested_set = set(pairs)
     for entry in rows:
         if not isinstance(entry, dict):
-            raise ProviderDataValidationError("RBI/FBIL FX row must be an object.")
-        raw_dt = entry.get("date") or entry.get("rate_date")
-        if not isinstance(raw_dt, str):
-            raise ProviderDataValidationError("RBI/FBIL FX row missing string 'date'.")
+            raise ProviderDataValidationError("FBIL FX row must be an object.")
+        raw_dt = entry.get("processRunDate") or entry.get("date")
+        raw_pair = entry.get("currencyPair")
+        raw_val = entry.get("rate")
+        if not isinstance(raw_dt, str) or not isinstance(raw_pair, str) or raw_val is None:
+            raise ProviderDataValidationError(
+                "FBIL FX row missing 'processRunDate', 'currencyPair', or 'rate'."
+            )
         try:
-            obs_dt = date.fromisoformat(raw_dt.strip()[:10])
+            obs_dt = _parse_fbil_date(raw_dt)
         except ValueError as exc:
-            raise ProviderDataValidationError(f"Malformed RBI/FBIL date: {raw_dt!r}.") from exc
+            raise ProviderDataValidationError(f"Malformed FBIL date: {raw_dt!r}.") from exc
         if not (from_date <= obs_dt <= to_date):
             continue
 
-        for base_ccy, quote_ccy in pairs:
-            divisor = _RBI_SUPPORTED_PAIRS[(base_ccy, quote_ccy)]
-            raw_val = entry.get(base_ccy)
-            if raw_val is None:
-                raw_val = entry.get(f"{base_ccy}/{quote_ccy}")
-            if raw_val is None:
-                continue
-            if isinstance(raw_val, bool):
-                raise ProviderDataValidationError(f"Invalid RBI/FBIL rate for {base_ccy}/{quote_ccy}.")
-            try:
-                raw_dec = Decimal(str(raw_val).strip())
-            except (InvalidOperation, ValueError) as exc:
-                raise ProviderDataValidationError(
-                    f"Malformed RBI/FBIL Decimal for {base_ccy}/{quote_ccy}: {raw_val!r}."
-                ) from exc
-            if not raw_dec.is_finite() or raw_dec <= Decimal("0"):
-                raise ProviderDataValidationError(
-                    f"Non-positive or non-finite RBI/FBIL rate for {base_ccy}/{quote_ccy}: {raw_val!r}."
-                )
-            norm_rate = raw_dec / divisor
-            key = (base_ccy, quote_ccy, obs_dt)
-            if key in parsed_by_key and parsed_by_key[key] != norm_rate:
-                raise ProviderDataValidationError(
-                    f"Conflicting duplicate RBI/FBIL rate for {base_ccy}/{quote_ccy} on {obs_dt}."
-                )
-            parsed_by_key[key] = norm_rate
+        norm_pair_str = raw_pair.upper().replace(" ", "")
+        if norm_pair_str.startswith("100JPY/INR"):
+            base_ccy, quote_ccy = "JPY", "INR"
+        elif "/" in norm_pair_str:
+            parts = norm_pair_str.split("/", 1)
+            base_ccy, quote_ccy = parts[0], parts[1]
+        else:
+            raise ProviderDataValidationError(f"Malformed FBIL currencyPair: {raw_pair!r}.")
+
+        if (base_ccy, quote_ccy) not in requested_set:
+            continue
+        divisor = _RBI_SUPPORTED_PAIRS[(base_ccy, quote_ccy)]
+        if isinstance(raw_val, bool):
+            raise ProviderDataValidationError(f"Invalid FBIL rate for {base_ccy}/{quote_ccy}.")
+        try:
+            raw_dec = Decimal(str(raw_val).strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise ProviderDataValidationError(
+                f"Malformed FBIL Decimal for {base_ccy}/{quote_ccy}: {raw_val!r}."
+            ) from exc
+        if not raw_dec.is_finite() or raw_dec <= Decimal("0"):
+            raise ProviderDataValidationError(
+                f"Non-positive or non-finite FBIL rate for {base_ccy}/{quote_ccy}: {raw_val!r}."
+            )
+        norm_rate = raw_dec / divisor
+        key = (base_ccy, quote_ccy, obs_dt)
+        if key in parsed_by_key and parsed_by_key[key] != norm_rate:
+            raise ProviderDataValidationError(
+                f"Conflicting duplicate FBIL rate for {base_ccy}/{quote_ccy} on {obs_dt}."
+            )
+        parsed_by_key[key] = norm_rate
 
     # Fail closed if any expected RBI business day is missing for any requested pair
     for b_day in expected_business_days:
@@ -219,7 +248,7 @@ class RbiDbieFxAdapter:
             raise ValueError("batch_timeout_seconds must be positive.")
         self._resilience = resilience
         self._http = http_client or SecureProviderHttpClient(
-            allowed_hosts=frozenset({"data.rbi.org.in", "www.fbil.org.in"})
+            allowed_hosts=frozenset({"www.fbil.org.in", "fbil.org.in"})
         )
         self._batch_timeout_seconds = float(batch_timeout_seconds)
 
@@ -274,15 +303,14 @@ class RbiDbieFxAdapter:
 
         fetched_at = datetime.now(timezone.utc)
         params = {
-            "from": from_date.isoformat(),
-            "to": to_date.isoformat(),
-            "pairs": ",".join(f"{b}/{q}" for b, q in norm_pairs),
+            "fromDate": from_date.strftime("%d-%m-%Y"),
+            "toDate": to_date.strftime("%d-%m-%Y"),
         }
         try:
             async with asyncio.timeout(self._batch_timeout_seconds):
                 payload = await self._resilience.execute_with_retry(
                     provider_id=provider_id,
-                    operation=lambda: self._http.get_json(_RBI_REF_URL, params=params),
+                    operation=lambda: self._http.get_json(_FBIL_REF_URL, params=params),
                 )
         except TimeoutError as exc:
             raise ProviderTransientError(

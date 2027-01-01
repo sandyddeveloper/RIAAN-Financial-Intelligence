@@ -64,19 +64,25 @@ def _extract_quote_currency(pair: str) -> str:
     )
 
 
-def _resolve_crypto_pair(raw_symbol: str) -> str:
-    tok = raw_symbol.strip()
-    if not tok:
-        raise ProviderSymbolNotFoundError("Empty crypto symbol.")
-    low = tok.lower()
-    if low in COINGECKO_TO_BINANCE_SYMBOL:
-        return COINGECKO_TO_BINANCE_SYMBOL[low]
-    upper = tok.upper().replace("/", "").replace("-", "")
-    if _EXCHANGE_PAIR_RE.fullmatch(upper):
-        _extract_quote_currency(upper)
-        return upper
+def _resolve_crypto_pair(
+    *,
+    inst_id: UUID,
+    raw_symbol: str,
+    provider_symbol_overrides: dict[UUID, str],
+) -> str:
+    if inst_id in provider_symbol_overrides:
+        override = provider_symbol_overrides[inst_id].strip().upper().replace("/", "").replace("-", "")
+        if _EXCHANGE_PAIR_RE.fullmatch(override):
+            _extract_quote_currency(override)
+            return override
+        raise ProviderSymbolNotFoundError(
+            f"Invalid provider-scoped crypto mapping {override!r} for instrument {inst_id}."
+        )
+    tok = raw_symbol.strip().lower()
+    if tok in COINGECKO_TO_BINANCE_SYMBOL:
+        return COINGECKO_TO_BINANCE_SYMBOL[tok]
     raise ProviderSymbolNotFoundError(
-        f"Unsupported or unmapped crypto symbol {raw_symbol!r}."
+        f"Crypto symbol {raw_symbol!r} is not in explicit CoinGecko-to-exchange mapping or provider_symbol_overrides."
     )
 
 
@@ -114,12 +120,14 @@ def parse_crypto_klines_payload(
     to_date: date,
     fetched_at: datetime,
     expected_currency: str | None = None,
-    allow_usdt_as_usd: bool = True,
+    allow_usdt_as_usd: bool = False,
     allow_delayed: bool = False,
 ) -> list[NormalizedPriceQuote]:
     """Parse Binance 1D klines JSON into unadjusted ``NormalizedPriceQuote`` records.
 
-    Enforces exact millisecond candle-close finality:
+    Enforces exact millisecond daily candle-close finality:
+    - ``open_time_ms % 86_400_000 == 0`` (UTC midnight start)
+    - ``close_time_ms == open_time_ms + 86_399_999`` (exact 24h - 1ms inclusive close)
     - ``fetched_at > candle_close_utc`` -> ``EOD_CLOSE`` at ``candle_close_utc``.
     - ``fetched_at <= candle_close_utc`` -> deferred when ``allow_delayed=False``,
       or ``DELAYED`` at ``min(fetched_at, candle_close_utc)`` when ``allow_delayed=True``.
@@ -149,6 +157,10 @@ def parse_crypto_klines_payload(
             raise ProviderDataValidationError("Crypto kline open_time/close_time must be numeric ms.")
         if close_ms < open_ms:
             raise ProviderDataValidationError("Crypto kline close_time_ms < open_time_ms.")
+        if int(open_ms) % 86_400_000 != 0 or int(close_ms) != int(open_ms) + 86_399_999:
+            raise ProviderDataValidationError(
+                f"Crypto daily kline violates exact 86,399,999ms boundary: open={open_ms}, close={close_ms}."
+            )
 
         open_dt_utc = datetime.fromtimestamp(open_ms / 1000.0, tz=timezone.utc)
         close_dt_utc = datetime.fromtimestamp(close_ms / 1000.0, tz=timezone.utc)
@@ -217,7 +229,8 @@ class CcxtPublicCryptoAdapter:
         max_concurrency: int = 5,
         batch_timeout_seconds: float = 120.0,
         expected_currencies: dict[UUID, str] | None = None,
-        allow_usdt_as_usd: bool = True,
+        provider_symbol_overrides: dict[UUID, str] | None = None,
+        allow_usdt_as_usd: bool = False,
         allow_delayed: bool = False,
         now_provider: Any = None,
     ) -> None:
@@ -230,6 +243,7 @@ class CcxtPublicCryptoAdapter:
         self._max_concurrency = max(1, max_concurrency)
         self._batch_timeout_seconds = float(batch_timeout_seconds)
         self._expected_currencies = expected_currencies or {}
+        self._provider_symbol_overrides = provider_symbol_overrides or {}
         self._allow_usdt_as_usd = allow_usdt_as_usd
         self._allow_delayed = allow_delayed
         self._now_provider = now_provider or (lambda: datetime.now(timezone.utc))
@@ -275,7 +289,11 @@ class CcxtPublicCryptoAdapter:
             inst_id: UUID, raw_sym: str
         ) -> tuple[list[NormalizedPriceQuote], ProviderItemError | None]:
             try:
-                pair = _resolve_crypto_pair(raw_sym)
+                pair = _resolve_crypto_pair(
+                    inst_id=inst_id,
+                    raw_symbol=raw_sym,
+                    provider_symbol_overrides=self._provider_symbol_overrides,
+                )
             except ProviderSymbolNotFoundError as exc:
                 if fail_fast:
                     raise

@@ -22,6 +22,7 @@ from app.accounting.services.market_data_providers import (
     SecureProviderHttpClient,
 )
 from app.accounting.services.market_data_providers.ccxt_public import (
+    _resolve_crypto_pair,
     parse_crypto_klines_payload,
 )
 from app.accounting.services.market_data_providers.fred import (
@@ -53,6 +54,15 @@ def test_rbi_calendar_jpy_scaling_and_missing_business_day_fail_closed() -> None
     assert is_rbi_business_day(date(2025, 1, 26)) is False
     assert is_rbi_business_day(date(2025, 1, 27)) is True
     assert is_rbi_business_day(date(2025, 4, 1)) is False  # RBI annual closing holiday
+    # Maharashtra NI Act holidays (2024 & 2026)
+    for mh_hol in (
+        date(2024, 2, 19),
+        date(2024, 9, 16),
+        date(2024, 9, 18),
+        date(2026, 2, 19),
+        date(2026, 8, 26),
+    ):
+        assert is_rbi_business_day(mh_hol) is False
 
     # Uncovered dates outside 2024-01-01..2026-12-31 fail closed
     for uncovered in (date(2023, 12, 29), date(2027, 1, 4)):
@@ -62,7 +72,10 @@ def test_rbi_calendar_jpy_scaling_and_missing_business_day_fail_closed() -> None
     prov_id = uuid4()
     fetched = datetime(2025, 1, 27, 10, 0, tzinfo=timezone.utc)
     quotes = parse_rbi_fx_payload(
-        payload={"rates": [{"date": "2025-01-27", "USD": "86.5000", "JPY": "55.2000"}]},
+        payload=[
+            {"processRunDate": "27-01-2025", "currencyPair": "USD / INR", "rate": "86.5000"},
+            {"processRunDate": "27-01-2025", "currencyPair": "100 JPY / INR", "rate": "55.2000"},
+        ],
         provider_id=prov_id,
         pairs=[("USD", "INR"), ("JPY", "INR")],
         from_date=date(2025, 1, 27),
@@ -79,7 +92,7 @@ def test_rbi_calendar_jpy_scaling_and_missing_business_day_fail_closed() -> None
     # Missing expected business day fails closed (never treated as holiday)
     with pytest.raises(ProviderTransientError) as exc_miss:
         parse_rbi_fx_payload(
-            payload={"rates": []},
+            payload=[],
             provider_id=prov_id,
             pairs=[("USD", "INR")],
             from_date=date(2025, 1, 27),
@@ -92,7 +105,7 @@ def test_rbi_calendar_jpy_scaling_and_missing_business_day_fail_closed() -> None
     # Non-positive rate rejected
     with pytest.raises(ProviderDataValidationError):
         parse_rbi_fx_payload(
-            payload={"rates": [{"date": "2025-01-27", "USD": "0"}]},
+            payload=[{"processRunDate": "27-01-2025", "currencyPair": "USD / INR", "rate": "0"}],
             provider_id=prov_id,
             pairs=[("USD", "INR")],
             from_date=date(2025, 1, 27),
@@ -107,7 +120,7 @@ async def test_rbi_adapter_holiday_only_returns_empty_and_unsupported_pair_fails
     adapter = RbiDbieFxAdapter(
         resilience=res,  # type: ignore[arg-type]
         http_client=SecureProviderHttpClient(
-            allowed_hosts=frozenset({"data.rbi.org.in"}),
+            allowed_hosts=frozenset({"www.fbil.org.in"}),
             transport=httpx.MockTransport(lambda _r: httpx.Response(500)),
             dns_resolver=_public_dns,
         ),
@@ -206,6 +219,7 @@ async def test_crypto_millisecond_finality_ohlcv_currency_and_deadline() -> None
                 to_date=date(2025, 7, 1),
                 fetched_at=not_final_ts,
                 expected_currency="USD",
+                allow_usdt_as_usd=True,
                 allow_delayed=False,
             )
             == []
@@ -219,13 +233,14 @@ async def test_crypto_millisecond_finality_ohlcv_currency_and_deadline() -> None
             to_date=date(2025, 7, 1),
             fetched_at=not_final_ts,
             expected_currency="USD",
+            allow_usdt_as_usd=True,
             allow_delayed=True,
         )
         assert len(delayed) == 1
         assert delayed[0].price_type == "DELAYED"
         assert delayed[0].price_timestamp <= not_final_ts
 
-    # 1ms strictly after close (2025-07-02T00:00:00.000Z) -> EOD_CLOSE
+    # 1ms strictly after close (2025-07-02T00:00:00.000Z) -> EOD_CLOSE (when allow_usdt_as_usd=True)
     after_close = close_dt + timedelta_ms(1)
     eod = parse_crypto_klines_payload(
         payload=kline,
@@ -236,12 +251,41 @@ async def test_crypto_millisecond_finality_ohlcv_currency_and_deadline() -> None
         to_date=date(2025, 7, 1),
         fetched_at=after_close,
         expected_currency="USD",
+        allow_usdt_as_usd=True,
         allow_delayed=False,
     )
     assert len(eod) == 1
     assert eod[0].price_type == "EOD_CLOSE"
     assert eod[0].currency == "USD"
     assert eod[0].price_timestamp == close_dt
+
+    # Default allow_usdt_as_usd=False rejects BTCUSDT for USD-denominated instrument
+    with pytest.raises(ProviderDataValidationError):
+        parse_crypto_klines_payload(
+            payload=kline,
+            pair="BTCUSDT",
+            instrument_id=inst_id,
+            provider_id=prov_id,
+            from_date=date(2025, 7, 1),
+            to_date=date(2025, 7, 1),
+            fetched_at=after_close,
+            expected_currency="USD",
+        )
+
+    # Exact close_time_ms == open_time_ms + 86,399,999 invariant: early & late close fail closed
+    for bad_close_ms in (close_ms - 1, close_ms + 1):
+        bad_kline = [[open_ms, "100000.00", "102000.00", "99500.00", "101500.00", "123.45", bad_close_ms]]
+        with pytest.raises(ProviderDataValidationError):
+            parse_crypto_klines_payload(
+                payload=bad_kline,
+                pair="BTCUSDT",
+                instrument_id=inst_id,
+                provider_id=prov_id,
+                from_date=date(2025, 7, 1),
+                to_date=date(2025, 7, 1),
+                fetched_at=after_close,
+                expected_currency="USDT",
+            )
 
     # Currency mismatch fails closed
     with pytest.raises(ProviderDataValidationError):
@@ -255,6 +299,23 @@ async def test_crypto_millisecond_finality_ohlcv_currency_and_deadline() -> None
             fetched_at=after_close,
             expected_currency="INR",
         )
+
+    # Provider-scoped mapping: rejects arbitrary/unlisted symbols, accepts explicit override or CoinGecko ID
+    iid_map = uuid4()
+    assert (
+        _resolve_crypto_pair(inst_id=iid_map, raw_symbol="bitcoin", provider_symbol_overrides={})
+        == "BTCUSDT"
+    )
+    assert (
+        _resolve_crypto_pair(
+            inst_id=iid_map,
+            raw_symbol="BTC-USD",
+            provider_symbol_overrides={iid_map: "BTCINR"},
+        )
+        == "BTCINR"
+    )
+    with pytest.raises(ProviderSymbolNotFoundError):
+        _resolve_crypto_pair(inst_id=iid_map, raw_symbol="BTC-USD", provider_symbol_overrides={})
 
     # Batch deadline cancels outstanding crypto tasks
     cancelled = 0

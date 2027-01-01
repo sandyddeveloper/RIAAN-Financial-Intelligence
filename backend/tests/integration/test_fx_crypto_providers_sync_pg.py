@@ -30,12 +30,18 @@ from app.db.models.accounting import (
     FinancialInstrument,
     InstrumentIdentifier,
     MarketDataSyncRun,
+    PortfolioValuation,
+    PositionSnapshot,
     PriceHistory,
+    TaxLot,
+    TaxLotDisposal,
+    Transaction,
+    TransactionEntry,
 )
 from app.db.models.connections import DataProvider
 from app.db.models.user import User
 from cryptography.fernet import Fernet
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 pytestmark = pytest.mark.integration
@@ -43,6 +49,17 @@ pytestmark = pytest.mark.integration
 
 def _public_dns(host: str, port: int, **_: Any) -> list[Any]:
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+
+async def _protected_counts(s: AsyncSession) -> tuple[int, int, int, int, int, int]:
+    return (
+        (await s.execute(select(func.count(Transaction.id)))).scalar_one(),
+        (await s.execute(select(func.count(TransactionEntry.id)))).scalar_one(),
+        (await s.execute(select(func.count(PositionSnapshot.id)))).scalar_one(),
+        (await s.execute(select(func.count(TaxLot.id)))).scalar_one(),
+        (await s.execute(select(func.count(TaxLotDisposal.id)))).scalar_one(),
+        (await s.execute(select(func.count(PortfolioValuation.id)))).scalar_one(),
+    )
 
 
 async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
@@ -124,15 +141,21 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
                 )
             )
 
+    async with factory() as s:
+        baseline_counts = await _protected_counts(s)
+
     # 1. Unsupported run types fail closed (PRICES on rbi_dbie, FX on ccxt_public)
     rbi_adapter = RbiDbieFxAdapter(
         resilience=coord,
         http_client=SecureProviderHttpClient(
-            allowed_hosts=frozenset({"data.rbi.org.in"}),
+            allowed_hosts=frozenset({"www.fbil.org.in"}),
             transport=httpx.MockTransport(
                 lambda _r: httpx.Response(
                     200,
-                    json={"rates": [{"date": "2025-07-03", "USD": "85.5000", "JPY": "58.0000"}]},
+                    json=[
+                        {"processRunDate": "03-07-2025", "currencyPair": "USD / INR", "rate": "85.5000"},
+                        {"processRunDate": "03-07-2025", "currencyPair": "100 JPY / INR", "rate": "58.0000"},
+                    ],
                 )
             ),
             dns_resolver=_public_dns,
@@ -147,6 +170,8 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
             from_date=date(2025, 7, 3),
             to_date=date(2025, 7, 3),
         )
+    async with factory() as s:
+        assert await _protected_counts(s) == baseline_counts
 
     # 2. RBI/FBIL FX sync (USD/INR & JPY/INR with per-100 JPY normalization)
     r_rbi = await svc.sync_fx_rates(
@@ -158,6 +183,8 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
     )
     assert r_rbi.status == "COMPLETED"
     assert r_rbi.ingested_count == 2
+    async with factory() as s:
+        assert await _protected_counts(s) == baseline_counts
 
     # 3. FRED FX sync requires BYOK key, redacts key on failure, and stores 23:59:59 UTC timestamp
     fred_secret = "FRED_BYOK_SECRET_KEY_A51"
@@ -194,6 +221,8 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
     )
     assert r_fred.status == "COMPLETED"
     assert r_fred.ingested_count == 1
+    async with factory() as s:
+        assert await _protected_counts(s) == baseline_counts
 
     # 401 failure on FRED redacts API key from persisted MarketDataSyncRun.error_summary
     fred_fail = FredFxAdapter(
@@ -234,23 +263,53 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
         assert jpy_row.rate == Decimal("0.5800000000")
         fred_row = next(r for r in fx_rows if r.provider_id == fred_prov.id)
         assert fred_row.rate_timestamp == datetime(2025, 7, 3, 23, 59, 59, tzinfo=timezone.utc)
+        assert await _protected_counts(s) == baseline_counts
 
-    # 4. Crypto sync via ProviderInstrumentMapping (BTCUSDT -> USD)
+    # 4. Crypto sync:
+    #    - Default allow_usdt_as_usd=False rejects BTCUSDT for USD-denominated instrument
+    #    - Non-coingecko_id / unlisted identifier cannot be used as CCXT mapping
+    #    - Explicit allow_usdt_as_usd=True ingests EOD_CLOSE cleanly
     open_ms = int(datetime(2025, 7, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
     close_ms = int(datetime(2025, 7, 1, 23, 59, 59, 999000, tzinfo=timezone.utc).timestamp() * 1000)
+    crypto_transport = httpx.MockTransport(
+        lambda _r: httpx.Response(
+            200,
+            json=[[open_ms, "100000", "105000", "99000", "104000", "500", close_ms]],
+        )
+    )
+    crypto_default = CcxtPublicCryptoAdapter(
+        resilience=coord,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"data-api.binance.vision"}),
+            transport=crypto_transport,
+            dns_resolver=_public_dns,
+        ),
+        expected_currencies={btc.id: "USD"},
+        now_provider=lambda: datetime(2025, 7, 2, 0, 0, 0, tzinfo=timezone.utc),
+    )
+    r_def = await svc.sync_prices(
+        user_id=uid,
+        adapter=crypto_default,
+        instrument_ids=[btc.id],
+        preferred_id_types=("coingecko_id",),
+        from_date=date(2025, 7, 1),
+        to_date=date(2025, 7, 1),
+    )
+    assert r_def.status == "FAILED"
+    assert r_def.error_count == 1
+    assert r_def.ingested_count == 0
+    async with factory() as s:
+        assert await _protected_counts(s) == baseline_counts
+
     crypto_adapter = CcxtPublicCryptoAdapter(
         resilience=coord,
         http_client=SecureProviderHttpClient(
             allowed_hosts=frozenset({"data-api.binance.vision"}),
-            transport=httpx.MockTransport(
-                lambda _r: httpx.Response(
-                    200,
-                    json=[[open_ms, "100000", "105000", "99000", "104000", "500", close_ms]],
-                )
-            ),
+            transport=crypto_transport,
             dns_resolver=_public_dns,
         ),
         expected_currencies={btc.id: "USD"},
+        allow_usdt_as_usd=True,
         now_provider=lambda: datetime(2025, 7, 2, 0, 0, 0, tzinfo=timezone.utc),
     )
     r_crypto = await svc.sync_prices(
@@ -271,3 +330,4 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
         assert px_row.price_type == "EOD_CLOSE"
         assert px_row.currency == "USD"
         assert px_row.close_price == Decimal("104000.00000000")
+        assert await _protected_counts(s) == baseline_counts
