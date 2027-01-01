@@ -165,7 +165,7 @@ def _pdf_worker_main(
             target_as = max(memory_limit_bytes, PDF_POSIX_RLIMIT_AS_BYTES)
             if hard_as != resource.RLIM_INFINITY:
                 target_as = min(target_as, hard_as)
-            resource.setrlimit(resource.RLIMIT_AS, (target_as, hard_as))
+            resource.setrlimit(resource.RLIMIT_AS, (target_as, target_as))
 
         from pypdf import PdfReader
         from pypdf.errors import PdfReadError, PdfStreamError

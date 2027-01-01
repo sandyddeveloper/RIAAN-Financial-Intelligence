@@ -305,3 +305,43 @@ def test_normalization_sanitizes_source_description_and_preserves_snapshot_metad
     for secret in ("ABCDE1234F", "leak@example.com", "9876543210", "2345 6789 0123"):
         assert secret not in snap_json["source_description"]
         assert secret not in snap_json["scheme_or_security_name"]
+
+
+def test_posix_rlimit_as_sets_hard_limit_ceiling(monkeypatch: pytest.MonkeyPatch) -> None:
+    import multiprocessing
+    import os
+    import sys
+    import types
+
+    from app.accounting.services.pdf_worker import (
+        PDF_POSIX_RLIMIT_AS_BYTES,
+        _pdf_worker_main,
+    )
+
+    recorded_calls: list[tuple[int, tuple[int, int]]] = []
+    fake_resource = types.ModuleType("resource")
+    fake_resource.RLIMIT_AS = 9  # type: ignore[attr-defined]
+    fake_resource.RLIM_INFINITY = -1  # type: ignore[attr-defined]
+    fake_resource.getrlimit = lambda _res: (-1, -1)  # type: ignore[attr-defined]
+    fake_resource.setrlimit = lambda res, lims: recorded_calls.append((res, lims))  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setitem(sys.modules, "resource", fake_resource)
+
+    ready = multiprocessing.Event()
+    ready.set()
+    parent_conn, child_conn = multiprocessing.Pipe(duplex=False)
+    _pdf_worker_main(
+        b"%PDF-1.4\ninvalid",
+        None,
+        10,
+        1024,
+        4096,
+        256 * 1024 * 1024,
+        ready,
+        child_conn,
+    )
+    parent_conn.recv()
+    parent_conn.close()
+
+    assert recorded_calls == [(9, (PDF_POSIX_RLIMIT_AS_BYTES, PDF_POSIX_RLIMIT_AS_BYTES))]
