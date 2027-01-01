@@ -14,12 +14,17 @@ from app.accounting.schemas.corporate_actions import (
     PreviewCorporateActionRequest,
     ReverseCorporateActionRequest,
 )
-from app.accounting.services.commands import JournalLegInput, PostTransactionCommand
+from app.accounting.services.commands import (
+    JournalLegInput,
+    PostTransactionCommand,
+    ReverseTransactionCommand,
+)
 from app.accounting.services.corporate_action_service import (
     CorporateActionApplicationService,
     CorporateActionEventService,
 )
 from app.accounting.services.posting_service import PostingService
+from app.accounting.services.reversal_service import ReversalService
 from app.accounting.services.tax_lot_service import TaxLotReplayService
 from app.accounting.types import (
     CorporateActionEventStatus,
@@ -422,3 +427,605 @@ async def test_a13_split_bonus_demerger_rights_and_ca_reversal_fifo_pg(
             )
         ).scalars().all()
         assert rights_after == []
+
+
+async def test_a13_merger_multi_lot_fifo_and_reversal_pg(
+    db_engine: AsyncEngine,
+) -> None:
+    """Verify MERGER preserves per-lot FIFO dates, costs, and tax evidence across multiple parent lots."""
+    uid, pid, aid, parent_id, child_id = await _seed_a13_context(db_engine)
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with factory() as s:
+        poster = PostingService(s)
+        ca_evt_svc = CorporateActionEventService(s)
+        ca_app_svc = CorporateActionApplicationService(s)
+
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=aid,
+                txn_type=TxnType.DEPOSIT,
+                trade_date=date(2022, 1, 1),
+                settlement_date=date(2022, 1, 1),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2022, 1, 1, 9, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("50000"),
+                net_amount=Decimal("50000"),
+                is_external_cash_flow=True,
+                source_type=SourceType.MANUAL,
+                idempotency_key="a13-m-dep",
+                legs=(
+                    JournalLegInput("CASH", "DEBIT", Decimal("50000"), "INR"),
+                    JournalLegInput("EXTERNAL_CAPITAL", "CREDIT", Decimal("50000"), "INR"),
+                ),
+            )
+        )
+        # Lot 1: 10 shares @ 500 = 5000 on 2022-01-10
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=aid,
+                txn_type=TxnType.BUY,
+                trade_date=date(2022, 1, 10),
+                settlement_date=date(2022, 1, 10),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2022, 1, 10, 10, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("5000"),
+                net_amount=Decimal("5000"),
+                source_type=SourceType.MANUAL,
+                idempotency_key="a13-m-buy-1",
+                legs=(
+                    JournalLegInput(
+                        "ASSET_POSITION",
+                        "DEBIT",
+                        Decimal("5000"),
+                        "INR",
+                        instrument_id=parent_id,
+                        quantity=Decimal("10"),
+                        unit_price=Decimal("500"),
+                    ),
+                    JournalLegInput("CASH", "CREDIT", Decimal("5000"), "INR"),
+                ),
+            )
+        )
+        # Lot 2: 10 shares @ 800 = 8000 on 2024-06-15
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=aid,
+                txn_type=TxnType.BUY,
+                trade_date=date(2024, 6, 15),
+                settlement_date=date(2024, 6, 15),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2024, 6, 15, 10, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("8000"),
+                net_amount=Decimal("8000"),
+                source_type=SourceType.MANUAL,
+                idempotency_key="a13-m-buy-2",
+                legs=(
+                    JournalLegInput(
+                        "ASSET_POSITION",
+                        "DEBIT",
+                        Decimal("8000"),
+                        "INR",
+                        instrument_id=parent_id,
+                        quantity=Decimal("10"),
+                        unit_price=Decimal("800"),
+                    ),
+                    JournalLegInput("CASH", "CREDIT", Decimal("8000"), "INR"),
+                ),
+            )
+        )
+
+        # MERGER 1:2 into child_id on 2025-02-01 -> 5 shares from Lot 1 (@ 1000) + 5 shares from Lot 2 (@ 1600)
+        ca_merger = await ca_evt_svc.create_event(
+            user_id=uid,
+            req=CreateCorporateActionRequest(
+                instrument_id=parent_id,
+                target_instrument_id=child_id,
+                action_type=CorporateActionType.MERGER,
+                ex_date=date(2025, 2, 1),
+                ratio_numerator=Decimal("1"),
+                ratio_denominator=Decimal("2"),
+                source_type="manual",
+                external_event_key=f"MERGER-{uid.hex[:8]}",
+                event_status=CorporateActionEventStatus.VERIFIED,
+            ),
+        )
+        prev_m = await ca_app_svc.preview_application(
+            user_id=uid,
+            portfolio_id=pid,
+            corporate_action_id=ca_merger.id,
+            req=PreviewCorporateActionRequest(account_id=aid),
+        )
+        await ca_app_svc.approve_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=prev_m.id,
+            req=ApproveCorporateActionRequest(preview_sha256=prev_m.preview_sha256 or ""),
+        )
+        merger_app = await ca_app_svc.apply_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=prev_m.id,
+            req=ApplyCorporateActionRequest(preview_sha256=prev_m.preview_sha256 or ""),
+        )
+
+        res = await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+            user_id=uid, portfolio_id=pid
+        )
+        target_lots = list(
+            (
+                await s.execute(
+                    select(TaxLot)
+                    .where(
+                        TaxLot.rebuild_run_id == res.rebuild_run_id,
+                        TaxLot.instrument_id == child_id,
+                    )
+                    .order_by(TaxLot.acquired_date.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(target_lots) == 2
+        assert target_lots[0].lot_origin == "MERGER"
+        assert target_lots[0].acquired_date == date(2022, 1, 10)
+        assert target_lots[0].holding_period_start_date == date(2022, 1, 10)
+        assert target_lots[0].original_qty == Decimal("5.00000000")
+        assert target_lots[0].unit_cost_base == Decimal("1000.0000000000")
+
+        assert target_lots[1].lot_origin == "MERGER"
+        assert target_lots[1].acquired_date == date(2024, 6, 15)
+        assert target_lots[1].holding_period_start_date == date(2024, 6, 15)
+        assert target_lots[1].original_qty == Decimal("5.00000000")
+        assert target_lots[1].unit_cost_base == Decimal("1600.0000000000")
+
+        # SELL 7 target shares on 2025-04-01 -> 5 LTCG (cost 5000) + 2 STCG (cost 3200)
+        sell_res = await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=aid,
+                txn_type=TxnType.SELL,
+                trade_date=date(2025, 4, 1),
+                settlement_date=date(2025, 4, 1),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2025, 4, 1, 11, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("14000"),
+                net_amount=Decimal("14000"),
+                source_type=SourceType.MANUAL,
+                idempotency_key="a13-m-sell",
+                legs=(
+                    JournalLegInput("CASH", "DEBIT", Decimal("14000"), "INR"),
+                    JournalLegInput(
+                        "ASSET_POSITION",
+                        "CREDIT",
+                        Decimal("14000"),
+                        "INR",
+                        instrument_id=child_id,
+                        quantity=Decimal("7"),
+                        unit_price=Decimal("2000"),
+                    ),
+                ),
+            )
+        )
+        res_sell = await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+            user_id=uid, portfolio_id=pid
+        )
+        disps = list(
+            (
+                await s.execute(
+                    select(TaxLotDisposal)
+                    .where(TaxLotDisposal.rebuild_run_id == res_sell.rebuild_run_id)
+                    .order_by(TaxLotDisposal.holding_days.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(disps) == 2
+        assert disps[0].term_classification == "LTCG"
+        assert disps[0].cost_basis_base == Decimal("5000.000000")
+        assert disps[1].term_classification == "STCG"
+        assert disps[1].cost_basis_base == Decimal("3200.000000")
+
+        # Reverse the SELL first, then reverse MERGER -> rebuild restores the 2 parent BUY lots
+        await ReversalService(s).reverse_transaction(
+            ReverseTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                transaction_id=sell_res.transaction_id,
+                notes="Undo sell before merger reversal",
+            )
+        )
+        await ca_app_svc.reverse_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=merger_app.id,
+            req=ReverseCorporateActionRequest(notes="Merger withdrawn"),
+        )
+        res_m_rev = await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+            user_id=uid, portfolio_id=pid
+        )
+        restored_parent_lots = list(
+            (
+                await s.execute(
+                    select(TaxLot)
+                    .where(
+                        TaxLot.rebuild_run_id == res_m_rev.rebuild_run_id,
+                        TaxLot.instrument_id == parent_id,
+                    )
+                    .order_by(TaxLot.acquired_date.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(restored_parent_lots) == 2
+        assert restored_parent_lots[0].remaining_qty == Decimal("10.00000000")
+        assert restored_parent_lots[0].unit_cost_base == Decimal("500.0000000000")
+        assert restored_parent_lots[1].remaining_qty == Decimal("10.00000000")
+        assert restored_parent_lots[1].unit_cost_base == Decimal("800.0000000000")
+
+
+async def test_a13_reverse_split_cil_dividend_reinvest_and_ca_reversals_pg(
+    db_engine: AsyncEngine,
+) -> None:
+    """Verify REVERSE_SPLIT with cash-in-lieu, DIVIDEND_REINVEST, and SPLIT/BONUS/DEMERGER/REINVEST reversals."""
+    uid, pid, aid, parent_id, child_id = await _seed_a13_context(db_engine)
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with factory() as s:
+        poster = PostingService(s)
+        ca_evt_svc = CorporateActionEventService(s)
+        ca_app_svc = CorporateActionApplicationService(s)
+
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=aid,
+                txn_type=TxnType.DEPOSIT,
+                trade_date=date(2023, 1, 1),
+                settlement_date=date(2023, 1, 1),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2023, 1, 1, 9, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("50000"),
+                net_amount=Decimal("50000"),
+                is_external_cash_flow=True,
+                source_type=SourceType.MANUAL,
+                idempotency_key="a13-r-dep",
+                legs=(
+                    JournalLegInput("CASH", "DEBIT", Decimal("50000"), "INR"),
+                    JournalLegInput("EXTERNAL_CAPITAL", "CREDIT", Decimal("50000"), "INR"),
+                ),
+            )
+        )
+        # BUY 5 shares @ 600 = 3000 on 2023-01-10
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=aid,
+                txn_type=TxnType.BUY,
+                trade_date=date(2023, 1, 10),
+                settlement_date=date(2023, 1, 10),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2023, 1, 10, 10, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("3000"),
+                net_amount=Decimal("3000"),
+                source_type=SourceType.MANUAL,
+                idempotency_key="a13-r-buy",
+                legs=(
+                    JournalLegInput(
+                        "ASSET_POSITION",
+                        "DEBIT",
+                        Decimal("3000"),
+                        "INR",
+                        instrument_id=parent_id,
+                        quantity=Decimal("5"),
+                        unit_price=Decimal("600"),
+                    ),
+                    JournalLegInput("CASH", "CREDIT", Decimal("3000"), "INR"),
+                ),
+            )
+        )
+
+        # 1. REVERSE_SPLIT 1:2 with cash_in_lieu_policy="book_cash" @ 1200 -> 2 whole shares + 0.5 CIL disposal
+        ca_rev_split = await ca_evt_svc.create_event(
+            user_id=uid,
+            req=CreateCorporateActionRequest(
+                instrument_id=parent_id,
+                action_type=CorporateActionType.REVERSE_SPLIT,
+                ex_date=date(2024, 3, 10),
+                ratio_numerator=Decimal("1"),
+                ratio_denominator=Decimal("2"),
+                cash_per_unit=Decimal("1200"),
+                cash_in_lieu_policy="book_cash",
+                source_type="manual",
+                external_event_key=f"REVSPLIT-{uid.hex[:8]}",
+                event_status=CorporateActionEventStatus.VERIFIED,
+            ),
+        )
+        prev_rs = await ca_app_svc.preview_application(
+            user_id=uid,
+            portfolio_id=pid,
+            corporate_action_id=ca_rev_split.id,
+            req=PreviewCorporateActionRequest(account_id=aid),
+        )
+        await ca_app_svc.approve_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=prev_rs.id,
+            req=ApproveCorporateActionRequest(preview_sha256=prev_rs.preview_sha256 or ""),
+        )
+        rs_app = await ca_app_svc.apply_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=prev_rs.id,
+            req=ApplyCorporateActionRequest(preview_sha256=prev_rs.preview_sha256 or ""),
+        )
+
+        res_rs = await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+            user_id=uid, portfolio_id=pid
+        )
+        cil_disps = list(
+            (
+                await s.execute(
+                    select(TaxLotDisposal).where(
+                        TaxLotDisposal.rebuild_run_id == res_rs.rebuild_run_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(cil_disps) == 1
+        assert cil_disps[0].disposed_qty == Decimal("0.50000000")
+        assert cil_disps[0].cost_basis_base == Decimal("600.000000")
+        assert cil_disps[0].term_classification == "LTCG"
+
+        rs_lots = list(
+            (
+                await s.execute(
+                    select(TaxLot).where(
+                        TaxLot.rebuild_run_id == res_rs.rebuild_run_id,
+                        TaxLot.instrument_id == parent_id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(rs_lots) == 1
+        assert rs_lots[0].remaining_qty == Decimal("2.00000000")
+        assert rs_lots[0].unit_cost_base == Decimal("1200.0000000000")
+
+        # 2. DIVIDEND_REINVEST -> creates new REINVESTMENT lot, then reverse it
+        ca_reinv = await ca_evt_svc.create_event(
+            user_id=uid,
+            req=CreateCorporateActionRequest(
+                instrument_id=parent_id,
+                action_type=CorporateActionType.DIVIDEND_REINVEST,
+                ex_date=date(2024, 6, 1),
+                pay_date=date(2024, 6, 1),
+                cash_per_unit=Decimal("1000"),
+                currency="INR",
+                source_type="manual",
+                external_event_key=f"REINV-{uid.hex[:8]}",
+                event_status=CorporateActionEventStatus.VERIFIED,
+            ),
+        )
+        prev_reinv = await ca_app_svc.preview_application(
+            user_id=uid,
+            portfolio_id=pid,
+            corporate_action_id=ca_reinv.id,
+            req=PreviewCorporateActionRequest(
+                account_id=aid, reinvestment_price=Decimal("1000")
+            ),
+        )
+        await ca_app_svc.approve_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=prev_reinv.id,
+            req=ApproveCorporateActionRequest(preview_sha256=prev_reinv.preview_sha256 or ""),
+        )
+        reinv_app = await ca_app_svc.apply_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=prev_reinv.id,
+            req=ApplyCorporateActionRequest(preview_sha256=prev_reinv.preview_sha256 or ""),
+        )
+        res_reinv = await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+            user_id=uid, portfolio_id=pid
+        )
+        reinv_lots = list(
+            (
+                await s.execute(
+                    select(TaxLot).where(
+                        TaxLot.rebuild_run_id == res_reinv.rebuild_run_id,
+                        TaxLot.lot_origin == "REINVESTMENT",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(reinv_lots) == 1
+        assert reinv_lots[0].original_qty == Decimal("2.00000000")
+        assert reinv_lots[0].unit_cost_base == Decimal("1000.0000000000")
+
+        # Reverse DIVIDEND_REINVEST and REVERSE_SPLIT -> back to original 5 shares @ 600
+        await ca_app_svc.reverse_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=reinv_app.id,
+            req=ReverseCorporateActionRequest(notes="Reinvest reversed"),
+        )
+        await ca_app_svc.reverse_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=rs_app.id,
+            req=ReverseCorporateActionRequest(notes="Reverse split reversed"),
+        )
+        res_restored = await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+            user_id=uid, portfolio_id=pid
+        )
+        restored_lots = list(
+            (
+                await s.execute(
+                    select(TaxLot).where(TaxLot.rebuild_run_id == res_restored.rebuild_run_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(restored_lots) == 1
+        assert restored_lots[0].remaining_qty == Decimal("5.00000000")
+        assert restored_lots[0].unit_cost_base == Decimal("600.0000000000")
+
+        # 3. Verify SPLIT, BONUS, and DEMERGER reversals each cleanly undo their tax-lot effects
+        ca_split = await ca_evt_svc.create_event(
+            user_id=uid,
+            req=CreateCorporateActionRequest(
+                instrument_id=parent_id,
+                action_type=CorporateActionType.SPLIT,
+                ex_date=date(2024, 7, 1),
+                ratio_numerator=Decimal("2"),
+                ratio_denominator=Decimal("1"),
+                source_type="manual",
+                external_event_key=f"SP2-{uid.hex[:8]}",
+                event_status=CorporateActionEventStatus.VERIFIED,
+            ),
+        )
+        p_sp = await ca_app_svc.preview_application(
+            user_id=uid,
+            portfolio_id=pid,
+            corporate_action_id=ca_split.id,
+            req=PreviewCorporateActionRequest(account_id=aid),
+        )
+        await ca_app_svc.approve_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=p_sp.id,
+            req=ApproveCorporateActionRequest(preview_sha256=p_sp.preview_sha256 or ""),
+        )
+        sp_app = await ca_app_svc.apply_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=p_sp.id,
+            req=ApplyCorporateActionRequest(preview_sha256=p_sp.preview_sha256 or ""),
+        )
+        await ca_app_svc.reverse_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=sp_app.id,
+            req=ReverseCorporateActionRequest(notes="Split reversed"),
+        )
+
+        ca_bonus = await ca_evt_svc.create_event(
+            user_id=uid,
+            req=CreateCorporateActionRequest(
+                instrument_id=parent_id,
+                action_type=CorporateActionType.BONUS,
+                ex_date=date(2024, 8, 1),
+                ratio_numerator=Decimal("1"),
+                ratio_denominator=Decimal("1"),
+                source_type="manual",
+                external_event_key=f"BN2-{uid.hex[:8]}",
+                event_status=CorporateActionEventStatus.VERIFIED,
+            ),
+        )
+        p_bn = await ca_app_svc.preview_application(
+            user_id=uid,
+            portfolio_id=pid,
+            corporate_action_id=ca_bonus.id,
+            req=PreviewCorporateActionRequest(account_id=aid),
+        )
+        await ca_app_svc.approve_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=p_bn.id,
+            req=ApproveCorporateActionRequest(preview_sha256=p_bn.preview_sha256 or ""),
+        )
+        bn_app = await ca_app_svc.apply_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=p_bn.id,
+            req=ApplyCorporateActionRequest(preview_sha256=p_bn.preview_sha256 or ""),
+        )
+        await ca_app_svc.reverse_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=bn_app.id,
+            req=ReverseCorporateActionRequest(notes="Bonus reversed"),
+        )
+
+        ca_dem = await ca_evt_svc.create_event(
+            user_id=uid,
+            req=CreateCorporateActionRequest(
+                instrument_id=parent_id,
+                target_instrument_id=child_id,
+                action_type=CorporateActionType.DEMERGER,
+                ex_date=date(2024, 9, 1),
+                ratio_numerator=Decimal("1"),
+                ratio_denominator=Decimal("1"),
+                cost_allocation_ratio=Decimal("0.20"),
+                source_type="manual",
+                external_event_key=f"DM2-{uid.hex[:8]}",
+                event_status=CorporateActionEventStatus.VERIFIED,
+            ),
+        )
+        p_dm = await ca_app_svc.preview_application(
+            user_id=uid,
+            portfolio_id=pid,
+            corporate_action_id=ca_dem.id,
+            req=PreviewCorporateActionRequest(account_id=aid),
+        )
+        await ca_app_svc.approve_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=p_dm.id,
+            req=ApproveCorporateActionRequest(preview_sha256=p_dm.preview_sha256 or ""),
+        )
+        dm_app = await ca_app_svc.apply_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=p_dm.id,
+            req=ApplyCorporateActionRequest(preview_sha256=p_dm.preview_sha256 or ""),
+        )
+        await ca_app_svc.reverse_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=dm_app.id,
+            req=ReverseCorporateActionRequest(notes="Demerger reversed"),
+        )
+
+        res_final = await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+            user_id=uid, portfolio_id=pid
+        )
+        final_lots = list(
+            (
+                await s.execute(
+                    select(TaxLot).where(TaxLot.rebuild_run_id == res_final.rebuild_run_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(final_lots) == 1
+        assert final_lots[0].instrument_id == parent_id
+        assert final_lots[0].remaining_qty == Decimal("5.00000000")
+        assert final_lots[0].unit_cost_base == Decimal("600.0000000000")
+
