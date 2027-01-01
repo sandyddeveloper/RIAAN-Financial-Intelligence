@@ -28,9 +28,12 @@ _FBIL_REF_URL = "https://www.fbil.org.in/was/rest/refRate"
 
 # Versioned RBI/FBIL Mumbai bank working-day calendar (2024-2026, Maharashtra NI Act).
 # Uncovered dates outside [RBI_CALENDAR_START, RBI_CALENDAR_END] fail closed.
-RBI_CALENDAR_VERSION = "rbi_fbil_2024_2026_v2"
+RBI_CALENDAR_VERSION = "rbi_fbil_2024_2026_v3"
 RBI_CALENDAR_START = date(2024, 1, 1)
 RBI_CALENDAR_END = date(2026, 12, 31)
+# FBIL Nov 19, 2024 announcement: publication shifted from 13:30 IST (08:00 UTC)
+# to 13:00 IST (07:30 UTC) effective January 6, 2025.
+FBIL_TIME_SHIFT_EFFECTIVE_DATE = date(2025, 1, 6)
 
 # Supported RBI/FBIL direct reference pairs: (base_currency, quote_currency) -> unit divisor
 # Note: FBIL publishes JPY per 100 JPY ("100 JPY / INR"), so JPY/INR is divided by 100.
@@ -59,8 +62,7 @@ _RBI_HOLIDAYS: frozenset[date] = frozenset(
         date(2024, 6, 17),
         date(2024, 7, 17),
         date(2024, 8, 15),
-        date(2024, 9, 16),
-        date(2024, 9, 18),
+        date(2024, 9, 18),  # Eid-e-Milad shifted from Sep 16 to Sep 18, 2024 per Maharashtra GAD
         date(2024, 10, 2),
         date(2024, 11, 1),
         date(2024, 11, 15),
@@ -78,8 +80,7 @@ _RBI_HOLIDAYS: frozenset[date] = frozenset(
         date(2025, 5, 12),
         date(2025, 8, 15),
         date(2025, 8, 27),
-        date(2025, 9, 5),
-        date(2025, 9, 8),
+        date(2025, 9, 5),   # Id-E-Milad 2025 per Maharashtra NI Act notification (Sep 8 is working day)
         date(2025, 10, 2),
         date(2025, 10, 21),
         date(2025, 10, 22),
@@ -107,6 +108,16 @@ _RBI_HOLIDAYS: frozenset[date] = frozenset(
         date(2026, 12, 25),
     }
 )
+
+
+def fbil_publication_time_utc(obs_date: date) -> datetime:
+    """Return FBIL reference-rate UTC publication timestamp using date-effective policy.
+
+    - Before 2025-01-06: 13:30 IST -> 08:00 UTC
+    - From 2025-01-06 onward (FBIL Nov 19, 2024 circular): 13:00 IST -> 07:30 UTC
+    """
+    pub_time = time(7, 30) if obs_date >= FBIL_TIME_SHIFT_EFFECTIVE_DATE else time(8, 0)
+    return datetime.combine(obs_date, pub_time, tzinfo=timezone.utc)
 
 
 def is_rbi_business_day(day: date) -> bool:
@@ -215,8 +226,7 @@ def parse_rbi_fx_payload(
 
     quotes: list[NormalizedFxQuote] = []
     for (base_ccy, quote_ccy, obs_dt), rate_val in sorted(parsed_by_key.items()):
-        # 13:30 IST = 08:00 UTC on obs_dt
-        pub_ts = datetime.combine(obs_dt, time(8, 0), tzinfo=timezone.utc)
+        pub_ts = fbil_publication_time_utc(obs_dt)
         quotes.append(
             NormalizedFxQuote(
                 base_currency=base_ccy,

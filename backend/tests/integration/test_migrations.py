@@ -75,6 +75,7 @@ MARKET_DATA_PROVIDER_TABLES = {
     "market_data_provider_credentials",
     "market_data_probe_reservations",
     "market_data_sync_runs",
+    "provider_instrument_mappings",
 }
 
 

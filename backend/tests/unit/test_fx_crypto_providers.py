@@ -29,6 +29,7 @@ from app.accounting.services.market_data_providers.fred import (
     parse_fred_series_observations,
 )
 from app.accounting.services.market_data_providers.rbi_dbie import (
+    fbil_publication_time_utc,
     is_rbi_business_day,
     parse_rbi_fx_payload,
 )
@@ -54,15 +55,18 @@ def test_rbi_calendar_jpy_scaling_and_missing_business_day_fail_closed() -> None
     assert is_rbi_business_day(date(2025, 1, 26)) is False
     assert is_rbi_business_day(date(2025, 1, 27)) is True
     assert is_rbi_business_day(date(2025, 4, 1)) is False  # RBI annual closing holiday
-    # Maharashtra NI Act holidays (2024 & 2026)
-    for mh_hol in (
-        date(2024, 2, 19),
-        date(2024, 9, 16),
-        date(2024, 9, 18),
-        date(2026, 2, 19),
-        date(2026, 8, 26),
-    ):
-        assert is_rbi_business_day(mh_hol) is False
+    # Maharashtra NI Act holidays & September 2024/2025 reconciliation
+    assert is_rbi_business_day(date(2024, 2, 19)) is False
+    assert is_rbi_business_day(date(2024, 9, 16)) is True   # shifted to Sep 18
+    assert is_rbi_business_day(date(2024, 9, 18)) is False
+    assert is_rbi_business_day(date(2025, 9, 5)) is False   # Id-E-Milad 2025
+    assert is_rbi_business_day(date(2025, 9, 8)) is True    # normal working day
+    assert is_rbi_business_day(date(2026, 2, 19)) is False
+    assert is_rbi_business_day(date(2026, 8, 26)) is False
+
+    # Date-effective FBIL publication time: 08:00 UTC before 2025-01-06, 07:30 UTC from 2025-01-06
+    assert fbil_publication_time_utc(date(2025, 1, 3)) == datetime(2025, 1, 3, 8, 0, tzinfo=timezone.utc)
+    assert fbil_publication_time_utc(date(2025, 1, 6)) == datetime(2025, 1, 6, 7, 30, tzinfo=timezone.utc)
 
     # Uncovered dates outside 2024-01-01..2026-12-31 fail closed
     for uncovered in (date(2023, 12, 29), date(2027, 1, 4)):
@@ -85,7 +89,7 @@ def test_rbi_calendar_jpy_scaling_and_missing_business_day_fail_closed() -> None
     )
     by_pair = {(q.base_currency, q.quote_currency): q for q in quotes}
     assert by_pair[("USD", "INR")].rate == Decimal("86.5000")
-    assert by_pair[("USD", "INR")].rate_timestamp == datetime(2025, 1, 27, 8, 0, tzinfo=timezone.utc)
+    assert by_pair[("USD", "INR")].rate_timestamp == datetime(2025, 1, 27, 7, 30, tzinfo=timezone.utc)
     # JPY is published per 100 JPY -> divided by 100
     assert by_pair[("JPY", "INR")].rate == Decimal("0.552000")
 

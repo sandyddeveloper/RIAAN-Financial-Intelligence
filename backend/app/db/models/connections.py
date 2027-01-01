@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -107,3 +108,46 @@ class DataProvider(Base, UtcTimestampMixin):
         JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class ProviderInstrumentMapping(Base, UtcTimestampMixin):
+    """Provider-scoped external symbol mapping for an instrument (Phase A5.1 Rev 2)."""
+
+    __tablename__ = "provider_instrument_mappings"
+    __table_args__ = (
+        CheckConstraint(
+            "effective_to IS NULL OR effective_to >= effective_from",
+            name="ck_provider_mappings_valid_dates",
+        ),
+        UniqueConstraint(
+            "provider_id",
+            "instrument_id",
+            "effective_from",
+            name="uq_provider_mappings_provider_inst_from",
+        ),
+        UniqueConstraint(
+            "provider_id",
+            "provider_symbol",
+            "effective_from",
+            name="uq_provider_mappings_provider_sym_from",
+        ),
+        Index("ix_provider_mappings_lookup", "provider_id", "instrument_id", "is_active"),
+    )
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    provider_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("data_providers.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    instrument_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("financial_instruments.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    provider_symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    effective_from: Mapped[date] = mapped_column(
+        Date, nullable=False, default=date(1900, 1, 1), server_default=text("'1900-01-01'")
+    )
+    effective_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))

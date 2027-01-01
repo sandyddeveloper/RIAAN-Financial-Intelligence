@@ -19,6 +19,7 @@ from app.accounting.services.market_data_providers import (
     MarketDataSyncService,
     ProviderAuthError,
     ProviderResilienceCoordinator,
+    ProviderSymbolNotFoundError,
     RbiDbieFxAdapter,
     SecureProviderHttpClient,
     validate_provider_capabilities,
@@ -28,7 +29,6 @@ from app.db.models.accounting import (
     AssetCategory,
     CurrencyExchangeRate,
     FinancialInstrument,
-    InstrumentIdentifier,
     MarketDataSyncRun,
     PortfolioValuation,
     PositionSnapshot,
@@ -38,10 +38,10 @@ from app.db.models.accounting import (
     Transaction,
     TransactionEntry,
 )
-from app.db.models.connections import DataProvider
+from app.db.models.connections import DataProvider, ProviderInstrumentMapping
 from app.db.models.user import User
 from cryptography.fernet import Fernet
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 pytestmark = pytest.mark.integration
@@ -51,15 +51,22 @@ def _public_dns(host: str, port: int, **_: Any) -> list[Any]:
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
 
 
-async def _protected_counts(s: AsyncSession) -> tuple[int, int, int, int, int, int]:
-    return (
-        (await s.execute(select(func.count(Transaction.id)))).scalar_one(),
-        (await s.execute(select(func.count(TransactionEntry.id)))).scalar_one(),
-        (await s.execute(select(func.count(PositionSnapshot.id)))).scalar_one(),
-        (await s.execute(select(func.count(TaxLot.id)))).scalar_one(),
-        (await s.execute(select(func.count(TaxLotDisposal.id)))).scalar_one(),
-        (await s.execute(select(func.count(PortfolioValuation.id)))).scalar_one(),
-    )
+async def _protected_snapshot(s: AsyncSession) -> dict[str, Any]:
+    txns = [tuple(r) for r in (await s.execute(select(Transaction.id, Transaction.status, Transaction.net_amount).order_by(Transaction.id))).all()]
+    entries = [tuple(r) for r in (await s.execute(select(TransactionEntry.id, TransactionEntry.direction, TransactionEntry.base_amount).order_by(TransactionEntry.id))).all()]
+    snaps = [tuple(r) for r in (await s.execute(select(PositionSnapshot.id, PositionSnapshot.quantity, PositionSnapshot.avg_cost_base).order_by(PositionSnapshot.id))).all()]
+    lots = [tuple(r) for r in (await s.execute(select(TaxLot.id, TaxLot.remaining_qty).order_by(TaxLot.id))).all()]
+    disposals = [tuple(r) for r in (await s.execute(select(TaxLotDisposal.id, TaxLotDisposal.disposed_qty).order_by(TaxLotDisposal.id))).all()]
+    vals = [tuple(r) for r in (await s.execute(select(PortfolioValuation.id, PortfolioValuation.valuation_date, PortfolioValuation.total_market_value).order_by(PortfolioValuation.id))).all()]
+    return {
+        "counts": (len(txns), len(entries), len(snaps), len(lots), len(disposals), len(vals)),
+        "txns": txns,
+        "entries": entries,
+        "snaps": snaps,
+        "lots": lots,
+        "disposals": disposals,
+        "vals": vals,
+    }
 
 
 async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
@@ -95,6 +102,10 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
                 await s.execute(select(DataProvider).where(DataProvider.code == "ccxt_public"))
             ).scalar_one()
 
+            yfinance_prov = (
+                await s.execute(select(DataProvider).where(DataProvider.code == "yfinance"))
+            ).scalar_one()
+
             # Verify migration 0011 capabilities
             assert validate_provider_capabilities(rbi_prov.capabilities_json).supports_fx is True
             assert validate_provider_capabilities(fred_prov.capabilities_json).supports_fx is True
@@ -118,15 +129,35 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
                 valuation_basis="market_close",
                 allows_short=False,
             )
-            s.add(btc)
+            eth_foreign = FinancialInstrument(
+                category_id=crypto_cat.id,
+                canonical_symbol=f"ETH_{uid.hex[:6]}",
+                name="Ethereum Foreign Mapping Only",
+                exchange_code="BINANCE",
+                currency="USD",
+                quantity_scale=8,
+                allows_fractional=True,
+                valuation_basis="market_close",
+                allows_short=False,
+            )
+            s.add_all([btc, eth_foreign])
             await s.flush()
-            s.add(
-                InstrumentIdentifier(
-                    instrument_id=btc.id,
-                    id_type="coingecko_id",
-                    id_value="bitcoin",
-                    is_primary=True,
-                )
+            # Provider-scoped DB mapping on ccxt_public for btc; eth_foreign only has a yfinance mapping
+            s.add_all(
+                [
+                    ProviderInstrumentMapping(
+                        provider_id=ccxt_prov.id,
+                        instrument_id=btc.id,
+                        provider_symbol="BTCUSDT",
+                        is_active=True,
+                    ),
+                    ProviderInstrumentMapping(
+                        provider_id=yfinance_prov.id,
+                        instrument_id=eth_foreign.id,
+                        provider_symbol="ETH-USD",
+                        is_active=True,
+                    ),
+                ]
             )
             await s.execute(
                 update(DataProvider)
@@ -142,7 +173,7 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
             )
 
     async with factory() as s:
-        baseline_counts = await _protected_counts(s)
+        baseline_snap = await _protected_snapshot(s)
 
     # 1. Unsupported run types fail closed (PRICES on rbi_dbie, FX on ccxt_public)
     rbi_adapter = RbiDbieFxAdapter(
@@ -171,7 +202,7 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
             to_date=date(2025, 7, 3),
         )
     async with factory() as s:
-        assert await _protected_counts(s) == baseline_counts
+        assert await _protected_snapshot(s) == baseline_snap
 
     # 2. RBI/FBIL FX sync (USD/INR & JPY/INR with per-100 JPY normalization)
     r_rbi = await svc.sync_fx_rates(
@@ -184,7 +215,7 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
     assert r_rbi.status == "COMPLETED"
     assert r_rbi.ingested_count == 2
     async with factory() as s:
-        assert await _protected_counts(s) == baseline_counts
+        assert await _protected_snapshot(s) == baseline_snap
 
     # 3. FRED FX sync requires BYOK key, redacts key on failure, and stores 23:59:59 UTC timestamp
     fred_secret = "FRED_BYOK_SECRET_KEY_A51"
@@ -222,7 +253,7 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
     assert r_fred.status == "COMPLETED"
     assert r_fred.ingested_count == 1
     async with factory() as s:
-        assert await _protected_counts(s) == baseline_counts
+        assert await _protected_snapshot(s) == baseline_snap
 
     # 401 failure on FRED redacts API key from persisted MarketDataSyncRun.error_summary
     fred_fail = FredFxAdapter(
@@ -263,11 +294,11 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
         assert jpy_row.rate == Decimal("0.5800000000")
         fred_row = next(r for r in fx_rows if r.provider_id == fred_prov.id)
         assert fred_row.rate_timestamp == datetime(2025, 7, 3, 23, 59, 59, tzinfo=timezone.utc)
-        assert await _protected_counts(s) == baseline_counts
+        assert await _protected_snapshot(s) == baseline_snap
 
     # 4. Crypto sync:
     #    - Default allow_usdt_as_usd=False rejects BTCUSDT for USD-denominated instrument
-    #    - Non-coingecko_id / unlisted identifier cannot be used as CCXT mapping
+    #    - Mapping belonging to another provider (yfinance) cannot be reused for ccxt_public
     #    - Explicit allow_usdt_as_usd=True ingests EOD_CLOSE cleanly
     open_ms = int(datetime(2025, 7, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
     close_ms = int(datetime(2025, 7, 1, 23, 59, 59, 999000, tzinfo=timezone.utc).timestamp() * 1000)
@@ -287,6 +318,17 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
         expected_currencies={btc.id: "USD"},
         now_provider=lambda: datetime(2025, 7, 2, 0, 0, 0, tzinfo=timezone.utc),
     )
+    with pytest.raises(ProviderSymbolNotFoundError):
+        await svc.sync_prices(
+            user_id=uid,
+            adapter=crypto_default,
+            instrument_ids=[eth_foreign.id],
+            preferred_id_types=("coingecko_id",),
+            from_date=date(2025, 7, 1),
+            to_date=date(2025, 7, 1),
+        )
+    async with factory() as s:
+        assert await _protected_snapshot(s) == baseline_snap
     r_def = await svc.sync_prices(
         user_id=uid,
         adapter=crypto_default,
@@ -299,7 +341,7 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
     assert r_def.error_count == 1
     assert r_def.ingested_count == 0
     async with factory() as s:
-        assert await _protected_counts(s) == baseline_counts
+        assert await _protected_snapshot(s) == baseline_snap
 
     crypto_adapter = CcxtPublicCryptoAdapter(
         resilience=coord,
@@ -330,4 +372,4 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
         assert px_row.price_type == "EOD_CLOSE"
         assert px_row.currency == "USD"
         assert px_row.close_price == Decimal("104000.00000000")
-        assert await _protected_counts(s) == baseline_counts
+        assert await _protected_snapshot(s) == baseline_snap

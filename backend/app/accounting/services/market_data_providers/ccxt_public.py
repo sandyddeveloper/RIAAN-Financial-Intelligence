@@ -78,11 +78,18 @@ def _resolve_crypto_pair(
         raise ProviderSymbolNotFoundError(
             f"Invalid provider-scoped crypto mapping {override!r} for instrument {inst_id}."
         )
-    tok = raw_symbol.strip().lower()
-    if tok in COINGECKO_TO_BINANCE_SYMBOL:
-        return COINGECKO_TO_BINANCE_SYMBOL[tok]
+    tok = raw_symbol.strip()
+    low = tok.lower()
+    if low in COINGECKO_TO_BINANCE_SYMBOL:
+        return COINGECKO_TO_BINANCE_SYMBOL[low]
+    # Accept valid exchange spot symbols resolved from DB ProviderInstrumentMapping (e.g. BTCUSDT)
+    # while rejecting generic/unmapped strings like 'BTC-USD' or arbitrary names.
+    upper = tok.upper()
+    if _EXCHANGE_PAIR_RE.fullmatch(upper):
+        _extract_quote_currency(upper)
+        return upper
     raise ProviderSymbolNotFoundError(
-        f"Crypto symbol {raw_symbol!r} is not in explicit CoinGecko-to-exchange mapping or provider_symbol_overrides."
+        f"Crypto symbol {raw_symbol!r} is not a valid provider mapping or listed CoinGecko ID."
     )
 
 

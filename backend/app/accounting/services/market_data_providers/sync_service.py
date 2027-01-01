@@ -403,6 +403,7 @@ class MarketDataSyncService:
                             instrument_ids=unique_insts,
                             preferred_id_types=preferred_id_types,
                             as_of_date=to_date,
+                            provider_id=provider_id,
                         )
             except Exception as exc:
                 await self._mark_run_failed(

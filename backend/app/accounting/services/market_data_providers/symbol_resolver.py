@@ -13,6 +13,7 @@ from app.accounting.services.market_data_providers.errors import (
     ProviderSymbolNotFoundError,
 )
 from app.db.models.accounting import InstrumentIdentifier
+from app.db.models.connections import ProviderInstrumentMapping
 
 
 class AmbiguousIdentifierError(ProviderDataValidationError):
@@ -35,49 +36,89 @@ class InstrumentSymbolResolver:
         instrument_ids: list[UUID],
         preferred_id_types: tuple[str, ...],
         as_of_date: date,
+        provider_id: UUID | None = None,
     ) -> dict[UUID, str]:
-        """Resolve each instrument_id to an external symbol using preferred id_type priority.
+        """Resolve each instrument_id to an external symbol.
 
+        When ``provider_id`` is supplied, active ``ProviderInstrumentMapping`` rows scoped
+        to that exact ``provider_id`` are checked first before falling back to
+        ``InstrumentIdentifier`` (with ``preferred_id_types`` priority).
         Fails closed if zero active identifiers exist or if overlapping effective-date ranges
-        produce ambiguity for the same (instrument_id, id_type).
+        produce ambiguity for the same ``(instrument_id, id_type)`` or provider mapping.
         """
         if not instrument_ids:
             return {}
-        if not preferred_id_types:
+        if not preferred_id_types and provider_id is None:
             raise ProviderDataValidationError("preferred_id_types must be non-empty.")
 
-        stmt = select(InstrumentIdentifier).where(
-            InstrumentIdentifier.instrument_id.in_(instrument_ids),
-            InstrumentIdentifier.id_type.in_(preferred_id_types),
-            InstrumentIdentifier.effective_from <= as_of_date,
-            or_(
-                InstrumentIdentifier.effective_to.is_(None),
-                InstrumentIdentifier.effective_to >= as_of_date,
-            ),
-        )
-        rows = list((await self._db.execute(stmt)).scalars().all())
-
-        by_inst_type: dict[tuple[UUID, str], list[InstrumentIdentifier]] = {}
-        for row in rows:
-            by_inst_type.setdefault((row.instrument_id, row.id_type), []).append(row)
-
         resolved: dict[UUID, str] = {}
-        for inst_id in instrument_ids:
-            chosen_symbol: str | None = None
-            for id_type in preferred_id_types:
-                matches = by_inst_type.get((inst_id, id_type), [])
-                if len(matches) > 1:
+        remaining_ids = list(instrument_ids)
+
+        if provider_id is not None:
+            pm_stmt = select(ProviderInstrumentMapping).where(
+                ProviderInstrumentMapping.provider_id == provider_id,
+                ProviderInstrumentMapping.instrument_id.in_(instrument_ids),
+                ProviderInstrumentMapping.is_active.is_(True),
+                ProviderInstrumentMapping.effective_from <= as_of_date,
+                or_(
+                    ProviderInstrumentMapping.effective_to.is_(None),
+                    ProviderInstrumentMapping.effective_to >= as_of_date,
+                ),
+            )
+            pm_rows = list((await self._db.execute(pm_stmt)).scalars().all())
+            pm_by_inst: dict[UUID, list[ProviderInstrumentMapping]] = {}
+            for pm in pm_rows:
+                pm_by_inst.setdefault(pm.instrument_id, []).append(pm)
+
+            remaining_ids = []
+            for inst_id in instrument_ids:
+                pm_matches = pm_by_inst.get(inst_id, [])
+                if len(pm_matches) > 1:
                     raise AmbiguousIdentifierError(
-                        f"Overlapping active {id_type!r} identifiers for instrument {inst_id} on {as_of_date}."
+                        f"Overlapping active provider mappings for provider {provider_id} "
+                        f"and instrument {inst_id} on {as_of_date}."
                     )
-                if len(matches) == 1:
-                    chosen_symbol = matches[0].id_value.strip()
-                    break
-            if not chosen_symbol:
+                if len(pm_matches) == 1:
+                    resolved[inst_id] = pm_matches[0].provider_symbol.strip()
+                else:
+                    remaining_ids.append(inst_id)
+
+        if remaining_ids:
+            if not preferred_id_types:
                 raise ProviderSymbolNotFoundError(
-                    f"No active identifier in {list(preferred_id_types)} for instrument {inst_id} on {as_of_date}."
+                    f"No active provider mapping for instrument {remaining_ids[0]} on {as_of_date}."
                 )
-            resolved[inst_id] = chosen_symbol
+            stmt = select(InstrumentIdentifier).where(
+                InstrumentIdentifier.instrument_id.in_(remaining_ids),
+                InstrumentIdentifier.id_type.in_(preferred_id_types),
+                InstrumentIdentifier.effective_from <= as_of_date,
+                or_(
+                    InstrumentIdentifier.effective_to.is_(None),
+                    InstrumentIdentifier.effective_to >= as_of_date,
+                ),
+            )
+            rows = list((await self._db.execute(stmt)).scalars().all())
+
+            by_inst_type: dict[tuple[UUID, str], list[InstrumentIdentifier]] = {}
+            for row in rows:
+                by_inst_type.setdefault((row.instrument_id, row.id_type), []).append(row)
+
+            for inst_id in remaining_ids:
+                chosen_symbol: str | None = None
+                for id_type in preferred_id_types:
+                    matches = by_inst_type.get((inst_id, id_type), [])
+                    if len(matches) > 1:
+                        raise AmbiguousIdentifierError(
+                            f"Overlapping active {id_type!r} identifiers for instrument {inst_id} on {as_of_date}."
+                        )
+                    if len(matches) == 1:
+                        chosen_symbol = matches[0].id_value.strip()
+                        break
+                if not chosen_symbol:
+                    raise ProviderSymbolNotFoundError(
+                        f"No active identifier in {list(preferred_id_types)} for instrument {inst_id} on {as_of_date}."
+                    )
+                resolved[inst_id] = chosen_symbol
 
         # Also ensure two requested instruments did not resolve to the exact same external symbol.
         seen_symbols: dict[str, UUID] = {}
