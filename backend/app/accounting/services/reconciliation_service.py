@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import exists, select
+from sqlalchemy import case, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -19,6 +19,8 @@ from app.accounting.repositories.containers import AccountRepository, PortfolioR
 from app.accounting.repositories.ingestion import IngestionRepository
 from app.accounting.services.commands import JournalLegInput, PostTransactionCommand
 from app.accounting.services.posting_service import PostingService
+from app.accounting.services.valuation_calc import resolve_fx_rate
+from app.accounting.services.valuation_service import PortfolioValuationService
 from app.accounting.types import (
     EntryAccountType,
     EntryDirection,
@@ -30,15 +32,17 @@ from app.core.audit import append_audit_event
 from app.core.exceptions import ConflictError, NotFoundError
 from app.db.models.accounting import (
     AssetCategory,
-    CashBalance,
     FinancialInstrument,
+    Portfolio,
     PositionSnapshot,
     ReconciliationRecord,
     Transaction,
+    TransactionEntry,
 )
 
 _TOLERANCE_QUANT = Decimal("0.000000000001")
 _ZERO_12 = Decimal("0.000000000000")
+_CAS_SOURCES = frozenset({"cas_cams", "cas_kfintech", "cas_nsdl_cdsl"})
 _RESOLVED_STATUSES = frozenset(
     {"RESOLVED_BY_ADJUSTMENT", "RESOLVED_BY_IMPORT", "ACCEPTED_VARIANCE"}
 )
@@ -71,6 +75,7 @@ class ExternalReconciliationInput:
     external_position_key: str | None = None
     unit_or_currency: str | None = None
     cash_basis: Literal["trade_date", "settled"] = "trade_date"
+    external_cost_basis_method: Literal["WAC", "FIFO", "SPECIFIC_ID"] | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +103,8 @@ class ReconciliationOutput:
     resolution_txn_id: UUID | None
     resolution_notes: str | None
     resolved_at: datetime | None
+    methodology_difference: str | None = None
+    fx_status: str | None = None
 
 
 def compute_reconciliation_run_key(
@@ -137,6 +144,7 @@ def compute_reconciliation_run_key(
 
 def select_tolerance(
     *,
+    source_side: str,
     reconciliation_scope: str,
     asset_group: str | None,
     unit_or_currency: str | None,
@@ -150,9 +158,13 @@ def select_tolerance(
         )
     if reconciliation_scope in {"MISSING_IN_LEDGER", "MISSING_IN_EXTERNAL", "FOLIO_MISMATCH"}:
         return _ZERO_12
+    if source_side == "manual_check":
+        return _ZERO_12
     if reconciliation_scope == "HOLDING_QTY":
         if asset_group == "mutual_fund":
-            return Decimal("0.001000000000")
+            if source_side in _CAS_SOURCES:
+                return Decimal("0.001000000000")
+            return Decimal("0.000500000000")
         if asset_group == "crypto":
             return Decimal("0.000000010000")
         return _ZERO_12
@@ -164,8 +176,9 @@ def select_tolerance(
             if (unit_or_currency or "").upper() == "INR"
             else Decimal("0.010000000000")
         )
+        pct_factor = Decimal("0.001") if source_side in _CAS_SOURCES else Decimal("0.0005")
         pct = (
-            (abs(external_value) * Decimal("0.001")).quantize(_TOLERANCE_QUANT)
+            (abs(external_value) * pct_factor).quantize(_TOLERANCE_QUANT)
             if external_value is not None
             else _ZERO_12
         )
@@ -198,7 +211,12 @@ def classify_reconciliation_status(
     return diff, "DISCREPANCY_OPEN"
 
 
-def _to_output(rec: ReconciliationRecord) -> ReconciliationOutput:
+def _to_output(
+    rec: ReconciliationRecord,
+    *,
+    methodology_difference: str | None = None,
+    fx_status: str | None = None,
+) -> ReconciliationOutput:
     return ReconciliationOutput(
         id=rec.id,
         run_id=rec.run_id,
@@ -223,6 +241,8 @@ def _to_output(rec: ReconciliationRecord) -> ReconciliationOutput:
         resolution_txn_id=rec.resolution_txn_id,
         resolution_notes=rec.resolution_notes,
         resolved_at=rec.resolved_at,
+        methodology_difference=methodology_difference,
+        fx_status=fx_status,
     )
 
 
@@ -235,6 +255,7 @@ class ReconciliationService:
         self._acct_repo = AccountRepository(db)
         self._repo = IngestionRepository(db)
         self._posting = PostingService(db)
+        self._val_svc = PortfolioValuationService(db)
 
     async def _get_asset_group(self, instrument_id: UUID | None) -> str | None:
         if instrument_id is None:
@@ -246,18 +267,15 @@ class ReconciliationService:
         )
         return (await self._db.execute(stmt)).scalar_one_or_none()
 
-    async def _get_as_of_position_value(
+    async def _get_latest_snapshots(
         self,
         *,
         user_id: UUID,
         portfolio_id: UUID,
         account_id: UUID | None,
-        instrument_id: UUID | None,
+        instrument_id: UUID,
         as_of_date: date,
-        scope: str,
-    ) -> Decimal:
-        if instrument_id is None:
-            return _ZERO_12
+    ) -> list[PositionSnapshot]:
         stmt = select(PositionSnapshot).where(
             PositionSnapshot.user_id == user_id,
             PositionSnapshot.portfolio_id == portfolio_id,
@@ -275,11 +293,83 @@ class ReconciliationService:
         for row in rows:
             if row.account_id not in latest_by_acct:
                 latest_by_acct[row.account_id] = row
-        if scope == "HOLDING_QTY":
-            total = sum((s.quantity for s in latest_by_acct.values()), Decimal("0"))
-            return total.quantize(_TOLERANCE_QUANT)
-        total_cost = sum((s.cost_basis_base for s in latest_by_acct.values()), Decimal("0"))
-        return total_cost.quantize(_TOLERANCE_QUANT)
+        return list(latest_by_acct.values())
+
+    async def _get_as_of_holding_qty(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        account_id: UUID | None,
+        instrument_id: UUID | None,
+        as_of_date: date,
+    ) -> Decimal:
+        if instrument_id is None:
+            return _ZERO_12
+        snaps = await self._get_latest_snapshots(
+            user_id=user_id,
+            portfolio_id=portfolio_id,
+            account_id=account_id,
+            instrument_id=instrument_id,
+            as_of_date=as_of_date,
+        )
+        return sum((s.quantity for s in snaps), Decimal("0")).quantize(_TOLERANCE_QUANT)
+
+    async def _get_as_of_cost_basis(
+        self,
+        *,
+        user_id: UUID,
+        portfolio: Portfolio,
+        account_id: UUID | None,
+        instrument_id: UUID | None,
+        as_of_date: date,
+        target_currency: str | None,
+    ) -> tuple[Decimal | None, str | None]:
+        if instrument_id is None:
+            return _ZERO_12, None
+        inst = await self._db.get(FinancialInstrument, instrument_id)
+        if inst is None:
+            return None, "MISSING_INSTRUMENT"
+        snaps = await self._get_latest_snapshots(
+            user_id=user_id,
+            portfolio_id=portfolio.id,
+            account_id=account_id,
+            instrument_id=instrument_id,
+            as_of_date=as_of_date,
+        )
+        if not snaps:
+            return _ZERO_12, None
+
+        dest_ccy = (target_currency or inst.currency).upper()
+        if dest_ccy == inst.currency:
+            total_native = sum((s.cost_basis_native for s in snaps), Decimal("0"))
+            return total_native.quantize(_TOLERANCE_QUANT), None
+        if dest_ccy == portfolio.base_currency:
+            total_base = sum((s.cost_basis_base for s in snaps), Decimal("0"))
+            return total_base.quantize(_TOLERANCE_QUANT), None
+
+        as_of_ts = datetime(
+            as_of_date.year, as_of_date.month, as_of_date.day, 23, 59, 59, tzinfo=timezone.utc
+        )
+        direct_fx, inverse_fx = await self._val_svc._find_fx_pair_candidates(
+            from_currency=inst.currency,
+            to_currency=dest_ccy,
+            valuation_date=as_of_date,
+            as_of_ts=as_of_ts,
+        )
+        resolved = resolve_fx_rate(
+            from_currency=inst.currency,
+            to_currency=dest_ccy,
+            direct=direct_fx,
+            inverse=inverse_fx,
+            valuation_date=as_of_date,
+            as_of_ts=as_of_ts,
+            valuation_mode="daily_snapshot",
+        )
+        if resolved.rate_used is None:
+            return None, "MISSING_FX"
+        total_native = sum((s.cost_basis_native for s in snaps), Decimal("0"))
+        return (total_native * resolved.rate_used).quantize(_TOLERANCE_QUANT), None
 
     async def _get_cash_balance_value(
         self,
@@ -288,23 +378,48 @@ class ReconciliationService:
         portfolio_id: UUID,
         account_id: UUID | None,
         currency: str | None,
+        as_of_date: date,
         cash_basis: str,
-    ) -> Decimal:
+    ) -> Decimal | None:
         if not currency:
-            return _ZERO_12
-        stmt = select(CashBalance).where(
-            CashBalance.user_id == user_id,
-            CashBalance.portfolio_id == portfolio_id,
-            CashBalance.currency == currency,
+            return None
+        rev = aliased(Transaction)
+        stmt = (
+            select(
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (TransactionEntry.direction == "DEBIT", TransactionEntry.amount),
+                            else_=-TransactionEntry.amount,
+                        )
+                    ),
+                    Decimal("0"),
+                )
+            )
+            .join(Transaction, TransactionEntry.transaction_id == Transaction.id)
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.portfolio_id == portfolio_id,
+                Transaction.status == "posted",
+                Transaction.is_reversal.is_(False),
+                Transaction.trade_date <= as_of_date,
+                TransactionEntry.entry_account_type == "CASH",
+                TransactionEntry.currency == currency.upper(),
+                ~exists().where(rev.reverses_txn_id == Transaction.id),
+            )
         )
         if account_id is not None:
-            stmt = stmt.where(CashBalance.account_id == account_id)
-        rows = list((await self._db.execute(stmt)).scalars().all())
+            stmt = stmt.where(Transaction.account_id == account_id)
         if cash_basis == "settled":
-            total = sum((r.settled_balance for r in rows), Decimal("0"))
-        else:
-            total = sum((r.trade_date_balance for r in rows), Decimal("0"))
-        return total.quantize(_TOLERANCE_QUANT)
+            stmt = stmt.where(
+                Transaction.settlement_status != "UNCONFIRMED",
+                or_(
+                    Transaction.settlement_date.is_(None),
+                    Transaction.settlement_date <= as_of_date,
+                ),
+            )
+        bal = (await self._db.execute(stmt)).scalar_one()
+        return Decimal(bal).quantize(_TOLERANCE_QUANT)
 
     async def run_reconciliation(
         self,
@@ -323,6 +438,7 @@ class ReconciliationService:
         await self._port_repo.acquire_portfolio_lock(portfolio_id=portfolio.id)
         run_id = uuid4()
         outputs: list[ReconciliationOutput] = []
+        methodology_notes: list[str] = []
 
         for item in items:
             if item.account_id is not None:
@@ -361,30 +477,87 @@ class ReconciliationService:
                 if item.external_value is not None
                 else None
             )
+            fx_status: str | None = None
+            methodology_diff: str | None = None
 
-            if item.reconciliation_scope in {"HOLDING_QTY", "COST_BASIS"}:
-                ledger_val = await self._get_as_of_position_value(
+            if item.reconciliation_scope == "HOLDING_QTY":
+                ledger_val: Decimal | None = await self._get_as_of_holding_qty(
                     user_id=user_id,
                     portfolio_id=portfolio.id,
                     account_id=item.account_id,
                     instrument_id=item.instrument_id,
                     as_of_date=as_of_date,
-                    scope=item.reconciliation_scope,
                 )
+            elif item.reconciliation_scope == "COST_BASIS":
+                ledger_val, fx_status = await self._get_as_of_cost_basis(
+                    user_id=user_id,
+                    portfolio=portfolio,
+                    account_id=item.account_id,
+                    instrument_id=item.instrument_id,
+                    as_of_date=as_of_date,
+                    target_currency=item.unit_or_currency,
+                )
+                if item.external_cost_basis_method is not None:
+                    ledger_method = (
+                        "WAC"
+                        if portfolio.cost_basis_method == "weighted_average"
+                        else portfolio.cost_basis_method.upper()
+                    )
+                    if item.external_cost_basis_method != ledger_method:
+                        methodology_diff = (
+                            f"{item.external_cost_basis_method}_VS_{ledger_method}"
+                        )
+                        methodology_notes.append(methodology_diff)
             elif item.reconciliation_scope == "CASH_BALANCE":
                 ledger_val = await self._get_cash_balance_value(
                     user_id=user_id,
                     portfolio_id=portfolio.id,
                     account_id=item.account_id,
                     currency=item.unit_or_currency,
+                    as_of_date=as_of_date,
                     cash_basis=item.cash_basis,
                 )
             elif item.reconciliation_scope == "MISSING_IN_LEDGER":
                 ledger_val = _ZERO_12
+            elif item.reconciliation_scope == "MISSING_IN_EXTERNAL":
+                if item.instrument_id is not None:
+                    ledger_val = await self._get_as_of_holding_qty(
+                        user_id=user_id,
+                        portfolio_id=portfolio.id,
+                        account_id=item.account_id,
+                        instrument_id=item.instrument_id,
+                        as_of_date=as_of_date,
+                    )
+                elif item.unit_or_currency and len(item.unit_or_currency.strip()) == 3:
+                    ledger_val = await self._get_cash_balance_value(
+                        user_id=user_id,
+                        portfolio_id=portfolio.id,
+                        account_id=item.account_id,
+                        currency=item.unit_or_currency,
+                        as_of_date=as_of_date,
+                        cash_basis=item.cash_basis,
+                    )
+                else:
+                    ledger_val = None
+                if ext_val is None and ledger_val is not None:
+                    ext_val = _ZERO_12
+            elif item.reconciliation_scope == "FOLIO_MISMATCH":
+                ledger_val = (
+                    await self._get_as_of_holding_qty(
+                        user_id=user_id,
+                        portfolio_id=portfolio.id,
+                        account_id=item.account_id,
+                        instrument_id=item.instrument_id,
+                        as_of_date=as_of_date,
+                    )
+                    if item.instrument_id is not None
+                    else None
+                )
             else:
                 ledger_val = None
 
             tol = select_tolerance(
+                source_side=item.source_side,
                 reconciliation_scope=item.reconciliation_scope,
                 asset_group=asset_group,
                 unit_or_currency=item.unit_or_currency,
@@ -431,7 +604,13 @@ class ReconciliationService:
                 )
                 saved = await self._repo.add_reconciliation_record(rec)
 
-            outputs.append(_to_output(saved))
+            outputs.append(
+                _to_output(
+                    saved,
+                    methodology_difference=methodology_diff,
+                    fx_status=fx_status,
+                )
+            )
 
         await append_audit_event(
             self._db,
@@ -444,6 +623,7 @@ class ReconciliationService:
                 "portfolio_id": str(portfolio.id),
                 "record_count": len(outputs),
                 "tolerance_policy_version": tolerance_policy_version,
+                "methodology_differences": methodology_notes,
             },
         )
         await self._db.flush()

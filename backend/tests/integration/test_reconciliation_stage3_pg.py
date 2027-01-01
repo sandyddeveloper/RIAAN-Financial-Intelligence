@@ -367,6 +367,141 @@ async def test_stage3_selective_commit_rollback_and_3way_reconciliation_pg(
             assert run2[0].status == "RESOLVED_BY_ADJUSTMENT"
             await s.commit()
 
+        # 5. Stage 3 Rev 1: Historical cash as_of_date, MISSING_IN_EXTERNAL, FOLIO_MISMATCH,
+        # COST_BASIS native/missing-FX + FIFO_VS_WAC, and commit-time fuzzy duplicate recheck.
+        async with factory() as s:
+            recon = ReconciliationService(s)
+            rev1_runs = await recon.run_reconciliation(
+                user_id=user_id,
+                portfolio_id=portfolio_id,
+                items=[
+                    # Historical cash on 2026-12-05 (only 50000 deposit existed; excludes 12-10 buy & 12-31 adj)
+                    ExternalReconciliationInput(
+                        reconciliation_scope="CASH_BALANCE",
+                        source_side="broker_statement",
+                        statement_date=date(2026, 12, 5),
+                        external_value=Decimal("50000.00"),
+                        account_id=account_id,
+                        unit_or_currency="INR",
+                    ),
+                    ExternalReconciliationInput(
+                        reconciliation_scope="MISSING_IN_EXTERNAL",
+                        source_side="broker_statement",
+                        statement_date=date(2026, 12, 31),
+                        external_value=None,
+                        account_id=account_id,
+                        instrument_id=inst_id,
+                        unit_or_currency="SHARES",
+                    ),
+                    ExternalReconciliationInput(
+                        reconciliation_scope="FOLIO_MISMATCH",
+                        source_side="cas_cams",
+                        statement_date=date(2026, 12, 31),
+                        external_value=Decimal("5"),
+                        account_id=account_id,
+                        instrument_id=inst_id,
+                        external_position_key="FOLIO-WRONG-99",
+                        unit_or_currency="SHARES",
+                    ),
+                    ExternalReconciliationInput(
+                        reconciliation_scope="COST_BASIS",
+                        source_side="broker_statement",
+                        statement_date=date(2026, 12, 31),
+                        external_value=Decimal("10000.00"),
+                        account_id=account_id,
+                        instrument_id=inst_id,
+                        unit_or_currency="INR",
+                        external_cost_basis_method="FIFO",
+                    ),
+                    ExternalReconciliationInput(
+                        reconciliation_scope="COST_BASIS",
+                        source_side="broker_statement",
+                        statement_date=date(2026, 12, 31),
+                        external_value=Decimal("120.00"),
+                        account_id=account_id,
+                        instrument_id=inst_id,
+                        unit_or_currency="USD",
+                    ),
+                ],
+            )
+            assert rev1_runs[0].status == "MATCHED"
+            assert rev1_runs[0].ledger_value == Decimal("50000.000000000000")
+            assert rev1_runs[1].status == "DISCREPANCY_OPEN"
+            assert rev1_runs[1].ledger_value == Decimal("5.000000000000")
+            assert rev1_runs[1].external_value == Decimal("0.000000000000")
+            assert rev1_runs[2].status == "DISCREPANCY_OPEN"
+            assert rev1_runs[2].ledger_value == Decimal("5.000000000000")
+            assert rev1_runs[3].status == "MATCHED"
+            assert rev1_runs[3].methodology_difference == "FIFO_VS_WAC"
+            assert rev1_runs[4].status == "DISCREPANCY_OPEN"
+            assert rev1_runs[4].ledger_value is None
+            assert rev1_runs[4].fx_status == "MISSING_FX"
+            await s.commit()
+
+        # Commit-time fuzzy duplicate revalidation: two near-duplicate imports staged before either commits.
+        csv_a = (
+            "date,type,isin,quantity,price,order_id\n"
+            f"2026-12-28,Buy,{isin},1,2000.00,FUZZY-A\n"
+        ).encode("utf-8")
+        csv_b = (
+            "date,type,isin,quantity,price,currency,order_id\n"
+            f"2026-12-29,Buy,{isin},1,2000.00,INR,FUZZY-B\n"
+        ).encode("utf-8")
+        async with factory() as s:
+            ing = ImportFoundationService(s, cipher=cipher, vault=vault)
+            st_a = await ing.stage_raw_upload(
+                user_id=user_id,
+                portfolio_id=portfolio_id,
+                account_id=account_id,
+                source_type="groww_csv",
+                original_filename="fuzzy_a.csv",
+                mime_type="text/csv",
+                statement_from=None,
+                statement_to=None,
+                raw_bytes=csv_a,
+            )
+            await ing.parse_and_normalize_import(
+                user_id=user_id, portfolio_id=portfolio_id, import_id=st_a.id
+            )
+            st_b = await ing.stage_raw_upload(
+                user_id=user_id,
+                portfolio_id=portfolio_id,
+                account_id=account_id,
+                source_type="generic_csv",
+                original_filename="fuzzy_b.csv",
+                mime_type="text/csv",
+                statement_from=None,
+                statement_to=None,
+                raw_bytes=csv_b,
+            )
+            await ing.parse_and_normalize_import(
+                user_id=user_id, portfolio_id=portfolio_id, import_id=st_b.id
+            )
+            await s.commit()
+
+        async with factory() as s:
+            c_a = await ImportCommitService(s).commit_import_batch(
+                user_id=user_id, portfolio_id=portfolio_id, import_id=st_a.id
+            )
+            assert c_a.status == "COMMITTED"
+            assert c_a.committed_rows == 1
+            await s.commit()
+
+        async with factory() as s:
+            c_b = await ImportCommitService(s).commit_import_batch(
+                user_id=user_id, portfolio_id=portfolio_id, import_id=st_b.id
+            )
+            assert c_b.status == "VALIDATED"
+            assert c_b.committed_rows == 0
+            assert c_b.duplicate_rows == 1
+            rec_b = (
+                await s.execute(
+                    select(ImportRecord).where(ImportRecord.import_id == st_b.id)
+                )
+            ).scalar_one()
+            assert rec_b.status == "DUPLICATE_SUSPECTED"
+            await s.commit()
+
         async with factory() as s:
             event_types = {
                 e.event_type

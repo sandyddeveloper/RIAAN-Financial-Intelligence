@@ -68,6 +68,7 @@ def test_reconciliation_run_key_deterministic_and_sensitive() -> None:
 
 def test_source_asset_and_scope_tolerances_and_classification() -> None:
     eq_tol = select_tolerance(
+        source_side="broker_statement",
         reconciliation_scope="HOLDING_QTY",
         asset_group="equity",
         unit_or_currency="INR",
@@ -75,15 +76,35 @@ def test_source_asset_and_scope_tolerances_and_classification() -> None:
     )
     assert eq_tol == Decimal("0")
 
-    mf_tol = select_tolerance(
+    mf_tol_cas = select_tolerance(
+        source_side="cas_cams",
         reconciliation_scope="HOLDING_QTY",
         asset_group="mutual_fund",
         unit_or_currency="INR",
         external_value=Decimal("100.000"),
     )
-    assert mf_tol == Decimal("0.001000000000")
+    assert mf_tol_cas == Decimal("0.001000000000")
+
+    mf_tol_broker = select_tolerance(
+        source_side="broker_statement",
+        reconciliation_scope="HOLDING_QTY",
+        asset_group="mutual_fund",
+        unit_or_currency="INR",
+        external_value=Decimal("100.000"),
+    )
+    assert mf_tol_broker == Decimal("0.000500000000")
+
+    manual_tol = select_tolerance(
+        source_side="manual_check",
+        reconciliation_scope="CASH_BALANCE",
+        asset_group="cash",
+        unit_or_currency="INR",
+        external_value=Decimal("5000"),
+    )
+    assert manual_tol == Decimal("0")
 
     crypto_tol = select_tolerance(
+        source_side="broker_statement",
         reconciliation_scope="HOLDING_QTY",
         asset_group="crypto",
         unit_or_currency="USD",
@@ -92,6 +113,7 @@ def test_source_asset_and_scope_tolerances_and_classification() -> None:
     assert crypto_tol == Decimal("0.000000010000")
 
     cash_tol = select_tolerance(
+        source_side="broker_statement",
         reconciliation_scope="CASH_BALANCE",
         asset_group="cash",
         unit_or_currency="INR",
@@ -100,6 +122,7 @@ def test_source_asset_and_scope_tolerances_and_classification() -> None:
     assert cash_tol == Decimal("0.010000000000")
 
     cb_tol_inr = select_tolerance(
+        source_side="cas_cams",
         reconciliation_scope="COST_BASIS",
         asset_group="equity",
         unit_or_currency="INR",
@@ -107,13 +130,23 @@ def test_source_asset_and_scope_tolerances_and_classification() -> None:
     )
     assert cb_tol_inr == Decimal("1.000000000000")
 
-    cb_tol_large = select_tolerance(
+    cb_tol_cas_large = select_tolerance(
+        source_side="cas_cams",
         reconciliation_scope="COST_BASIS",
         asset_group="equity",
         unit_or_currency="INR",
         external_value=Decimal("50000"),
     )
-    assert cb_tol_large == Decimal("50.000000000000")
+    assert cb_tol_cas_large == Decimal("50.000000000000")
+
+    cb_tol_broker_large = select_tolerance(
+        source_side="broker_statement",
+        reconciliation_scope="COST_BASIS",
+        asset_group="equity",
+        unit_or_currency="INR",
+        external_value=Decimal("50000"),
+    )
+    assert cb_tol_broker_large == Decimal("25.000000000000")
 
     assert classify_reconciliation_status(
         reconciliation_scope="HOLDING_QTY",
@@ -138,6 +171,7 @@ def test_source_asset_and_scope_tolerances_and_classification() -> None:
 
     with pytest.raises(InvalidFinancialValueError):
         select_tolerance(
+            source_side="broker_statement",
             reconciliation_scope="HOLDING_QTY",
             asset_group="equity",
             unit_or_currency="INR",
