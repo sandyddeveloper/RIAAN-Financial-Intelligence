@@ -21,6 +21,11 @@ from app.db.models.accounting.ledger import (
     TransactionEntry,
     TransactionFee,
 )
+from app.db.models.accounting.market_data_providers import (
+    MarketDataProbeReservation,
+    MarketDataProviderCredential,
+    MarketDataSyncRun,
+)
 from app.db.models.accounting.tax_lots import (
     TaxLot,
     TaxLotDisposal,
@@ -48,6 +53,9 @@ __all__ = [
     "FinancialInstrument",
     "ImportRecord",
     "InstrumentIdentifier",
+    "MarketDataProbeReservation",
+    "MarketDataProviderCredential",
+    "MarketDataSyncRun",
     "Portfolio",
     "PortfolioValuation",
     "PositionSnapshot",

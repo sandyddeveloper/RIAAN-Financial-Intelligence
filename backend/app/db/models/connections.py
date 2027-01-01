@@ -16,6 +16,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -72,6 +73,9 @@ class DataProvider(Base, UtcTimestampMixin):
             name="valid_circuit_state",
         ),
         CheckConstraint("rate_limit_rpm >= 0", name="non_negative_rpm"),
+        CheckConstraint("consecutive_failures >= 0", name="non_negative_failures"),
+        CheckConstraint("max_half_open_probes >= 1", name="positive_max_half_open_probes"),
+        CheckConstraint("rate_window_count >= 0", name="non_negative_rate_window_count"),
     )
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
@@ -86,4 +90,20 @@ class DataProvider(Base, UtcTimestampMixin):
     circuit_state: Mapped[str] = mapped_column(String(16), nullable=False, default="closed")
     cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_failure_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    max_half_open_probes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    rate_window_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    rate_window_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    capabilities_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -71,6 +71,12 @@ TAX_LOT_TABLES = {
     "tax_lot_evidence",
 }
 
+MARKET_DATA_PROVIDER_TABLES = {
+    "market_data_provider_credentials",
+    "market_data_probe_reservations",
+    "market_data_sync_runs",
+}
+
 
 async def test_alembic_upgrade_downgrade_cycle(db_engine: AsyncEngine) -> None:
     _run_alembic("downgrade", "base")
@@ -104,7 +110,13 @@ async def test_alembic_upgrade_downgrade_cycle(db_engine: AsyncEngine) -> None:
                 )
             ).scalars().all()
         )
-        assert tables_head == FOUNDATION_TABLES | CORE_ACCOUNTING_TABLES | TAX_LOT_TABLES
+        assert (
+            tables_head
+            == FOUNDATION_TABLES
+            | CORE_ACCOUNTING_TABLES
+            | TAX_LOT_TABLES
+            | MARKET_DATA_PROVIDER_TABLES
+        )
         provider_count = (await conn.execute(text("SELECT count(*) FROM data_providers"))).scalar_one()
         assert provider_count == 12
         cat_count = (await conn.execute(text("SELECT count(*) FROM asset_categories"))).scalar_one()

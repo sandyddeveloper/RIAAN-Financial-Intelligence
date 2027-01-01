@@ -107,8 +107,19 @@ def test_schema_contains_approved_foundation_and_core_accounting_tables() -> Non
         "tax_lot_disposals",
         "tax_lot_evidence",
     }
+    expected_market_data_provider_tables = {
+        "market_data_provider_credentials",
+        "market_data_probe_reservations",
+        "market_data_sync_runs",
+    }
     actual = set(Base.metadata.tables.keys())
-    assert actual == expected_foundation | expected_core_accounting | expected_tax_lot_tables
+    assert (
+        actual
+        == expected_foundation
+        | expected_core_accounting
+        | expected_tax_lot_tables
+        | expected_market_data_provider_tables
+    )
     # Forbidden trading/order tables MUST NOT exist.
     disallowed = {
         "orders",
