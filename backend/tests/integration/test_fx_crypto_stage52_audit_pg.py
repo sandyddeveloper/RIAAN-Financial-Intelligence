@@ -903,9 +903,14 @@ async def test_a52_fx_crypto_valuation_cutoffs_staleness_isolation_and_immutabil
             captured_logs.append(self.format(record))
 
     handler = _ListHandler()
+    handler.setLevel(logging.INFO)
     handler.setFormatter(RedactingJsonFormatter())
-    root_logger = logging.getLogger()
-    root_logger.addHandler(handler)
+    httpx_logger = logging.getLogger("httpx")
+    riaan_logger = logging.getLogger("riaan")
+    prev_httpx_level = httpx_logger.level
+    httpx_logger.setLevel(logging.INFO)
+    httpx_logger.addHandler(handler)
+    riaan_logger.addHandler(handler)
     try:
         with pytest.raises(ProviderAuthError) as exc_fred_401:
             await sync_svc.sync_fx_rates(
@@ -923,16 +928,28 @@ async def test_a52_fx_crypto_valuation_cutoffs_staleness_isolation_and_immutabil
                 to_date=date(2025, 7, 3),
             )
     finally:
-        root_logger.removeHandler(handler)
+        httpx_logger.removeHandler(handler)
+        riaan_logger.removeHandler(handler)
+        httpx_logger.setLevel(prev_httpx_level)
 
     assert fred_secret not in str(exc_fred_401.value)
+    assert len(captured_logs) >= 1
+    assert any("DEXINUS" in line and "[REDACTED]" in line for line in captured_logs)
     assert all(fred_secret not in line for line in captured_logs)
     async with factory() as s:
         assert await _protected_snapshot(s, port_a) == after_val_snap
         assert await _market_data_snapshot(s) == md_before_failures
+        fred_run_id = getattr(exc_fred_401.value, "sync_run_id")
+        fred_run = await s.get(MarketDataSyncRun, fred_run_id)
+        assert fred_run is not None
+        assert fred_run.status == "FAILED"
+        assert fred_run.error_summary is not None
+        assert fred_secret not in fred_run.error_summary
+        assert fred_secret not in repr(fred_run.sanitized_params_json)
         audit_rows = list(
             (await s.execute(select(AuditEvent).where(AuditEvent.actor_id == uid_a))).scalars().all()
         )
+        assert len(audit_rows) >= 1
         assert all(fred_secret not in repr(a.action_metadata) for a in audit_rows)
 
     # 8e. Crypto TLS failure fatal even with fail_fast=False
