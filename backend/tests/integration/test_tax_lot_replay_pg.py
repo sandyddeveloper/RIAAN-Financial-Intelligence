@@ -875,7 +875,7 @@ async def test_a12_rev2_transfer_buffer_edge_cases_pg(
                 idemp="r2-buy-1",
             )
         )
-        await poster.post_transaction(
+        b2_res = await poster.post_transaction(
             _buy_cmd(
                 uid,
                 pid,
@@ -1214,7 +1214,15 @@ async def test_a12_rev2_transfer_buffer_edge_cases_pg(
             )
         )
         res_ext = await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
-            user_id=uid, portfolio_id=pid
+            user_id=uid,
+            portfolio_id=pid,
+            sec_112a_evidence_by_txn={
+                b2_res.transaction_id: Sec112AEvidence(
+                    eligible=True,
+                    fmv_2018_01_31_base=Decimal("195.50"),
+                    provenance_note="Verified transfer-out evidence record",
+                )
+            },
         )
         assert res_ext.disposal_count == 0
         run_ext = await s.get(TaxLotRebuildRun, res_ext.rebuild_run_id)
@@ -1224,3 +1232,18 @@ async def test_a12_rev2_transfer_buffer_edge_cases_pg(
         assert ext_hist[0]["qty"] == "1.000000000000"
         assert ext_hist[0]["acquired_date"] == "2023-06-10"
         assert ext_hist[0]["unit_cost_base"] == "200.0000000000"
+        assert ext_hist[0]["lot_origin"] == "BUY"
+        assert ext_hist[0]["opening_txn_id"] == str(b2_res.transaction_id)
+        assert Decimal(ext_hist[0]["fmv_2018_01_31_base"]) == Decimal("195.50")
+        assert ext_hist[0]["sec_112a_eligible"] is True
+        assert ext_hist[0]["sec_112a_provenance"] == "Verified transfer-out evidence record"
+
+        audit_ext = (
+            await s.execute(
+                select(AuditEvent).where(
+                    AuditEvent.event_type == "tax_lots_rebuilt",
+                    AuditEvent.resource_id == str(res_ext.rebuild_run_id),
+                )
+            )
+        ).scalar_one()
+        assert audit_ext.action_metadata["external_transfers_out"] == ext_hist

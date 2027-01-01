@@ -395,6 +395,12 @@ class TaxLotReplayService:
                                     "tax_lot_id": str(lot.id),
                                     "account_id": str(acct.id),
                                     "instrument_id": str(entry.instrument_id),
+                                    "lot_origin": lot.lot_origin,
+                                    "opening_txn_id": (
+                                        str(lot.opening_txn_id)
+                                        if lot.opening_txn_id is not None
+                                        else None
+                                    ),
                                     "qty": str(take),
                                     "acquired_date": lot.acquired_date.isoformat(),
                                     "holding_period_start_date": (
@@ -402,7 +408,13 @@ class TaxLotReplayService:
                                     ),
                                     "unit_cost_native": str(lot.unit_cost_native),
                                     "unit_cost_base": str(lot.unit_cost_base),
+                                    "fmv_2018_01_31_base": (
+                                        str(lot.fmv_2018_01_31_base)
+                                        if lot.fmv_2018_01_31_base is not None
+                                        else None
+                                    ),
                                     "sec_112a_eligible": lot.sec_112a_eligible,
+                                    "sec_112a_provenance": lot.sec_112a_provenance,
                                 }
                             )
                         else:
