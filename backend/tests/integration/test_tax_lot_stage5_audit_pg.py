@@ -34,6 +34,7 @@ from app.db.models.accounting import (
     FinancialInstrument,
     Portfolio,
     PositionSnapshot,
+    TaxLot,
     TaxLotRebuildRun,
 )
 from app.db.models.user import AuthSession, User
@@ -748,3 +749,147 @@ async def test_a15_concurrency_atomicity_and_security_matrix_pg(
             assert (await client.get(base_p1, headers=o2_hdr)).status_code == 404
             assert (await client.post(f"{base_p1}/rebuild", headers=o2_hdr, json={})).status_code == 404
             assert (await client.get(base_p1)).status_code == 401
+
+
+async def test_a15_failed_rebuild_atomicity_preserves_prior_projection_pg(
+    db_engine: AsyncEngine,
+) -> None:
+    """Audit failed-rebuild atomicity: mid-replay failure leaves no partial lots and preserves prior projection."""
+    ctx = await _seed_a15_audit_context(db_engine)
+    o1_hdr = ctx["o1_hdr"]
+    o1_id = ctx["o1_id"]
+    p1_id = ctx["p1_id"]
+    a_f1_id = ctx["a_f1_id"]
+    eq_parent_id = ctx["eq_parent_id"]
+    assert isinstance(o1_hdr, dict)
+    assert isinstance(o1_id, UUID)
+    assert isinstance(p1_id, UUID)
+    assert isinstance(a_f1_id, UUID)
+    assert isinstance(eq_parent_id, UUID)
+
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as s:
+        poster = PostingService(s)
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=o1_id,
+                portfolio_id=p1_id,
+                account_id=a_f1_id,
+                txn_type=TxnType.DEPOSIT,
+                trade_date=date(2024, 1, 1),
+                settlement_date=date(2024, 1, 1),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2024, 1, 1, 9, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("10000"),
+                net_amount=Decimal("10000"),
+                is_external_cash_flow=True,
+                source_type=SourceType.MANUAL,
+                idempotency_key="a15-fail-dep",
+                legs=(
+                    JournalLegInput("CASH", "DEBIT", Decimal("10000"), "INR"),
+                    JournalLegInput("EXTERNAL_CAPITAL", "CREDIT", Decimal("10000"), "INR"),
+                ),
+            )
+        )
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=o1_id,
+                portfolio_id=p1_id,
+                account_id=a_f1_id,
+                txn_type=TxnType.BUY,
+                trade_date=date(2024, 2, 1),
+                settlement_date=date(2024, 2, 1),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2024, 2, 1, 10, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("1000"),
+                net_amount=Decimal("1000"),
+                source_type=SourceType.MANUAL,
+                idempotency_key="a15-fail-buy",
+                legs=(
+                    JournalLegInput(
+                        "ASSET_POSITION",
+                        "DEBIT",
+                        Decimal("1000"),
+                        "INR",
+                        instrument_id=eq_parent_id,
+                        quantity=Decimal("10"),
+                        unit_price=Decimal("100"),
+                    ),
+                    JournalLegInput("CASH", "CREDIT", Decimal("1000"), "INR"),
+                ),
+            )
+        )
+        await s.commit()
+
+    app = create_app(settings=make_test_settings())
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            base = f"{_PREFIX}/portfolios/{p1_id}/tax-lots"
+
+            # 1. Baseline successful rebuild
+            r_ok = await client.post(f"{base}/rebuild", headers=o1_hdr, json={})
+            assert r_ok.status_code == 200
+            baseline_run_id = r_ok.json()["data"]["rebuild_run_id"]
+
+            # 2. Post an uncorrelated internal TRANSFER_OUT that fails mid-replay after processing the BUY lot
+            async with factory() as s:
+                await PostingService(s).post_transaction(
+                    PostTransactionCommand(
+                        user_id=o1_id,
+                        portfolio_id=p1_id,
+                        account_id=a_f1_id,
+                        txn_type=TxnType.TRANSFER_OUT,
+                        trade_date=date(2024, 3, 1),
+                        settlement_date=date(2024, 3, 1),
+                        settlement_status=SettlementStatus.CONFIRMED,
+                        effective_at=datetime(2024, 3, 1, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("500"),
+                        net_amount=Decimal("500"),
+                        source_type=SourceType.MANUAL,
+                        idempotency_key="a15-fail-tout",
+                        correlation_id=None,
+                        legs=(
+                            JournalLegInput(
+                                "ASSET_POSITION",
+                                "CREDIT",
+                                Decimal("500"),
+                                "INR",
+                                instrument_id=eq_parent_id,
+                                quantity=Decimal("5"),
+                                unit_price=Decimal("100"),
+                            ),
+                            JournalLegInput("COST_BASIS_CLEARING", "DEBIT", Decimal("500"), "INR"),
+                        ),
+                    )
+                )
+                await s.commit()
+
+            # 3. Rebuild fails with 422 and rolls back cleanly
+            r_fail = await client.post(f"{base}/rebuild", headers=o1_hdr, json={})
+            assert r_fail.status_code == 422
+
+            # 4. Prior completed projection remains intact and no partial lots were persisted
+            r_lots = await client.get(base, headers=o1_hdr)
+            assert r_lots.status_code == 200
+            lots = r_lots.json()["data"]
+            assert len(lots) == 1
+            assert lots[0]["rebuild_run_id"] == baseline_run_id
+            assert Decimal(lots[0]["remaining_qty"]) == Decimal("10")
+
+            r_sum = await client.get(f"{base}/summary", headers=o1_hdr)
+            assert r_sum.status_code == 200
+            assert r_sum.json()["data"]["rebuild_run_id"] == baseline_run_id
+            assert r_sum.json()["data"]["open_lot_count"] == 1
+
+    async with factory() as s:
+        db_lots = list(
+            (await s.execute(select(TaxLot).where(TaxLot.portfolio_id == p1_id)))
+            .scalars()
+            .all()
+        )
+        assert len(db_lots) == 1
+        assert str(db_lots[0].rebuild_run_id) == baseline_run_id
+
