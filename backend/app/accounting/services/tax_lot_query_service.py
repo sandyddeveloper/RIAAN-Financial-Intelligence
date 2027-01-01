@@ -10,6 +10,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.accounting.errors import InvalidFinancialValueError
 from app.accounting.repositories.containers import PortfolioRepository
 from app.accounting.repositories.tax_lots import TaxLotReadRepository
 from app.accounting.schemas.tax_lots import (
@@ -24,6 +25,11 @@ from app.db.models.accounting import TaxLot, TaxLotDisposal, TaxLotRebuildRun
 
 _FIAT_QUANT = Decimal("0.000001")
 _ZERO_FIAT = Decimal("0.000000")
+
+
+def _validate_date_range(*, from_date: date | None, to_date: date | None) -> None:
+    if from_date is not None and to_date is not None and from_date > to_date:
+        raise InvalidFinancialValueError("from_date must not be after to_date.")
 
 
 def _parse_notes(notes: str | None) -> dict[str, Any]:
@@ -181,6 +187,7 @@ class TaxLotQueryService:
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[TaxLotDisposalOutput], int]:
+        _validate_date_range(from_date=from_date, to_date=to_date)
         await self._require_portfolio(user_id=user_id, portfolio_id=portfolio_id)
         run = await self._resolve_run(
             user_id=user_id, portfolio_id=portfolio_id, rebuild_run_id=rebuild_run_id
@@ -209,6 +216,7 @@ class TaxLotQueryService:
         to_date: date | None = None,
         rebuild_run_id: UUID | None = None,
     ) -> TaxLotSummaryOutput:
+        _validate_date_range(from_date=from_date, to_date=to_date)
         await self._require_portfolio(user_id=user_id, portfolio_id=portfolio_id)
         run = await self._resolve_run(
             user_id=user_id, portfolio_id=portfolio_id, rebuild_run_id=rebuild_run_id

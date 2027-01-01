@@ -360,3 +360,17 @@ async def test_a14_tax_lots_rebuild_read_models_and_security_pg(
             assert (
                 await client.get(f"{base}/summary?rebuild_run_id={uuid4()}", headers=o1_hdr)
             ).status_code == 404
+
+            # 9. Invalid date range (from_date > to_date) returns 422 on both /disposals and /summary
+            assert (
+                await client.get(
+                    f"{base}/disposals?from_date=2025-12-31&to_date=2025-01-01",
+                    headers=o1_hdr,
+                )
+            ).status_code == 422
+            assert (
+                await client.get(
+                    f"{base}/summary?from_date=2025-12-31&to_date=2025-01-01",
+                    headers=o1_hdr,
+                )
+            ).status_code == 422

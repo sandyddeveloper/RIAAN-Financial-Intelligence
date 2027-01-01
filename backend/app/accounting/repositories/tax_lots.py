@@ -24,6 +24,7 @@ class TaxLotReadRepository:
             TaxLotRebuildRun.id == rebuild_run_id,
             TaxLotRebuildRun.user_id == user_id,
             TaxLotRebuildRun.portfolio_id == portfolio_id,
+            TaxLotRebuildRun.status == "COMPLETED",
         )
         return (await self._db.execute(stmt)).scalar_one_or_none()
 
