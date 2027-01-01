@@ -143,6 +143,53 @@ _INR_DEFAULT_SOURCES = frozenset(
 _NUMERIC_CLEAN_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 
 
+_ISIN_STRICT_RE = re.compile(r"^IN[A-Z0-9]{10}$")
+_CAS_SOURCES_SET = frozenset({"cas_cams", "cas_kfintech", "cas_nsdl_cdsl"})
+
+
+@dataclass(frozen=True)
+class NormalizedHoldingSnapshot:
+    """Dedicated PII-safe schema for CAS ``holding_snapshot`` import records."""
+
+    row_number: int
+    cas_source: str
+    statement_date: date
+    folio_number: str | None
+    depository_account_ref: str | None
+    external_position_key: str
+    scheme_or_security_name: str
+    isin: str | None
+    amfi_code: str | None
+    closing_units: Decimal
+    cost_basis: Decimal | None
+    market_value: Decimal | None
+    nav_or_price: Decimal | None
+    currency: str
+    instrument_id: UUID | None = None
+
+    def to_dict(self, *, instrument_id: UUID | None = None) -> dict[str, Any]:
+        eff_inst = instrument_id if instrument_id is not None else self.instrument_id
+        out: dict[str, Any] = {
+            "row_number": self.row_number,
+            "record_kind": "holding_snapshot",
+            "cas_source": self.cas_source,
+            "statement_date": self.statement_date.isoformat(),
+            "folio_number": self.folio_number,
+            "depository_account_ref": self.depository_account_ref,
+            "external_position_key": self.external_position_key,
+            "scheme_or_security_name": self.scheme_or_security_name,
+            "isin": self.isin,
+            "amfi_code": self.amfi_code,
+            "instrument_id": str(eff_inst) if eff_inst else None,
+            "closing_units": str(self.closing_units),
+            "cost_basis": str(self.cost_basis) if self.cost_basis is not None else None,
+            "market_value": str(self.market_value) if self.market_value is not None else None,
+            "nav_or_price": str(self.nav_or_price) if self.nav_or_price is not None else None,
+            "currency": self.currency,
+        }
+        return out
+
+
 @dataclass
 class NormalizedImportRow:
     """Normalized representation of a single ``ImportRecord`` row."""
@@ -166,6 +213,10 @@ class NormalizedImportRow:
     candidate_dedup_hash: str | None = None
     status: str = "VALID"
     suspected_match_txn_id: str | None = None
+    txn_subtype: str | None = None
+    source_description: str | None = None
+    statement_date: date | None = None
+    snapshot_payload: NormalizedHoldingSnapshot | None = None
 
     @property
     def is_valid(self) -> bool:
@@ -175,6 +226,8 @@ class NormalizedImportRow:
         self.validation_errors.append({"code": code, "message": message})
 
     def to_normalized_json(self) -> dict[str, Any]:
+        if self.record_kind == "holding_snapshot" and self.snapshot_payload is not None:
+            return self.snapshot_payload.to_dict(instrument_id=self.instrument_id)
         payload: dict[str, Any] = {
             "row_number": self.row_number,
             "record_kind": self.record_kind,
@@ -199,6 +252,10 @@ class NormalizedImportRow:
                 for id_type, id_val in self.instrument_hints
             ],
         }
+        if self.txn_subtype is not None:
+            payload["txn_subtype"] = self.txn_subtype
+        if self.source_description is not None:
+            payload["source_description"] = self.source_description
         if self.suspected_match_txn_id is not None:
             payload["suspected_match_txn_id"] = self.suspected_match_txn_id
         return payload
@@ -254,12 +311,160 @@ def _parse_date(raw: str | None) -> tuple[date | None, datetime | None]:
     raise InvalidFinancialValueError(f"Unrecognized date format {raw!r}.")
 
 
+def _normalize_cas_holding_snapshot(raw: ParsedRawRow) -> NormalizedImportRow:
+    """Normalize a CAS ``holding_snapshot`` row into ``NormalizedHoldingSnapshot``."""
+    fields = raw.raw_fields
+    errors: list[dict[str, str]] = []
+
+    stmt_date_raw = _lookup(fields, "statement_date")
+    stmt_date: date | None = None
+    if not stmt_date_raw:
+        errors.append(
+            {"code": "MISSING_STATEMENT_DATE", "message": "statement_date is required."}
+        )
+    else:
+        try:
+            stmt_date, _ = _parse_date(stmt_date_raw)
+        except InvalidFinancialValueError as exc:
+            errors.append({"code": "INVALID_STATEMENT_DATE", "message": str(exc)})
+
+    closing_units_raw = _lookup(fields, "closing_units", "units")
+    closing_units = _ZERO_QTY
+    if not closing_units_raw:
+        errors.append(
+            {"code": "MISSING_CLOSING_UNITS", "message": "closing_units is required."}
+        )
+    else:
+        try:
+            closing_units = quantize_qty(_parse_decimal(closing_units_raw))
+            if closing_units < 0:
+                errors.append(
+                    {
+                        "code": "NEGATIVE_CLOSING_UNITS",
+                        "message": "closing_units cannot be negative.",
+                    }
+                )
+        except InvalidFinancialValueError as exc:
+            errors.append({"code": "INVALID_CLOSING_UNITS", "message": str(exc)})
+
+    def _opt_fiat(key: str) -> Decimal | None:
+        val = _lookup(fields, key)
+        if val is None:
+            return None
+        try:
+            d = quantize_fiat(_parse_decimal(val))
+            if d < 0:
+                errors.append(
+                    {"code": f"NEGATIVE_{key.upper()}", "message": f"{key} cannot be negative."}
+                )
+            return d
+        except InvalidFinancialValueError as exc:
+            errors.append({"code": f"INVALID_{key.upper()}", "message": str(exc)})
+            return None
+
+    cost_basis = _opt_fiat("cost_basis")
+    market_value = _opt_fiat("market_value")
+    nav_raw = _lookup(fields, "nav_or_price")
+    nav_val: Decimal | None = None
+    if nav_raw is not None:
+        try:
+            nav_val = quantize_price(_parse_decimal(nav_raw))
+            if nav_val < 0:
+                errors.append(
+                    {"code": "NEGATIVE_NAV", "message": "nav_or_price cannot be negative."}
+                )
+        except InvalidFinancialValueError as exc:
+            errors.append({"code": "INVALID_NAV", "message": str(exc)})
+
+    currency = (_lookup(fields, "currency") or "INR").upper()
+    try:
+        currency = validate_iso_currency(currency)
+    except InvalidFinancialValueError as exc:
+        errors.append({"code": "INVALID_CURRENCY", "message": str(exc)})
+
+    isin = _lookup(fields, "isin")
+    if isin is not None:
+        isin = isin.upper()
+        if not _ISIN_STRICT_RE.match(isin):
+            errors.append({"code": "INVALID_ISIN", "message": f"Invalid ISIN {isin!r}."})
+            isin = None
+
+    amfi_code = _lookup(fields, "amfi_code", "amfi")
+    if amfi_code is not None and not amfi_code.isdigit():
+        errors.append(
+            {"code": "INVALID_AMFI_CODE", "message": f"Invalid AMFI code {amfi_code!r}."}
+        )
+        amfi_code = None
+
+    hints: list[tuple[str, str]] = []
+    if isin:
+        hints.append(("isin", isin))
+    if amfi_code:
+        hints.append(("amfi_code", amfi_code))
+    if not hints:
+        errors.append(
+            {
+                "code": "MISSING_INSTRUMENT_IDENTIFIER",
+                "message": "CAS holding snapshot requires a valid ISIN or AMFI code.",
+            }
+        )
+
+    ext_key = _lookup(fields, "external_position_key") or f"row:{raw.row_number}"
+    snap = (
+        NormalizedHoldingSnapshot(
+            row_number=raw.row_number,
+            cas_source=_lookup(fields, "cas_source") or raw.source_type,
+            statement_date=stmt_date or date(1970, 1, 1),
+            folio_number=_lookup(fields, "folio_number"),
+            depository_account_ref=_lookup(fields, "depository_account_ref"),
+            external_position_key=ext_key,
+            scheme_or_security_name=_lookup(fields, "scheme_or_security_name")
+            or "Unknown Scheme",
+            isin=isin,
+            amfi_code=amfi_code,
+            closing_units=closing_units,
+            cost_basis=cost_basis,
+            market_value=market_value,
+            nav_or_price=nav_val,
+            currency=currency,
+        )
+        if not errors
+        else None
+    )
+
+    row = NormalizedImportRow(
+        row_number=raw.row_number,
+        record_kind="holding_snapshot",
+        txn_type=None,
+        trade_date=None,
+        execution_timestamp_utc=None,
+        currency=currency,
+        quantity=closing_units,
+        unit_price=nav_val or _ZERO_PRICE,
+        gross_amount=market_value or _ZERO_FIAT,
+        fees_amount=_ZERO_FIAT,
+        taxes_amount=_ZERO_FIAT,
+        net_amount=market_value or _ZERO_FIAT,
+        external_ref_id=ext_key,
+        instrument_hints=hints,
+        instrument_id=None,
+        validation_errors=errors,
+        statement_date=stmt_date,
+        snapshot_payload=snap,
+    )
+    if not row.is_valid:
+        row.status = "INVALID"
+    return row
+
+
 def normalize_parsed_row(raw: ParsedRawRow) -> NormalizedImportRow:
     """Normalize a ``ParsedRawRow`` into a ``NormalizedImportRow`` with strict Decimal/date rules."""
     fields = raw.raw_fields
     errors: list[dict[str, str]] = []
 
     raw_kind = (_lookup(fields, "record_kind", "kind") or "").lower()
+    if raw_kind == "holding_snapshot" and raw.source_type in _CAS_SOURCES_SET:
+        return _normalize_cas_holding_snapshot(raw)
     raw_type = (
         _lookup(
             fields,
@@ -469,17 +674,22 @@ def normalize_parsed_row(raw: ParsedRawRow) -> NormalizedImportRow:
 
     # Instrument hints in priority order
     hints: list[tuple[str, str]] = []
-    for hint_type, aliases in (
-        ("isin", ("isin",)),
-        ("amfi_code", ("amfi_code", "amfi")),
-        ("groww_symbol", ("groww_symbol",)),
-        ("nse_symbol", ("nse_symbol",)),
-        ("bse_scrip", ("bse_scrip",)),
-        ("yahoo_ticker", ("yahoo_ticker",)),
-        ("rta_code", ("rta_code",)),
-        ("coingecko_id", ("coingecko_id",)),
-        ("canonical_symbol", ("symbol", "ticker", "stock_symbol", "scheme_name", "instrument")),
-    ):
+    hint_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (("isin", ("isin",)), ("amfi_code", ("amfi_code", "amfi")))
+        if raw.source_type in _CAS_SOURCES_SET
+        else (
+            ("isin", ("isin",)),
+            ("amfi_code", ("amfi_code", "amfi")),
+            ("groww_symbol", ("groww_symbol",)),
+            ("nse_symbol", ("nse_symbol",)),
+            ("bse_scrip", ("bse_scrip",)),
+            ("yahoo_ticker", ("yahoo_ticker",)),
+            ("rta_code", ("rta_code",)),
+            ("coingecko_id", ("coingecko_id",)),
+            ("canonical_symbol", ("symbol", "ticker", "stock_symbol", "scheme_name", "instrument")),
+        )
+    )
+    for hint_type, aliases in hint_specs:
         val = _lookup(fields, *aliases)
         if val:
             hints.append((hint_type, val))
@@ -504,6 +714,11 @@ def normalize_parsed_row(raw: ParsedRawRow) -> NormalizedImportRow:
         )
         ext_ref = None
 
+    txn_subtype = _lookup(fields, "txn_subtype")
+    source_description = _lookup(fields, "source_description")
+    if source_description is not None:
+        source_description = source_description[:200]
+
     row = NormalizedImportRow(
         row_number=raw.row_number,
         record_kind=record_kind,
@@ -521,6 +736,8 @@ def normalize_parsed_row(raw: ParsedRawRow) -> NormalizedImportRow:
         instrument_hints=hints,
         instrument_id=None,
         validation_errors=errors,
+        txn_subtype=txn_subtype,
+        source_description=source_description,
     )
     if not row.is_valid:
         row.status = "INVALID"

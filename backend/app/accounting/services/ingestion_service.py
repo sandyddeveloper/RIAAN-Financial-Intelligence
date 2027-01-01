@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.accounting.errors import InvalidFinancialValueError
+from app.accounting.errors import InvalidFinancialValueError, PdfPasswordError
 from app.accounting.repositories.containers import AccountRepository, PortfolioRepository
 from app.accounting.repositories.ingestion import IngestionRepository, ProviderRepository
 from app.accounting.schemas.ingestion import (
@@ -20,6 +20,7 @@ from app.accounting.schemas.ingestion import (
     ExternalImportStageOutput,
     ImportRecordOutput,
 )
+from app.accounting.services.cas_parser import parse_cas_pages
 from app.accounting.services.import_dedup import classify_batch_duplicates
 from app.accounting.services.import_guards import sanitize_filename, validate_import_payload
 from app.accounting.services.import_normalization import (
@@ -27,6 +28,7 @@ from app.accounting.services.import_normalization import (
     normalize_parsed_row,
 )
 from app.accounting.services.import_parsers import parse_import_bytes
+from app.accounting.services.pdf_worker import extract_pdf_pages_async
 from app.accounting.services.vault import EncryptedFileVault
 from app.core.audit import append_audit_event
 from app.core.crypto import SecretCipher, mask_reference
@@ -522,7 +524,12 @@ class ImportFoundationService:
         return self._vault.cleanup_orphans(user_id=user_id, referenced_rel_paths=referenced)
 
     async def parse_and_normalize_import(
-        self, *, user_id: UUID, portfolio_id: UUID, import_id: UUID
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        import_id: UUID,
+        pdf_password: str | None = None,
     ) -> ExternalImportStageOutput:
         """Decrypt a staged vault file in memory, parse, normalize, and classify duplicates."""
         portfolio = await self._port_repo.get_by_id(
@@ -547,31 +554,63 @@ class ImportFoundationService:
                 f"Import {imp.id} in status {imp.status!r} cannot be parsed."
             )
 
+        imp_id = imp.id
+        port_id = portfolio.id
+        is_cas = imp.source_type in {"cas_cams", "cas_kfintech", "cas_nsdl_cdsl"}
+        if pdf_password is not None and not is_cas:
+            raise InvalidFinancialValueError(
+                "X-PDF-Password header is only supported for CAS PDF imports."
+            )
+
+        parser_version_override: str | None = None
         try:
             raw_bytes = self._vault.read_decrypted(
                 encrypted_path_token=imp.vault_path_encrypted, cipher=self._cipher
             )
-            raw_rows = parse_import_bytes(source_type=imp.source_type, data=raw_bytes)
+            if is_cas:
+                pages = await extract_pdf_pages_async(
+                    data=raw_bytes, password=pdf_password
+                )
+                cas_result = parse_cas_pages(source_type=imp.source_type, pages=pages)
+                raw_rows = cas_result.rows
+                parser_version_override = cas_result.parser_version
+                if imp.statement_from is None and cas_result.statement_from is not None:
+                    imp.statement_from = cas_result.statement_from
+                if imp.statement_to is None and cas_result.statement_to is not None:
+                    imp.statement_to = cas_result.statement_to
+            else:
+                raw_rows = parse_import_bytes(source_type=imp.source_type, data=raw_bytes)
+        except PdfPasswordError as exc:
+            await self._db.rollback()
+            await self._record_password_parse_audit(
+                user_id=user_id,
+                import_id=imp_id,
+                error_summary=str(exc),
+            )
+            raise
         except Exception as exc:
             await self._db.rollback()
             await self._mark_parse_failed(
                 user_id=user_id,
-                portfolio_id=portfolio.id,
-                import_id=imp.id,
+                portfolio_id=port_id,
+                import_id=imp_id,
                 error_summary=str(exc),
             )
             raise
+        finally:
+            pdf_password = None  # Best-effort reference clearing
 
         normalized_rows = [normalize_parsed_row(r) for r in raw_rows]
 
         for row in normalized_rows:
-            if not row.is_valid or not row.instrument_hints or row.trade_date is None:
+            as_of_date = row.trade_date or row.statement_date
+            if not row.is_valid or not row.instrument_hints or as_of_date is None:
                 continue
             ambiguous = False
             resolved_id: UUID | None = None
             for id_type, id_val in row.instrument_hints:
                 inst_id, is_ambig = await self._repo.resolve_instrument_identifier(
-                    id_type=id_type, id_value=id_val, as_of_date=row.trade_date
+                    id_type=id_type, id_value=id_val, as_of_date=as_of_date
                 )
                 if is_ambig:
                     ambiguous = True
@@ -587,7 +626,10 @@ class ImportFoundationService:
                 row.status = "INVALID"
             elif resolved_id is not None:
                 row.instrument_id = resolved_id
-            elif row.txn_type in _ASSET_REQUIRING_TXN_TYPES:
+            elif (
+                row.txn_type in _ASSET_REQUIRING_TXN_TYPES
+                or row.record_kind == "holding_snapshot"
+            ):
                 row.add_error(
                     "UNRESOLVED_INSTRUMENT",
                     "Could not resolve financial instrument from provided identifiers.",
@@ -662,7 +704,7 @@ class ImportFoundationService:
         imp.valid_rows = valid_count
         imp.duplicate_rows = dup_count
         imp.error_rows = err_count
-        imp.parser_version = "stage2_norm_v1"
+        imp.parser_version = parser_version_override or "stage2_norm_v1"
         imp.status = "VALIDATED"
         imp.error_summary = None
 
@@ -683,6 +725,26 @@ class ImportFoundationService:
         )
         await self._db.flush()
         return _to_stage_output(imp, idempotent_replay=False)
+
+    async def _record_password_parse_audit(
+        self, *, user_id: UUID, import_id: UUID, error_summary: str
+    ) -> None:
+        """Record a sanitized password-failure audit event without mutating import status."""
+        factory = get_session_factory()
+        async with factory() as audit_session:
+            await append_audit_event(
+                audit_session,
+                event_type="import_parse_failed",
+                actor_type="user",
+                actor_id=user_id,
+                resource_type="external_import",
+                resource_id=str(import_id),
+                action_metadata={
+                    "failure_category": "PDF_PASSWORD_ERROR",
+                    "error_summary": redact_text(error_summary)[:200],
+                },
+            )
+            await audit_session.commit()
 
     async def _mark_parse_failed(
         self, *, user_id: UUID, portfolio_id: UUID, import_id: UUID, error_summary: str

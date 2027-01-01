@@ -114,7 +114,7 @@ def test_parsers_csv_xlsx_and_cas_and_formula_rejection() -> None:
         parse_import_bytes(source_type="generic_xlsx", data=bad_xlsx)
 
     for cas_src in ("cas_cams", "cas_kfintech", "cas_nsdl_cdsl"):
-        with pytest.raises(InvalidFinancialValueError, match="not yet supported"):
+        with pytest.raises(InvalidFinancialValueError, match="malformed|unreadable"):
             parse_import_bytes(source_type=cas_src, data=b"%PDF-1.4\n...")
 
     # Multi-sheet XLSX workbooks must be rejected explicitly rather than silently omitting sheets.

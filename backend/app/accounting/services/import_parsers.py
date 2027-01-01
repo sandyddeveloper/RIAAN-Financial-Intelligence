@@ -338,17 +338,28 @@ def _parse_xlsx_bytes(*, source_type: str, data: bytes) -> list[ParsedRawRow]:
     return parsed
 
 
-def parse_import_bytes(*, source_type: str, data: bytes) -> list[ParsedRawRow]:
+def parse_import_bytes(
+    *, source_type: str, data: bytes, pdf_password: str | None = None
+) -> list[ParsedRawRow]:
     """Parse uploaded statement bytes into raw rows deterministically in memory."""
     if not data:
         raise InvalidFinancialValueError("Import payload is empty.")
     if source_type in {"groww_csv", "generic_csv"}:
+        if pdf_password is not None:
+            raise InvalidFinancialValueError(
+                "X-PDF-Password header is only supported for CAS PDF imports."
+            )
         return _parse_csv_bytes(source_type=source_type, data=data)
     if source_type in {"groww_xlsx", "generic_xlsx"}:
+        if pdf_password is not None:
+            raise InvalidFinancialValueError(
+                "X-PDF-Password header is only supported for CAS PDF imports."
+            )
         return _parse_xlsx_bytes(source_type=source_type, data=data)
     if source_type in _UNSUPPORTED_CAS_SOURCES:
-        raise InvalidFinancialValueError(
-            f"CAS PDF parsing for {source_type!r} is not yet supported; "
-            "upload a Groww or Generic CSV/XLSX statement."
-        )
+        from app.accounting.services.cas_parser import parse_cas_pages
+        from app.accounting.services.pdf_worker import extract_pdf_pages_isolated
+
+        pages = extract_pdf_pages_isolated(data=data, password=pdf_password)
+        return parse_cas_pages(source_type=source_type, pages=pages).rows
     raise InvalidFinancialValueError(f"No Stage 2 parser available for source_type {source_type!r}.")

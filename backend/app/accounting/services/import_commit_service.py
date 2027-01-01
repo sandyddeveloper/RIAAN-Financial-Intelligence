@@ -203,6 +203,16 @@ def _build_post_command_for_record(
                 currency=currency,
             )
         )
+        fees.append(
+            FeeInput(
+                fee_type=FeeType.BROKERAGE,
+                is_tax=False,
+                capitalized_in_cost=False,
+                amount=net_amount,
+                currency=currency,
+                journal_entry_line_no=1,
+            )
+        )
     elif txn_type == TxnType.TAX:
         legs.append(
             JournalLegInput(
@@ -218,6 +228,21 @@ def _build_post_command_for_record(
                 direction=EntryDirection.CREDIT,
                 amount=net_amount,
                 currency=currency,
+            )
+        )
+        tax_fee_type = (
+            FeeType.STAMP_DUTY
+            if norm.get("txn_subtype") == "stamp_duty"
+            else FeeType.STT
+        )
+        fees.append(
+            FeeInput(
+                fee_type=tax_fee_type,
+                is_tax=True,
+                capitalized_in_cost=False,
+                amount=net_amount,
+                currency=currency,
+                journal_entry_line_no=1,
             )
         )
     else:
@@ -272,6 +297,7 @@ def _build_post_command_for_record(
         portfolio_id=portfolio_id,
         account_id=account_id,
         txn_type=txn_type,
+        txn_subtype=norm.get("txn_subtype"),
         trade_date=trade_date,
         settlement_date=trade_date,
         settlement_status=SettlementStatus.CONFIRMED,

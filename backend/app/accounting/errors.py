@@ -64,3 +64,7 @@ class PriceTypeConflictError(InvalidFinancialValueError):
 
 class QuoteTieBreakConflictError(ConflictError):
     error_code = "QUOTE_TIE_BREAK_CONFLICT"
+
+
+class PdfPasswordError(InvalidFinancialValueError):
+    error_code = "PDF_PASSWORD_ERROR"

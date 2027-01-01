@@ -126,7 +126,7 @@ async def upload_raw_import(
             )
         buf.extend(chunk)
 
-    # Read optional PDF password strictly in memory; never logged or persisted.
+    # Read optional PDF password strictly in memory; never used or persisted on upload.
     _pdf_password = request.headers.get("x-pdf-password")
     del _pdf_password
 
@@ -270,17 +270,25 @@ async def list_import_records(
 async def parse_staged_import(
     portfolio_id: UUID,
     import_id: UUID,
+    request: Request,
     ctx: AuthenticatedContext = Depends(require_owner),
     db: AsyncSession = Depends(get_db_session, scope="function"),
     settings: Settings = Depends(get_app_settings),
     cipher: SecretCipher = Depends(get_secret_cipher),
 ) -> ApiResponse[ExternalImportStageOutput]:
+    pdf_password = request.headers.get("x-pdf-password")
     vault = EncryptedFileVault(settings.vault_dir)
-    out = await ImportFoundationService(
-        db, cipher=cipher, vault=vault
-    ).parse_and_normalize_import(
-        user_id=ctx.user.id, portfolio_id=portfolio_id, import_id=import_id
-    )
+    try:
+        out = await ImportFoundationService(
+            db, cipher=cipher, vault=vault
+        ).parse_and_normalize_import(
+            user_id=ctx.user.id,
+            portfolio_id=portfolio_id,
+            import_id=import_id,
+            pdf_password=pdf_password,
+        )
+    finally:
+        pdf_password = None  # Best-effort reference clearing
     return ok(out)
 
 
