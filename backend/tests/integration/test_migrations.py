@@ -68,6 +68,7 @@ TAX_LOT_TABLES = {
     "tax_lot_rebuild_runs",
     "tax_lots",
     "tax_lot_disposals",
+    "tax_lot_evidence",
 }
 
 

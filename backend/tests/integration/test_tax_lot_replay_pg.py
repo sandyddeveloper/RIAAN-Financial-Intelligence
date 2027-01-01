@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 import pytest
 from app.accounting.errors import InsufficientPositionError
 from app.accounting.services.commands import (
+    FeeInput,
     JournalLegInput,
     PostTransactionCommand,
     ReverseTransactionCommand,
@@ -395,7 +396,25 @@ async def test_a12_fifo_replay_partial_sell_dividends_reversals_112a_and_wac_int
         assert wac_after.quantity == wac_before.quantity
         assert wac_after.cost_basis_base == wac_before.cost_basis_base
 
-        # 8. Oversell / folio isolation test: Folio B has 0 units; a disposal in Folio B
+        # 8. Durable Sec 112A evidence: re-running rebuild with sec_112a_evidence_by_txn=None
+        # must reproduce identical 112A grandfathering from tax_lot_evidence!
+        res_rebuilt = await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+            user_id=uid, portfolio_id=pid, sec_112a_evidence_by_txn=None
+        )
+        assert len(res_rebuilt.sec_112a_provenance) == 1
+        rebuilt_disposals = (
+            await s.execute(
+                select(TaxLotDisposal).where(
+                    TaxLotDisposal.rebuild_run_id == res_rebuilt.rebuild_run_id,
+                    TaxLotDisposal.grandfathering_applied.is_(True),
+                )
+            )
+        ).scalars().all()
+        assert len(rebuilt_disposals) == 1
+        assert rebuilt_disposals[0].cost_basis_base == Decimal("1800.000000")
+        await s.commit()
+
+        # 9. Oversell / folio isolation test: Folio B has 0 units; a disposal in Folio B
         # must fail with InsufficientPositionError even though Folio A has 7 open units!
         oversell_txn = Transaction(
             id=uuid4(),
@@ -448,3 +467,366 @@ async def test_a12_fifo_replay_partial_sell_dividends_reversals_112a_and_wac_int
             await s.execute(select(TaxLot).where(TaxLot.portfolio_id == pid))
         ).scalars().all()
         assert len(lots_after_fail) == 3
+
+
+async def test_a12_rev1_transfers_fees_ambiguous_mf_and_multi_entry_sell_pg(
+    db_engine: AsyncEngine,
+) -> None:
+    uid, pid, a1_id, a2_id, inst_id = await _seed_a12_context(db_engine)
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with factory() as s:
+        # Seed an ambiguous Indian Mutual Fund (no mf_category) + a second equity for multi-entry sell.
+        mf_cat = AssetCategory(
+            code=f"MF_A12_{uid.hex[:6]}",
+            name="MF A12",
+            asset_group="mutual_fund",
+            default_allows_fractional=True,
+            default_quantity_scale=3,
+            default_valuation_basis="nav_eod",
+            default_stale_hours=72,
+        )
+        eq_cat = (
+            await s.execute(select(AssetCategory).limit(1))
+        ).scalar_one()
+        s.add(mf_cat)
+        await s.flush()
+
+        mf_inst = FinancialInstrument(
+            category_id=mf_cat.id,
+            canonical_symbol=f"AMBIG_MF_{uid.hex[:6]}",
+            name="Ambiguous Indian MF",
+            exchange_code="AMFI",
+            currency="INR",
+            country_code="IN",
+            allows_fractional=True,
+            quantity_scale=3,
+            valuation_basis="nav_eod",
+            metadata_json={},
+        )
+        inst2 = FinancialInstrument(
+            category_id=eq_cat.id,
+            canonical_symbol=f"INFY_A12_{uid.hex[:6]}",
+            name="Infosys A12",
+            exchange_code="NSE",
+            currency="INR",
+            country_code="IN",
+            allows_fractional=False,
+            quantity_scale=0,
+            valuation_basis="market_close",
+        )
+        s.add_all([mf_inst, inst2])
+        await s.commit()
+
+        poster = PostingService(s)
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=a1_id,
+                txn_type=TxnType.DEPOSIT,
+                trade_date=date(2023, 1, 1),
+                settlement_date=date(2023, 1, 1),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2023, 1, 1, 9, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("50000"),
+                net_amount=Decimal("50000"),
+                is_external_cash_flow=True,
+                source_type=SourceType.MANUAL,
+                idempotency_key="r1-dep",
+                legs=(
+                    JournalLegInput("CASH", "DEBIT", Decimal("50000"), "INR"),
+                    JournalLegInput("EXTERNAL_CAPITAL", "CREDIT", Decimal("50000"), "INR"),
+                ),
+            )
+        )
+
+        # 1. BUY 10 @ 500 + 20 capitalized brokerage -> unit_cost_base must be 502.00
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=a1_id,
+                txn_type=TxnType.BUY,
+                trade_date=date(2023, 2, 1),
+                settlement_date=date(2023, 2, 1),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2023, 2, 1, 10, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("5000"),
+                net_amount=Decimal("5020"),
+                source_type=SourceType.MANUAL,
+                idempotency_key="r1-buy-fee",
+                legs=(
+                    JournalLegInput(
+                        "ASSET_POSITION",
+                        "DEBIT",
+                        Decimal("5020"),
+                        "INR",
+                        instrument_id=inst_id,
+                        quantity=Decimal("10"),
+                        unit_price=Decimal("500"),
+                        capitalized_fee_amount=Decimal("20"),
+                        capitalized_fee_base_amount=Decimal("20"),
+                    ),
+                    JournalLegInput("CASH", "CREDIT", Decimal("5020"), "INR"),
+                ),
+                fees=(
+                    FeeInput(
+                        "BROKERAGE",
+                        False,
+                        True,
+                        Decimal("20"),
+                        "INR",
+                        journal_entry_line_no=1,
+                    ),
+                ),
+            )
+        )
+
+        # 2. Internal TRANSFER_OUT (4 units from Folio A) -> TRANSFER_IN (4 units to Folio B)
+        corr = uuid4()
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=a1_id,
+                txn_type=TxnType.TRANSFER_OUT,
+                trade_date=date(2024, 6, 1),
+                settlement_date=date(2024, 6, 1),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2024, 6, 1, 10, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("2008"),
+                net_amount=Decimal("2008"),
+                source_type=SourceType.MANUAL,
+                idempotency_key="r1-tout",
+                correlation_id=corr,
+                legs=(
+                    JournalLegInput(
+                        "COST_BASIS_CLEARING",
+                        "DEBIT",
+                        Decimal("2008"),
+                        "INR",
+                    ),
+                    JournalLegInput(
+                        "ASSET_POSITION",
+                        "CREDIT",
+                        Decimal("2008"),
+                        "INR",
+                        instrument_id=inst_id,
+                        quantity=Decimal("4"),
+                        unit_price=Decimal("502"),
+                    ),
+                ),
+            )
+        )
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=a2_id,
+                txn_type=TxnType.TRANSFER_IN,
+                trade_date=date(2024, 6, 1),
+                settlement_date=date(2024, 6, 1),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2024, 6, 1, 10, 1, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("2008"),
+                net_amount=Decimal("2008"),
+                source_type=SourceType.MANUAL,
+                idempotency_key="r1-tin",
+                correlation_id=corr,
+                legs=(
+                    JournalLegInput(
+                        "ASSET_POSITION",
+                        "DEBIT",
+                        Decimal("2008"),
+                        "INR",
+                        instrument_id=inst_id,
+                        quantity=Decimal("4"),
+                        unit_price=Decimal("502"),
+                    ),
+                    JournalLegInput(
+                        "COST_BASIS_CLEARING",
+                        "CREDIT",
+                        Decimal("2008"),
+                        "INR",
+                    ),
+                ),
+            )
+        )
+
+        # 3. Ambiguous MF BUY & SELL -> must classify as UNKNOWN (not equity_mf)
+        await poster.post_transaction(
+            _buy_cmd(
+                uid,
+                pid,
+                a1_id,
+                mf_inst.id,
+                trade_date=date(2023, 3, 1),
+                qty=Decimal("10"),
+                unit_price=Decimal("100"),
+                idemp="r1-mf-buy",
+            )
+        )
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=a1_id,
+                txn_type=TxnType.SELL,
+                trade_date=date(2025, 4, 1),
+                settlement_date=date(2025, 4, 1),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2025, 4, 1, 10, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("1200"),
+                net_amount=Decimal("1200"),
+                source_type=SourceType.MANUAL,
+                idempotency_key="r1-mf-sell",
+                legs=(
+                    JournalLegInput("CASH", "DEBIT", Decimal("1200"), "INR"),
+                    JournalLegInput(
+                        "ASSET_POSITION",
+                        "CREDIT",
+                        Decimal("1200"),
+                        "INR",
+                        instrument_id=mf_inst.id,
+                        quantity=Decimal("10"),
+                        unit_price=Decimal("120"),
+                    ),
+                ),
+            )
+        )
+
+        # 4. Multi-entry SELL (2 ASSET_POSITION credit entries in one SELL txn):
+        # Buy 2 of inst2 @ 100, then sell 1 of inst_id (600) + 2 of inst2 (300) = 900 net_amount.
+        await poster.post_transaction(
+            _buy_cmd(
+                uid,
+                pid,
+                a1_id,
+                inst2.id,
+                trade_date=date(2024, 1, 1),
+                qty=Decimal("2"),
+                unit_price=Decimal("100"),
+                idemp="r1-buy-inst2",
+            )
+        )
+        multi_sell_id = uuid4()
+        s.add(
+            Transaction(
+                id=multi_sell_id,
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=a1_id,
+                txn_type="SELL",
+                status="posted",
+                trade_date=date(2025, 5, 1),
+                settlement_date=date(2025, 5, 1),
+                settlement_status="CONFIRMED",
+                effective_at=datetime(2025, 5, 1, 10, 0, tzinfo=timezone.utc),
+                sequence_no=500,
+                currency="INR",
+                fx_rate_to_base=Decimal("1"),
+                base_currency="INR",
+                gross_amount=Decimal("900"),
+                net_amount=Decimal("900"),
+                source_type="manual",
+                dedup_hash="e" * 64,
+            )
+        )
+        await s.flush()
+        s.add_all(
+            [
+                TransactionEntry(
+                    transaction_id=multi_sell_id,
+                    line_no=1,
+                    entry_account_type="CASH",
+                    direction="DEBIT",
+                    amount=Decimal("900"),
+                    currency="INR",
+                    fx_rate_to_base=Decimal("1"),
+                    base_amount=Decimal("900"),
+                    base_currency="INR",
+                ),
+                TransactionEntry(
+                    transaction_id=multi_sell_id,
+                    line_no=2,
+                    entry_account_type="ASSET_POSITION",
+                    direction="CREDIT",
+                    amount=Decimal("600"),
+                    currency="INR",
+                    fx_rate_to_base=Decimal("1"),
+                    base_amount=Decimal("600"),
+                    base_currency="INR",
+                    instrument_id=inst_id,
+                    quantity=Decimal("1"),
+                    unit_price=Decimal("600"),
+                ),
+                TransactionEntry(
+                    transaction_id=multi_sell_id,
+                    line_no=3,
+                    entry_account_type="ASSET_POSITION",
+                    direction="CREDIT",
+                    amount=Decimal("300"),
+                    currency="INR",
+                    fx_rate_to_base=Decimal("1"),
+                    base_amount=Decimal("300"),
+                    base_currency="INR",
+                    instrument_id=inst2.id,
+                    quantity=Decimal("2"),
+                    unit_price=Decimal("150"),
+                ),
+            ]
+        )
+        await s.flush()
+
+        res = await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+            user_id=uid, portfolio_id=pid
+        )
+        await s.commit()
+
+        # Verify transferred lot in Folio B preserved acquired_date=2023-02-01 & unit_cost_base=502
+        lot_b = (
+            await s.execute(
+                select(TaxLot).where(
+                    TaxLot.rebuild_run_id == res.rebuild_run_id,
+                    TaxLot.account_id == a2_id,
+                    TaxLot.lot_origin == "TRANSFER_IN",
+                )
+            )
+        ).scalar_one()
+        assert lot_b.acquired_date == date(2023, 2, 1)
+        assert lot_b.holding_period_start_date == date(2023, 2, 1)
+        assert lot_b.unit_cost_base == Decimal("502.0000000000")
+        assert lot_b.remaining_qty == Decimal("4.000000000000")
+
+        # Verify ambiguous MF disposal classified as UNKNOWN
+        mf_lot = (
+            await s.execute(
+                select(TaxLot).where(
+                    TaxLot.rebuild_run_id == res.rebuild_run_id,
+                    TaxLot.instrument_id == mf_inst.id,
+                )
+            )
+        ).scalar_one()
+        mf_disp = (
+            await s.execute(
+                select(TaxLotDisposal).where(TaxLotDisposal.tax_lot_id == mf_lot.id)
+            )
+        ).scalar_one()
+        assert mf_disp.term_classification == "UNKNOWN"
+
+        # Verify multi-entry SELL total proceeds == 900.000000 (not 1800!)
+        multi_disps = (
+            await s.execute(
+                select(TaxLotDisposal).where(
+                    TaxLotDisposal.disposal_txn_id == multi_sell_id
+                )
+            )
+        ).scalars().all()
+        assert len(multi_disps) == 2
+        assert sum(d.proceeds_base for d in multi_disps) == Decimal("900.000000")

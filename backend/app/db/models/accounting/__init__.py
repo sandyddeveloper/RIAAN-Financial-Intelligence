@@ -24,6 +24,7 @@ from app.db.models.accounting.ledger import (
 from app.db.models.accounting.tax_lots import (
     TaxLot,
     TaxLotDisposal,
+    TaxLotEvidence,
     TaxLotRebuildRun,
 )
 from app.db.models.accounting.valuation import (
@@ -54,6 +55,7 @@ __all__ = [
     "ReconciliationRecord",
     "TaxLot",
     "TaxLotDisposal",
+    "TaxLotEvidence",
     "TaxLotRebuildRun",
     "Transaction",
     "TransactionEntry",

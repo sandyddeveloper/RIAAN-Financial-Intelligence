@@ -168,6 +168,10 @@ class TaxLot(Base, UtcTimestampMixin):
     unit_cost_native: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
     unit_cost_base: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
     fmv_2018_01_31_base: Mapped[Decimal | None] = mapped_column(Numeric(24, 10), nullable=True)
+    sec_112a_eligible: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    sec_112a_provenance: Mapped[str | None] = mapped_column(Text, nullable=True)
     tax_rule_version: Mapped[str] = mapped_column(String(32), nullable=False)
     jurisdiction: Mapped[str] = mapped_column(String(8), nullable=False, default="IN")
     is_closed: Mapped[bool] = mapped_column(
@@ -263,3 +267,45 @@ class TaxLotDisposal(Base, UtcTimestampMixin):
         Boolean, nullable=False, default=False, server_default=text("false")
     )
     computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class TaxLotEvidence(Base, UtcTimestampMixin):
+    """Durable Sec 112A eligibility & FMV provenance persisted per acquisition txn."""
+
+    __tablename__ = "tax_lot_evidence"
+    __table_args__ = (
+        UniqueConstraint("portfolio_id", "opening_txn_id", name="uq_tax_lot_evidence_port_txn"),
+        ForeignKeyConstraint(
+            ["portfolio_id", "user_id"],
+            ["portfolios.id", "portfolios.user_id"],
+            ondelete="RESTRICT",
+            name="fk_tax_lot_evidence_portfolio_owner",
+        ),
+        ForeignKeyConstraint(
+            ["opening_txn_id", "user_id", "portfolio_id"],
+            ["transactions.id", "transactions.user_id", "transactions.portfolio_id"],
+            ondelete="RESTRICT",
+            name="fk_tax_lot_evidence_txn_owner",
+        ),
+        CheckConstraint(
+            "fmv_2018_01_31_base IS NULL OR fmv_2018_01_31_base >= 0",
+            name="ck_tax_lot_evidence_non_neg_fmv",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    portfolio_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    opening_txn_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    sec_112a_eligible: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    fmv_2018_01_31_base: Mapped[Decimal | None] = mapped_column(Numeric(24, 10), nullable=True)
+    provenance_note: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence_source: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="manual_confirmation"
+    )

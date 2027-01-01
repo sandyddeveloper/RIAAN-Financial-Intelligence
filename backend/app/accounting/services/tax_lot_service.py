@@ -1,7 +1,8 @@
-"""Phase A1.2 — Deterministic Ordinary FIFO Tax-Lot Replay Engine.
+"""Phase A1.2 Rev 1 — Deterministic Ordinary FIFO Tax-Lot Replay Engine.
 
-Replays immutable ledger transactions (acquisitions, unit reinvestments, and disposals)
-into derived ``tax_lots`` and ``tax_lot_disposals`` per ``(account_id, folio_key, instrument_id)``.
+Replays immutable ledger transactions (acquisitions, unit reinvestments, transfers,
+and disposals) into derived ``tax_lots`` and ``tax_lot_disposals`` per
+``(account_id, folio_key, instrument_id)``.
 Preserves existing WAC performance accounting, valuation, and reconciliation untouched.
 Corporate-action FIFO replay is deferred to Phase A1.3.
 """
@@ -10,7 +11,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -36,6 +37,7 @@ from app.db.models.accounting import (
     FinancialInstrument,
     TaxLot,
     TaxLotDisposal,
+    TaxLotEvidence,
     TaxLotRebuildRun,
     Transaction,
     TransactionEntry,
@@ -52,8 +54,23 @@ class Sec112AEvidence:
     """Explicit statutory/STT eligibility confirmation & provenance for Sec 112A."""
 
     eligible: bool
-    fmv_2018_01_31_base: Decimal
+    fmv_2018_01_31_base: Decimal | None
     provenance_note: str
+    evidence_source: str = "manual_confirmation"
+
+
+@dataclass(frozen=True)
+class _TransferredLotSlice:
+    lot_origin: str
+    acquired_date: date
+    holding_period_start_date: date
+    qty: Decimal
+    unit_cost_native: Decimal
+    unit_cost_base: Decimal
+    fmv_2018_01_31_base: Decimal | None
+    sec_112a_eligible: bool
+    sec_112a_provenance: str | None
+    opening_txn_id: UUID | None
 
 
 @dataclass(frozen=True)
@@ -84,7 +101,7 @@ def resolve_tax_asset_class(
     category: AssetCategory,
     instrument: FinancialInstrument,
 ) -> TaxAssetClass:
-    """Map instrument & category metadata to an Indian tax asset class."""
+    """Map instrument & category metadata to an Indian tax asset class conservatively."""
     meta = instrument.metadata_json or {}
     explicit = meta.get("tax_asset_class")
     if isinstance(explicit, str) and explicit in {
@@ -116,8 +133,9 @@ def resolve_tax_asset_class(
             return "specified_debt_mf_50aa"
         if meta.get("mf_category") == "debt":
             return "debt_mf"
-        if meta.get("mf_category") == "equity" or country in {"", "IN"}:
+        if meta.get("mf_category") == "equity":
             return "equity_mf"
+        # Do NOT infer equity_mf from country alone; ambiguous MFs require explicit evidence.
         return "unknown"
     if group == "etf":
         if meta.get("etf_underlying") == "gold":
@@ -134,6 +152,49 @@ class TaxLotReplayService:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
         self._port_repo = PortfolioRepository(db)
+
+    async def _upsert_and_load_evidence(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        new_evidence: dict[UUID, Sec112AEvidence],
+    ) -> dict[UUID, TaxLotEvidence]:
+        existing_rows = list(
+            (
+                await self._db.execute(
+                    select(TaxLotEvidence).where(
+                        TaxLotEvidence.user_id == user_id,
+                        TaxLotEvidence.portfolio_id == portfolio_id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        by_txn: dict[UUID, TaxLotEvidence] = {r.opening_txn_id: r for r in existing_rows}
+
+        for txn_id, ev in new_evidence.items():
+            row = by_txn.get(txn_id)
+            if row is not None:
+                row.sec_112a_eligible = ev.eligible
+                row.fmv_2018_01_31_base = ev.fmv_2018_01_31_base
+                row.provenance_note = ev.provenance_note
+                row.evidence_source = ev.evidence_source[:64]
+            else:
+                row = TaxLotEvidence(
+                    user_id=user_id,
+                    portfolio_id=portfolio_id,
+                    opening_txn_id=txn_id,
+                    sec_112a_eligible=ev.eligible,
+                    fmv_2018_01_31_base=ev.fmv_2018_01_31_base,
+                    provenance_note=ev.provenance_note,
+                    evidence_source=ev.evidence_source[:64],
+                )
+                self._db.add(row)
+                by_txn[txn_id] = row
+        await self._db.flush()
+        return by_txn
 
     async def rebuild_portfolio_tax_lots(
         self,
@@ -157,9 +218,15 @@ class TaxLotReplayService:
 
         await self._port_repo.acquire_portfolio_lock(portfolio_id=portfolio.id)
         now_utc = datetime.now(timezone.utc)
-        evidence_map = sec_112a_evidence_by_txn or {}
+
+        evidence_by_txn = await self._upsert_and_load_evidence(
+            user_id=user_id,
+            portfolio_id=portfolio.id,
+            new_evidence=sec_112a_evidence_by_txn or {},
+        )
 
         # Delete existing derived tax-lot projection atomically inside current transaction.
+        # Durable tax_lot_evidence rows are preserved across rebuilds.
         await self._db.execute(
             delete(TaxLotDisposal).where(
                 TaxLotDisposal.user_id == user_id,
@@ -187,7 +254,6 @@ class TaxLotReplayService:
         self._db.add(run_row)
         await self._db.flush()
 
-        # Load non-reversed posted transactions in strict chronological order.
         rev_alias = aliased(Transaction)
         has_reversal = exists(
             select(rev_alias.id).where(rev_alias.reverses_txn_id == Transaction.id)
@@ -220,7 +286,7 @@ class TaxLotReplayService:
                 await self._db.execute(
                     select(TransactionEntry)
                     .where(TransactionEntry.transaction_id.in_(txn_ids))
-                    .order_by(TransactionEntry.id.asc())
+                    .order_by(TransactionEntry.line_no.asc(), TransactionEntry.id.asc())
                 )
             ).scalars().all()
             for entry in all_entries:
@@ -264,8 +330,8 @@ class TaxLotReplayService:
                 ).scalars().all()
                 categories = {c.id: c for c in cat_rows}
 
-        # FIFO queues keyed by (account_id, folio_key, instrument_id).
         queues: dict[tuple[UUID, str, UUID], list[TaxLot]] = {}
+        pending_transfers: dict[tuple[UUID | None, UUID], list[_TransferredLotSlice]] = {}
         created_lots: list[TaxLot] = []
         created_disposals: list[TaxLotDisposal] = []
         sec_112a_provenance: list[dict[str, Any]] = []
@@ -291,16 +357,156 @@ class TaxLotReplayService:
                 and e.quantity > _ZERO
             ]
 
-            # Cash DIVIDEND (no ASSET_POSITION debit) MUST NOT create a tax lot.
+            # 1. Non-taxable TRANSFER_OUT: dequeue source FIFO lots into pending_transfers.
+            if txn.txn_type == "TRANSFER_OUT":
+                for entry in asset_entries:
+                    if entry.direction != "CREDIT" or entry.instrument_id is None:
+                        continue
+                    qty_needed = Decimal(entry.quantity).quantize(_QTY_QUANT)
+                    pool = queues.get((acct.id, folio_key, entry.instrument_id), [])
+                    available = sum(
+                        (lot.remaining_qty for lot in pool if not lot.is_closed), _ZERO
+                    )
+                    if available < qty_needed:
+                        raise InsufficientPositionError(
+                            f"Oversell/over-transfer detected for instrument={entry.instrument_id} "
+                            f"account={acct.id} folio={folio_key!r}: "
+                            f"requested={qty_needed}, available={available}."
+                        )
+                    rem = qty_needed
+                    buf_key = (txn.correlation_id, entry.instrument_id)
+                    fallback_key = (None, entry.instrument_id)
+                    for lot in pool:
+                        if lot.is_closed or lot.remaining_qty <= _ZERO:
+                            continue
+                        take = min(lot.remaining_qty, rem)
+                        lot.remaining_qty = (lot.remaining_qty - take).quantize(_QTY_QUANT)
+                        if lot.remaining_qty == _ZERO:
+                            lot.is_closed = True
+                        transferred = _TransferredLotSlice(
+                            lot_origin=lot.lot_origin,
+                            acquired_date=lot.acquired_date,
+                            holding_period_start_date=lot.holding_period_start_date,
+                            qty=take,
+                            unit_cost_native=lot.unit_cost_native,
+                            unit_cost_base=lot.unit_cost_base,
+                            fmv_2018_01_31_base=lot.fmv_2018_01_31_base,
+                            sec_112a_eligible=lot.sec_112a_eligible,
+                            sec_112a_provenance=lot.sec_112a_provenance,
+                            opening_txn_id=lot.opening_txn_id,
+                        )
+                        pending_transfers.setdefault(buf_key, []).append(transferred)
+                        if txn.correlation_id is not None:
+                            pending_transfers.setdefault(fallback_key, []).append(transferred)
+                        rem = (rem - take).quantize(_QTY_QUANT)
+                        if rem == _ZERO:
+                            break
+                continue
+
+            # 2. TRANSFER_IN: preserve carried basis/holding-period from matching TRANSFER_OUT.
+            if txn.txn_type == "TRANSFER_IN":
+                for entry in asset_entries:
+                    if entry.direction != "DEBIT" or entry.instrument_id is None:
+                        continue
+                    qty_in = Decimal(entry.quantity).quantize(_QTY_QUANT)
+                    buf = pending_transfers.get((txn.correlation_id, entry.instrument_id))
+                    if not buf:
+                        buf = pending_transfers.get((None, entry.instrument_id), [])
+
+                    rem_in = qty_in
+                    while buf and rem_in > _ZERO:
+                        slc = buf.pop(0)
+                        take = min(slc.qty, rem_in)
+                        if slc.qty > take:
+                            buf.insert(
+                                0,
+                                _TransferredLotSlice(
+                                    lot_origin=slc.lot_origin,
+                                    acquired_date=slc.acquired_date,
+                                    holding_period_start_date=slc.holding_period_start_date,
+                                    qty=(slc.qty - take).quantize(_QTY_QUANT),
+                                    unit_cost_native=slc.unit_cost_native,
+                                    unit_cost_base=slc.unit_cost_base,
+                                    fmv_2018_01_31_base=slc.fmv_2018_01_31_base,
+                                    sec_112a_eligible=slc.sec_112a_eligible,
+                                    sec_112a_provenance=slc.sec_112a_provenance,
+                                    opening_txn_id=slc.opening_txn_id,
+                                ),
+                            )
+                        lot = TaxLot(
+                            id=uuid4(),
+                            user_id=user_id,
+                            portfolio_id=portfolio.id,
+                            account_id=acct.id,
+                            folio_key=folio_key,
+                            instrument_id=entry.instrument_id,
+                            opening_txn_id=txn.id,
+                            source_ca_app_id=None,
+                            rebuild_run_id=run_row.id,
+                            lot_origin="TRANSFER_IN",
+                            acquired_date=slc.acquired_date,
+                            holding_period_start_date=slc.holding_period_start_date,
+                            original_qty=take,
+                            remaining_qty=take,
+                            unit_cost_native=slc.unit_cost_native,
+                            unit_cost_base=slc.unit_cost_base,
+                            fmv_2018_01_31_base=slc.fmv_2018_01_31_base,
+                            sec_112a_eligible=slc.sec_112a_eligible,
+                            sec_112a_provenance=slc.sec_112a_provenance,
+                            tax_rule_version=tax_rule_version,
+                            jurisdiction="IN",
+                            is_closed=False,
+                            computed_at=now_utc,
+                        )
+                        self._db.add(lot)
+                        created_lots.append(lot)
+                        queues.setdefault((acct.id, folio_key, entry.instrument_id), []).append(lot)
+                        rem_in = (rem_in - take).quantize(_QTY_QUANT)
+
+                    if rem_in > _ZERO:
+                        # External transfer-in with no matching TRANSFER_OUT inside portfolio.
+                        ev = evidence_by_txn.get(txn.id)
+                        unit_cost_native = (Decimal(entry.amount) / qty_in).quantize(_COST_QUANT)
+                        unit_cost_base = (Decimal(entry.base_amount) / qty_in).quantize(
+                            _COST_QUANT
+                        )
+                        lot = TaxLot(
+                            id=uuid4(),
+                            user_id=user_id,
+                            portfolio_id=portfolio.id,
+                            account_id=acct.id,
+                            folio_key=folio_key,
+                            instrument_id=entry.instrument_id,
+                            opening_txn_id=txn.id,
+                            source_ca_app_id=None,
+                            rebuild_run_id=run_row.id,
+                            lot_origin="TRANSFER_IN",
+                            acquired_date=txn.trade_date,
+                            holding_period_start_date=txn.trade_date,
+                            original_qty=rem_in,
+                            remaining_qty=rem_in,
+                            unit_cost_native=unit_cost_native,
+                            unit_cost_base=unit_cost_base,
+                            fmv_2018_01_31_base=ev.fmv_2018_01_31_base if ev else None,
+                            sec_112a_eligible=bool(ev.sec_112a_eligible) if ev else False,
+                            sec_112a_provenance=ev.provenance_note if ev else None,
+                            tax_rule_version=tax_rule_version,
+                            jurisdiction="IN",
+                            is_closed=False,
+                            computed_at=now_utc,
+                        )
+                        self._db.add(lot)
+                        created_lots.append(lot)
+                        queues.setdefault((acct.id, folio_key, entry.instrument_id), []).append(lot)
+                continue
+
+            # 3. Acquisitions: BUY, REINVESTMENT, or unit-bearing DIVIDEND (cash DIVIDEND ignored).
             if txn.txn_type == "DIVIDEND":
-                debit_assets = [e for e in asset_entries if e.direction == "DEBIT"]
-                if not debit_assets:
+                if not any(e.direction == "DEBIT" for e in asset_entries):
                     continue
                 lot_origin = "REINVESTMENT"
             elif txn.txn_type == "BUY":
                 lot_origin = "BUY"
-            elif txn.txn_type == "TRANSFER_IN":
-                lot_origin = "TRANSFER_IN"
             elif txn.txn_type == "REINVESTMENT":
                 lot_origin = "REINVESTMENT"
             else:
@@ -311,12 +517,11 @@ class TaxLotReplayService:
                     if entry.direction != "DEBIT" or entry.instrument_id is None:
                         continue
                     qty = Decimal(entry.quantity).quantize(_QTY_QUANT)
+                    # entry.amount & entry.base_amount already include capitalized acquisition fees.
                     unit_cost_native = (Decimal(entry.amount) / qty).quantize(_COST_QUANT)
-                    entry_amount_base = Decimal(entry.amount) * Decimal(entry.fx_rate_to_base)
-                    unit_cost_base = (entry_amount_base / qty).quantize(_COST_QUANT)
+                    unit_cost_base = (Decimal(entry.base_amount) / qty).quantize(_COST_QUANT)
 
-                    ev = evidence_map.get(txn.id)
-                    fmv_2018 = ev.fmv_2018_01_31_base if ev is not None else None
+                    ev = evidence_by_txn.get(txn.id)
                     lot = TaxLot(
                         id=uuid4(),
                         user_id=user_id,
@@ -334,7 +539,9 @@ class TaxLotReplayService:
                         remaining_qty=qty,
                         unit_cost_native=unit_cost_native,
                         unit_cost_base=unit_cost_base,
-                        fmv_2018_01_31_base=fmv_2018,
+                        fmv_2018_01_31_base=ev.fmv_2018_01_31_base if ev else None,
+                        sec_112a_eligible=bool(ev.sec_112a_eligible) if ev else False,
+                        sec_112a_provenance=ev.provenance_note if ev else None,
                         tax_rule_version=tax_rule_version,
                         jurisdiction="IN",
                         is_closed=False,
@@ -345,30 +552,48 @@ class TaxLotReplayService:
                     queues.setdefault((acct.id, folio_key, entry.instrument_id), []).append(lot)
                 continue
 
-            if txn.txn_type in {"SELL", "TRANSFER_OUT"}:
-                for entry in asset_entries:
-                    if entry.direction != "CREDIT" or entry.instrument_id is None:
-                        continue
+            # 4. Taxable Disposals: SELL (with balanced multi-entry proceeds allocation).
+            if txn.txn_type == "SELL":
+                credit_entries = [
+                    e
+                    for e in asset_entries
+                    if e.direction == "CREDIT" and e.instrument_id is not None
+                ]
+                if not credit_entries:
+                    continue
+                txn_proceeds_base = (
+                    Decimal(txn.net_amount) * Decimal(txn.fx_rate_to_base)
+                ).quantize(_FIAT_QUANT)
+                total_credit_base = sum((Decimal(e.base_amount) for e in credit_entries), _ZERO)
+                allocated_entry_proceeds = _ZERO
+
+                for entry_idx, entry in enumerate(credit_entries):
+                    assert entry.instrument_id is not None
+                    if entry_idx == len(credit_entries) - 1:
+                        entry_proceeds_base = (
+                            txn_proceeds_base - allocated_entry_proceeds
+                        ).quantize(_FIAT_QUANT)
+                    elif total_credit_base > _ZERO:
+                        entry_proceeds_base = (
+                            txn_proceeds_base * (Decimal(entry.base_amount) / total_credit_base)
+                        ).quantize(_FIAT_QUANT)
+                        allocated_entry_proceeds += entry_proceeds_base
+                    else:
+                        entry_proceeds_base = Decimal("0").quantize(_FIAT_QUANT)
+
                     inst = instruments[entry.instrument_id]
                     cat = categories[inst.category_id]
                     tax_asset_class = resolve_tax_asset_class(category=cat, instrument=inst)
 
                     disposal_qty_total = Decimal(entry.quantity).quantize(_QTY_QUANT)
-                    total_proceeds_base = (
-                        (Decimal(txn.net_amount) * Decimal(txn.fx_rate_to_base)).quantize(
-                            _FIAT_QUANT
-                        )
-                        if txn.txn_type == "SELL"
-                        else (Decimal(entry.amount) * Decimal(entry.fx_rate_to_base)).quantize(
-                            _FIAT_QUANT
-                        )
-                    )
-                    sale_unit_price_base = (total_proceeds_base / disposal_qty_total).quantize(
+                    sale_unit_price_base = (entry_proceeds_base / disposal_qty_total).quantize(
                         _COST_QUANT
                     )
 
                     pool = queues.get((acct.id, folio_key, entry.instrument_id), [])
-                    available = sum((lot.remaining_qty for lot in pool if not lot.is_closed), _ZERO)
+                    available = sum(
+                        (lot.remaining_qty for lot in pool if not lot.is_closed), _ZERO
+                    )
                     if available < disposal_qty_total:
                         raise InsufficientPositionError(
                             f"Oversell detected for instrument={entry.instrument_id} "
@@ -377,7 +602,7 @@ class TaxLotReplayService:
                         )
 
                     remaining_to_dispose = disposal_qty_total
-                    allocated_proceeds = _ZERO
+                    allocated_slice_proceeds = _ZERO
                     matched_slices: list[tuple[TaxLot, Decimal]] = []
                     for lot in pool:
                         if lot.is_closed or lot.remaining_qty <= _ZERO:
@@ -393,21 +618,15 @@ class TaxLotReplayService:
 
                     for idx, (lot, take_qty) in enumerate(matched_slices):
                         if idx == len(matched_slices) - 1:
-                            slice_proceeds = (total_proceeds_base - allocated_proceeds).quantize(
-                                _FIAT_QUANT
-                            )
+                            slice_proceeds = (
+                                entry_proceeds_base - allocated_slice_proceeds
+                            ).quantize(_FIAT_QUANT)
                         else:
                             slice_proceeds = (
-                                total_proceeds_base * (take_qty / disposal_qty_total)
+                                entry_proceeds_base * (take_qty / disposal_qty_total)
                             ).quantize(_FIAT_QUANT)
-                            allocated_proceeds += slice_proceeds
+                            allocated_slice_proceeds += slice_proceeds
 
-                        open_ev = (
-                            evidence_map.get(lot.opening_txn_id)
-                            if lot.opening_txn_id is not None
-                            else None
-                        )
-                        sec_112a_eligible = bool(open_ev.eligible) if open_ev is not None else False
                         eff_unit_cost_base, gf_applied = compute_sec_112a_unit_cost_base(
                             asset_class=tax_asset_class,
                             acquired_date=lot.acquired_date,
@@ -415,15 +634,15 @@ class TaxLotReplayService:
                             actual_unit_cost_base=lot.unit_cost_base,
                             sale_unit_price_base=sale_unit_price_base,
                             fmv_2018_01_31_unit_base=lot.fmv_2018_01_31_base,
-                            sec_112a_eligible=sec_112a_eligible,
+                            sec_112a_eligible=lot.sec_112a_eligible,
                         )
-                        if gf_applied and open_ev is not None:
+                        if gf_applied:
                             sec_112a_provenance.append(
                                 {
                                     "opening_txn_id": str(lot.opening_txn_id),
                                     "disposal_txn_id": str(txn.id),
                                     "fmv_2018_01_31_base": str(lot.fmv_2018_01_31_base),
-                                    "provenance_note": open_ev.provenance_note,
+                                    "provenance_note": lot.sec_112a_provenance,
                                 }
                             )
 
