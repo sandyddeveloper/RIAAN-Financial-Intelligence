@@ -1,0 +1,547 @@
+"""Market data sync orchestration service (Phase A2.3)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from typing import Literal
+from uuid import UUID, uuid4
+
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.accounting.errors import InvalidFinancialValueError
+from app.accounting.schemas.market_data import IngestFxRateRequest, IngestPriceRequest
+from app.accounting.services.market_data_providers.base import (
+    MarketDataProviderAdapter,
+    NormalizedFxQuote,
+    NormalizedPriceQuote,
+    validate_provider_capabilities,
+)
+from app.accounting.services.market_data_providers.credentials import (
+    KeyringSecretCipher,
+    ProviderCredentialResolver,
+)
+from app.accounting.services.market_data_providers.errors import (
+    ProviderError,
+    ProviderSsrfBlockedError,
+)
+from app.accounting.services.market_data_providers.resilience import (
+    ProviderResilienceCoordinator,
+)
+from app.accounting.services.market_data_providers.symbol_resolver import (
+    InstrumentSymbolResolver,
+)
+from app.core.exceptions import ConflictError, NotFoundError
+from app.db.models.accounting import MarketDataSyncRun
+from app.db.models.connections import DataProvider
+
+_STALE_RUN_MINUTES = 5
+
+
+def _compute_sync_request_sha256(
+    *,
+    run_type: str,
+    instrument_ids: list[UUID],
+    fx_pairs: list[tuple[str, str]],
+    from_date: date,
+    to_date: date,
+    fail_fast: bool,
+) -> str:
+    payload = {
+        "run_type": run_type,
+        "instrument_ids": sorted(str(i) for i in instrument_ids),
+        "fx_pairs": sorted([f"{b.upper()}/{q.upper()}" for b, q in fx_pairs]),
+        "from_date": from_date.isoformat(),
+        "to_date": to_date.isoformat(),
+        "fail_fast": bool(fail_fast),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True)
+class SyncRunResult:
+    sync_run_id: UUID
+    provider_code: str
+    run_type: str
+    status: str
+    requested_count: int
+    ingested_count: int
+    skipped_count: int
+    error_count: int
+    idempotent_replay: bool
+    failure_category: str | None = None
+    error_summary: str | None = None
+
+
+class MarketDataSyncService:
+    """Orchestrates bounded, lock-free provider syncs with durable audit & idempotency."""
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        keyring: KeyringSecretCipher,
+        resilience: ProviderResilienceCoordinator | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._keyring = keyring
+        self._resilience = resilience or ProviderResilienceCoordinator(session_factory)
+
+    async def sync_prices(
+        self,
+        *,
+        user_id: UUID,
+        adapter: MarketDataProviderAdapter,
+        instrument_ids: list[UUID],
+        preferred_id_types: tuple[str, ...],
+        from_date: date,
+        to_date: date,
+        idempotency_key: str | None = None,
+        fail_fast: bool = False,
+    ) -> SyncRunResult:
+        """Execute a bounded price sync run using the supplied provider adapter."""
+        return await self._execute_sync(
+            user_id=user_id,
+            adapter=adapter,
+            run_type="PRICES",
+            instrument_ids=instrument_ids,
+            preferred_id_types=preferred_id_types,
+            fx_pairs=[],
+            from_date=from_date,
+            to_date=to_date,
+            idempotency_key=idempotency_key,
+            fail_fast=fail_fast,
+        )
+
+    async def sync_fx_rates(
+        self,
+        *,
+        user_id: UUID,
+        adapter: MarketDataProviderAdapter,
+        fx_pairs: list[tuple[str, str]],
+        from_date: date,
+        to_date: date,
+        idempotency_key: str | None = None,
+        fail_fast: bool = False,
+    ) -> SyncRunResult:
+        """Execute a bounded FX-rate sync run using the supplied provider adapter."""
+        return await self._execute_sync(
+            user_id=user_id,
+            adapter=adapter,
+            run_type="FX_RATES",
+            instrument_ids=[],
+            preferred_id_types=(),
+            fx_pairs=fx_pairs,
+            from_date=from_date,
+            to_date=to_date,
+            idempotency_key=idempotency_key,
+            fail_fast=fail_fast,
+        )
+
+    async def _execute_sync(
+        self,
+        *,
+        user_id: UUID,
+        adapter: MarketDataProviderAdapter,
+        run_type: Literal["PRICES", "FX_RATES"],
+        instrument_ids: list[UUID],
+        preferred_id_types: tuple[str, ...],
+        fx_pairs: list[tuple[str, str]],
+        from_date: date,
+        to_date: date,
+        idempotency_key: str | None,
+        fail_fast: bool,
+    ) -> SyncRunResult:
+        if from_date > to_date:
+            raise InvalidFinancialValueError("from_date must not be after to_date.")
+
+        unique_insts = list(dict.fromkeys(instrument_ids))
+        unique_pairs = list(dict.fromkeys((b.upper(), q.upper()) for b, q in fx_pairs))
+        requested_count = len(unique_insts) if run_type == "PRICES" else len(unique_pairs)
+        if requested_count == 0:
+            raise InvalidFinancialValueError("Sync request must include at least one target.")
+
+        req_sha = _compute_sync_request_sha256(
+            run_type=run_type,
+            instrument_ids=unique_insts,
+            fx_pairs=unique_pairs,
+            from_date=from_date,
+            to_date=to_date,
+            fail_fast=fail_fast,
+        )
+
+        # 1. Pre-flight DB transaction: validate provider/capabilities, recover stale runs,
+        #    enforce idempotency, resolve credentials & symbols, and commit RUNNING audit row.
+        now = datetime.now(timezone.utc)
+        run_id: UUID | None = None
+        provider_id: UUID
+        provider_code = adapter.provider_code
+        api_key: str | None = None
+        symbol_map: dict[UUID, str] = {}
+
+        async with self._session_factory() as db:
+            prov = (
+                await db.execute(
+                    select(DataProvider).where(DataProvider.code == adapter.provider_code)
+                )
+            ).scalar_one_or_none()
+            if prov is None or not prov.is_enabled:
+                raise NotFoundError(f"Market data provider {adapter.provider_code!r} not found or disabled.")
+            provider_id = prov.id
+
+            caps = validate_provider_capabilities(prov.capabilities_json)
+            if run_type == "PRICES" and not caps.supports_prices:
+                raise InvalidFinancialValueError(
+                    f"Provider {prov.code!r} does not support price ingestion."
+                )
+            if run_type == "FX_RATES" and not caps.supports_fx:
+                raise InvalidFinancialValueError(
+                    f"Provider {prov.code!r} does not support FX rate ingestion."
+                )
+            if requested_count > caps.max_batch_symbols:
+                raise InvalidFinancialValueError(
+                    f"Requested batch size {requested_count} exceeds max_batch_symbols={caps.max_batch_symbols}."
+                )
+            if (to_date - from_date).days + 1 > caps.max_lookback_days:
+                raise InvalidFinancialValueError(
+                    f"Requested date range exceeds max_lookback_days={caps.max_lookback_days}."
+                )
+
+            # Guarded stale-run recovery: only transitions runs whose heartbeat is stale.
+            stale_cutoff = now - timedelta(minutes=_STALE_RUN_MINUTES)
+            await db.execute(
+                update(MarketDataSyncRun)
+                .where(
+                    MarketDataSyncRun.provider_id == provider_id,
+                    MarketDataSyncRun.status == "RUNNING",
+                    MarketDataSyncRun.heartbeat_at < stale_cutoff,
+                )
+                .values(
+                    status="FAILED",
+                    failure_category="INTERRUPTED_TIMEOUT",
+                    error_summary="Sync run heartbeat expired and was recovered as FAILED.",
+                    completed_at=now,
+                )
+            )
+
+            # Idempotency check before inserting RUNNING row.
+            if idempotency_key is not None:
+                existing_run = (
+                    await db.execute(
+                        select(MarketDataSyncRun).where(
+                            MarketDataSyncRun.user_id == user_id,
+                            MarketDataSyncRun.provider_id == provider_id,
+                            MarketDataSyncRun.idempotency_key == idempotency_key,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if existing_run is not None:
+                    if existing_run.request_sha256 != req_sha:
+                        raise ConflictError(
+                            "Idempotency-Key reused with different sync request parameters."
+                        )
+                    await db.commit()
+                    return SyncRunResult(
+                        sync_run_id=existing_run.id,
+                        provider_code=provider_code,
+                        run_type=existing_run.run_type,
+                        status=existing_run.status,
+                        requested_count=existing_run.requested_count,
+                        ingested_count=existing_run.ingested_count,
+                        skipped_count=existing_run.skipped_count,
+                        error_count=existing_run.error_count,
+                        idempotent_replay=True,
+                        failure_category=existing_run.failure_category,
+                        error_summary=existing_run.error_summary,
+                    )
+
+            run_row = MarketDataSyncRun(
+                id=uuid4(),
+                user_id=user_id,
+                provider_id=provider_id,
+                run_type=run_type,
+                status="RUNNING",
+                requested_count=requested_count,
+                from_date=from_date,
+                to_date=to_date,
+                sanitized_params_json={
+                    "run_type": run_type,
+                    "instrument_count": len(unique_insts),
+                    "fx_pair_count": len(unique_pairs),
+                    "from_date": from_date.isoformat(),
+                    "to_date": to_date.isoformat(),
+                    "fail_fast": fail_fast,
+                },
+                request_sha256=req_sha,
+                idempotency_key=idempotency_key,
+                provider_version=adapter.provider_version,
+                started_at=now,
+                heartbeat_at=now,
+            )
+            db.add(run_row)
+            try:
+                await db.commit()
+                run_id = run_row.id
+            except IntegrityError as exc:
+                await db.rollback()
+                if idempotency_key is None:
+                    raise
+                winner = (
+                    await db.execute(
+                        select(MarketDataSyncRun).where(
+                            MarketDataSyncRun.user_id == user_id,
+                            MarketDataSyncRun.provider_id == provider_id,
+                            MarketDataSyncRun.idempotency_key == idempotency_key,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if winner is None:
+                    raise ConflictError("Concurrent sync run conflict.") from exc
+                if winner.request_sha256 != req_sha:
+                    raise ConflictError(
+                        "Idempotency-Key reused with different sync request parameters."
+                    ) from exc
+                return SyncRunResult(
+                    sync_run_id=winner.id,
+                    provider_code=provider_code,
+                    run_type=winner.run_type,
+                    status=winner.status,
+                    requested_count=winner.requested_count,
+                    ingested_count=winner.ingested_count,
+                    skipped_count=winner.skipped_count,
+                    error_count=winner.error_count,
+                    idempotent_replay=True,
+                    failure_category=winner.failure_category,
+                    error_summary=winner.error_summary,
+                )
+
+            # Resolve credentials & symbols after RUNNING row is durably committed.
+            try:
+                cred = await ProviderCredentialResolver(
+                    db, self._keyring, session_factory=self._session_factory
+                ).resolve_for_provider(provider=prov, user_id=user_id)
+                api_key = cred.api_key
+                if run_type == "PRICES":
+                    symbol_map = await InstrumentSymbolResolver(db).resolve_external_symbols(
+                        instrument_ids=unique_insts,
+                        preferred_id_types=preferred_id_types,
+                        as_of_date=to_date,
+                    )
+            except Exception as exc:
+                await self._mark_run_failed(
+                    run_id=run_id,
+                    failure_category=getattr(exc, "failure_category", "PREFLIGHT_ERROR"),
+                    error_summary=str(exc),
+                )
+                raise
+
+        # 2. Outbound provider fetch (strictly outside any DB transaction/lock).
+        fetched_prices: list[NormalizedPriceQuote] = []
+        fetched_fx: list[NormalizedFxQuote] = []
+        try:
+            if run_type == "PRICES":
+                fetched_prices = await self._resilience.execute_with_retry(
+                    provider_id=provider_id,
+                    operation=lambda: adapter.fetch_prices(
+                        provider_id=provider_id,
+                        symbols=symbol_map,
+                        from_date=from_date,
+                        to_date=to_date,
+                        api_key=api_key,
+                    ),
+                )
+            else:
+                fetched_fx = await self._resilience.execute_with_retry(
+                    provider_id=provider_id,
+                    operation=lambda: adapter.fetch_fx_rates(
+                        provider_id=provider_id,
+                        pairs=unique_pairs,
+                        from_date=from_date,
+                        to_date=to_date,
+                        api_key=api_key,
+                    ),
+                )
+        except ProviderError as exc:
+            await self._mark_run_failed(
+                run_id=run_id,
+                failure_category=exc.failure_category,
+                error_summary=str(exc),
+            )
+            raise
+        except Exception as exc:
+            await self._mark_run_failed(
+                run_id=run_id,
+                failure_category="PROVIDER_FETCH_ERROR",
+                error_summary=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+
+        # 3. Savepoint-protected ingestion into PriceHistory / CurrencyExchangeRate.
+        ingested_count = 0
+        skipped_count = 0
+        error_count = 0
+        last_error: str | None = None
+
+        try:
+            from app.accounting.services.market_data_service import MarketDataService
+
+            async with self._session_factory() as db:
+                async with db.begin():
+                    md_svc = MarketDataService(db)
+                    if run_type == "PRICES":
+                        seen_insts: set[UUID] = set()
+                        for q in fetched_prices:
+                            try:
+                                async with db.begin_nested():
+                                    _, op_status = await md_svc.ingest_price_with_status(
+                                        req=IngestPriceRequest(
+                                            instrument_id=q.instrument_id,
+                                            provider_code=provider_code,
+                                            price_date=q.price_date,
+                                            price_timestamp=q.price_timestamp,
+                                            interval=q.interval,
+                                            price_type=q.price_type,
+                                            is_adjusted=q.is_adjusted,
+                                            open_price=q.open_price,
+                                            high_price=q.high_price,
+                                            low_price=q.low_price,
+                                            close_price=q.close_price,
+                                            volume=q.volume,
+                                            currency=q.currency,
+                                            fetched_at=q.fetched_at,
+                                        )
+                                    )
+                                seen_insts.add(q.instrument_id)
+                                if op_status == "skipped":
+                                    skipped_count += 1
+                                else:
+                                    ingested_count += 1
+                            except Exception as exc:
+                                if fail_fast:
+                                    raise
+                                error_count += 1
+                                last_error = f"{type(exc).__name__}: {exc}"
+                        # Any requested instrument with no returned quote counts as skipped if not errored.
+                        missing_cnt = max(
+                            0,
+                            requested_count - min(requested_count, len(seen_insts) + error_count),
+                        )
+                        skipped_count += missing_cnt
+                    else:
+                        seen_pairs: set[tuple[str, str]] = set()
+                        for fx in fetched_fx:
+                            try:
+                                async with db.begin_nested():
+                                    _, created = await md_svc.ingest_fx_rate(
+                                        req=IngestFxRateRequest(
+                                            base_currency=fx.base_currency,
+                                            quote_currency=fx.quote_currency,
+                                            rate=fx.rate,
+                                            rate_date=fx.rate_date,
+                                            rate_timestamp=fx.rate_timestamp,
+                                            rate_type=fx.rate_type,
+                                            provider_code=provider_code,
+                                            fetched_at=fx.fetched_at,
+                                        )
+                                    )
+                                seen_pairs.add((fx.base_currency, fx.quote_currency))
+                                if created:
+                                    ingested_count += 1
+                                else:
+                                    skipped_count += 1
+                            except Exception as exc:
+                                if fail_fast:
+                                    raise
+                                error_count += 1
+                                last_error = f"{type(exc).__name__}: {exc}"
+                        missing_cnt = max(
+                            0,
+                            requested_count - min(requested_count, len(seen_pairs) + error_count),
+                        )
+                        skipped_count += missing_cnt
+
+                    # Align terminal counts with ck_md_sync_terminal_counts:
+                    # For COMPLETED / PARTIAL, ingested + skipped + error must equal requested_count.
+                    # Normalize multi-date quote counts cleanly if > requested_count or < requested_count:
+                    done_utc = datetime.now(timezone.utc)
+                    final_status = (
+                        "FAILED"
+                        if ingested_count == 0 and skipped_count == 0 and error_count > 0
+                        else ("PARTIAL" if error_count > 0 else "COMPLETED")
+                    )
+                    # Note: if a multi-day backfill ingested > requested_count quotes, requested_count
+                    # represents the quote-batch items; adjust requested_count to exact processed total
+                    # for COMPLETED/PARTIAL when multi-day quotes are returned.
+                    total_processed = ingested_count + skipped_count + error_count
+                    await db.execute(
+                        update(MarketDataSyncRun)
+                        .where(MarketDataSyncRun.id == run_id)
+                        .values(
+                            status=final_status,
+                            requested_count=max(requested_count, total_processed)
+                            if final_status in ("COMPLETED", "PARTIAL")
+                            else requested_count,
+                            ingested_count=ingested_count,
+                            skipped_count=skipped_count,
+                            error_count=error_count,
+                            failure_category="PARTIAL_ITEM_ERRORS" if error_count > 0 else None,
+                            error_summary=last_error,
+                            completed_at=done_utc,
+                            heartbeat_at=done_utc,
+                        )
+                    )
+                    return SyncRunResult(
+                        sync_run_id=run_id,
+                        provider_code=provider_code,
+                        run_type=run_type,
+                        status=final_status,
+                        requested_count=max(requested_count, total_processed)
+                        if final_status in ("COMPLETED", "PARTIAL")
+                        else requested_count,
+                        ingested_count=ingested_count,
+                        skipped_count=skipped_count,
+                        error_count=error_count,
+                        idempotent_replay=False,
+                        failure_category="PARTIAL_ITEM_ERRORS" if error_count > 0 else None,
+                        error_summary=last_error,
+                    )
+        except Exception as exc:
+            # Ingestion transaction rolled back; persist FAILED audit in a separate transaction.
+            cat = (
+                "SSRF_BLOCKED"
+                if isinstance(exc, ProviderSsrfBlockedError)
+                else getattr(exc, "failure_category", "INGESTION_FAILED")
+            )
+            await self._mark_run_failed(
+                run_id=run_id,
+                failure_category=cat,
+                error_summary=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+
+    async def _mark_run_failed(
+        self,
+        *,
+        run_id: UUID,
+        failure_category: str,
+        error_summary: str,
+    ) -> None:
+        done_utc = datetime.now(timezone.utc)
+        async with self._session_factory() as err_db:
+            async with err_db.begin():
+                await err_db.execute(
+                    update(MarketDataSyncRun)
+                    .where(MarketDataSyncRun.id == run_id)
+                    .values(
+                        status="FAILED",
+                        failure_category=failure_category[:64],
+                        error_summary=error_summary[:2000],
+                        completed_at=done_utc,
+                        heartbeat_at=done_utc,
+                    )
+                )

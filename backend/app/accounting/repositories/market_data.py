@@ -3,13 +3,42 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.accounting.errors import PriceTypeConflictError, QuoteTieBreakConflictError
 from app.db.models.accounting import CurrencyExchangeRate, PriceHistory
 from app.db.models.connections import DataProvider
+
+_PRICE_TYPE_PRIORITY: dict[str, int] = {
+    "EOD_CLOSE": 4,
+    "DELAYED": 3,
+    "SPOT": 2,
+    "MANUAL": 1,
+}
+_EXCHANGE_PRICE_TYPES = frozenset({"EOD_CLOSE", "DELAYED", "SPOT"})
+
+
+def _canonical_price_row_digest(row: PriceHistory) -> str:
+    from app.accounting.services.market_data_providers.base import compute_quote_payload_sha256
+
+    return compute_quote_payload_sha256(
+        instrument_id=row.instrument_id,
+        provider_id=row.provider_id,
+        price_timestamp=row.price_timestamp,
+        interval=row.interval,
+        is_adjusted=row.is_adjusted,
+        price_type=row.price_type,
+        open_price=row.open_price,
+        high_price=row.high_price,
+        low_price=row.low_price,
+        close_price=row.close_price,
+        volume=row.volume,
+        currency=row.currency,
+    )
 
 
 class MarketDataRepository:
@@ -123,6 +152,13 @@ class MarketDataRepository:
 
     async def upsert_price(self, row: PriceHistory) -> tuple[PriceHistory, bool]:
         """Idempotently upsert a ``PriceHistory`` row and maintain ``is_latest`` atomically."""
+        saved, status = await self.upsert_price_with_status(row)
+        return saved, status == "inserted"
+
+    async def upsert_price_with_status(
+        self, row: PriceHistory
+    ) -> tuple[PriceHistory, Literal["inserted", "updated", "skipped"]]:
+        """Upsert ``PriceHistory`` enforcing price-type precedence & canonical tie-breaking."""
         await self.acquire_price_latest_lock(
             instrument_id=row.instrument_id, is_adjusted=row.is_adjusted
         )
@@ -142,6 +178,31 @@ class MarketDataRepository:
         )
 
         if existing is not None:
+            types_pair = {existing.price_type, row.price_type}
+            if "NAV" in types_pair and bool(types_pair & _EXCHANGE_PRICE_TYPES):
+                raise PriceTypeConflictError(
+                    f"Incompatible price_type collision: existing={existing.price_type!r}, "
+                    f"incoming={row.price_type!r}."
+                )
+
+            existing_prio = _PRICE_TYPE_PRIORITY.get(existing.price_type, 0)
+            incoming_prio = _PRICE_TYPE_PRIORITY.get(row.price_type, 0)
+
+            if incoming_prio < existing_prio:
+                return existing, "skipped"
+
+            if incoming_prio == existing_prio:
+                if row.fetched_at < existing.fetched_at:
+                    return existing, "skipped"
+                if row.fetched_at == existing.fetched_at:
+                    existing_digest = _canonical_price_row_digest(existing)
+                    incoming_digest = _canonical_price_row_digest(row)
+                    if incoming_digest == existing_digest:
+                        return existing, "skipped"
+                    raise QuoteTieBreakConflictError(
+                        "Equal-priority quote conflict at identical fetched_at with differing payload."
+                    )
+
             existing.price_date = row.price_date
             existing.price_type = row.price_type
             existing.open_price = row.open_price
@@ -166,7 +227,7 @@ class MarketDataRepository:
                 )
                 existing.is_latest = True
             await self._db.flush()
-            return existing, False
+            return existing, "updated"
 
         if should_be_latest:
             await self._db.execute(
@@ -184,7 +245,7 @@ class MarketDataRepository:
 
         self._db.add(row)
         await self._db.flush()
-        return row, True
+        return row, "inserted"
 
     async def get_fx_by_unique_key(
         self,

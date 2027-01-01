@@ -34,11 +34,22 @@ from app.accounting.services.market_data_providers.resilience import (
     DispatchPermit,
     ProviderResilienceCoordinator,
 )
+from app.accounting.services.market_data_providers.symbol_resolver import (
+    AmbiguousIdentifierError,
+    InstrumentSymbolResolver,
+)
+from app.accounting.services.market_data_providers.sync_service import (
+    MarketDataSyncService,
+    SyncRunResult,
+)
 
 __all__ = [
+    "AmbiguousIdentifierError",
     "DispatchPermit",
+    "InstrumentSymbolResolver",
     "KeyringSecretCipher",
     "MarketDataProviderAdapter",
+    "MarketDataSyncService",
     "NormalizedFxQuote",
     "NormalizedPriceQuote",
     "ProviderAuthError",
@@ -56,6 +67,7 @@ __all__ = [
     "ProviderTransientError",
     "ResolvedProviderCredential",
     "SecureProviderHttpClient",
+    "SyncRunResult",
     "compute_quote_payload_sha256",
     "validate_outbound_https_url",
     "validate_provider_capabilities",

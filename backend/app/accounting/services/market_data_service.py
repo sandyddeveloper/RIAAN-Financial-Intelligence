@@ -7,6 +7,7 @@ import json
 import re
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +33,7 @@ from app.accounting.schemas.market_data import (
     IngestPriceRequest,
     PriceHistoryOutput,
 )
+from app.accounting.services.market_data_providers.base import compute_quote_payload_sha256
 from app.accounting.types import validate_fx_currency_code, validate_iso_currency
 from app.core.exceptions import NotFoundError
 from app.db.models.accounting import CurrencyExchangeRate, PriceHistory
@@ -165,6 +167,13 @@ class MarketDataService:
 
     async def ingest_price(self, *, req: IngestPriceRequest) -> tuple[PriceHistoryOutput, bool]:
         """Validate, normalize, and idempotently ingest a single price quote."""
+        out, status = await self.ingest_price_with_status(req=req)
+        return out, status == "inserted"
+
+    async def ingest_price_with_status(
+        self, *, req: IngestPriceRequest
+    ) -> tuple[PriceHistoryOutput, Literal["inserted", "updated", "skipped"]]:
+        """Validate, normalize, and upsert a single price quote, returning operation status."""
         inst = await self._inst_repo.get_by_id(instrument_id=req.instrument_id)
         if inst is None or not inst.is_active:
             raise NotFoundError(f"FinancialInstrument {req.instrument_id} not found or inactive.")
@@ -227,26 +236,21 @@ class MarketDataService:
         if vol_dec is not None and vol_dec < Decimal("0"):
             raise InvalidFinancialValueError("volume must be non-negative.")
 
-        if req.checksum_sha256 is not None:
-            checksum = req.checksum_sha256.lower()
-            if not _SHA256_RE.fullmatch(checksum):
-                raise InvalidFinancialValueError("checksum_sha256 must be a 64-char hex SHA-256 digest.")
-        else:
-            checksum = _derive_price_checksum(
-                instrument_id=inst.id,
-                provider_code=provider.code,
-                price_date=req.price_date,
-                price_timestamp=price_ts,
-                interval=req.interval,
-                price_type=req.price_type,
-                is_adjusted=req.is_adjusted,
-                open_price=open_dec,
-                high_price=high_dec,
-                low_price=low_dec,
-                close_price=close_dec,
-                volume=vol_dec,
-                currency=currency,
-            )
+        # Always compute canonical SHA-256 over normalized quote fields (never trust caller digest).
+        checksum = compute_quote_payload_sha256(
+            instrument_id=inst.id,
+            provider_id=provider.id,
+            price_timestamp=price_ts,
+            interval=req.interval,
+            is_adjusted=req.is_adjusted,
+            price_type=req.price_type,
+            open_price=open_dec,
+            high_price=high_dec,
+            low_price=low_dec,
+            close_price=close_dec,
+            volume=vol_dec,
+            currency=currency,
+        )
 
         row = PriceHistory(
             instrument_id=inst.id,
@@ -267,12 +271,13 @@ class MarketDataService:
             parquet_ref=req.parquet_ref,
             checksum_sha256=checksum,
         )
-        saved, created = await self._repo.upsert_price(row)
-        await self._repo.touch_provider_last_success(
-            provider_id=provider.id, fetched_at=fetched_at
-        )
+        saved, op_status = await self._repo.upsert_price_with_status(row)
+        if op_status != "skipped":
+            await self._repo.touch_provider_last_success(
+                provider_id=provider.id, fetched_at=fetched_at
+            )
         await self._db.flush()
-        return _to_price_output(saved, provider_code=provider.code), created
+        return _to_price_output(saved, provider_code=provider.code), op_status
 
     async def ingest_fx_rate(self, *, req: IngestFxRateRequest) -> tuple[FxRateOutput, bool]:
         """Validate and idempotently ingest a directional FX rate (1 base = rate quote)."""

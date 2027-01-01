@@ -300,19 +300,21 @@ class ProviderResilienceCoordinator:
                     failure_category="RETRY_BUDGET_EXCEEDED",
                 )
 
+            class _OpTimeout(Exception):
+                pass
+
+            async def _run_op() -> T:
+                try:
+                    return await operation()
+                except TimeoutError as exc:
+                    raise _OpTimeout() from exc
+
             try:
-                result = await asyncio.wait_for(operation(), timeout=op_remaining)
+                result = await asyncio.wait_for(_run_op(), timeout=op_remaining)
             except asyncio.CancelledError:
                 await self.release_probe(permit=permit)
                 raise
-            except TimeoutError as exc:
-                if time.monotonic() >= deadline:
-                    err = ProviderTransientError(
-                        "Provider operation exceeded total retry budget.",
-                        failure_category="RETRY_BUDGET_EXCEEDED",
-                    )
-                    await self.record_failure(permit=permit, error=err)
-                    raise err from exc
+            except _OpTimeout as exc:
                 op_err = ProviderTransientError(
                     "Provider operation timed out.",
                     failure_category="OPERATION_TIMEOUT",
@@ -328,6 +330,13 @@ class ProviderResilienceCoordinator:
                 if delay > rem_after:
                     raise op_err from exc
                 await asyncio.sleep(delay)
+            except TimeoutError as exc:
+                err = ProviderTransientError(
+                    "Provider operation exceeded total retry budget.",
+                    failure_category="RETRY_BUDGET_EXCEEDED",
+                )
+                await self.record_failure(permit=permit, error=err)
+                raise err from exc
             except ProviderError as exc:
                 await self.record_failure(permit=permit, error=exc)
                 if not exc.is_transient or attempt >= max_attempts:

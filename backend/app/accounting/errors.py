@@ -56,3 +56,11 @@ class SettlementDateUnconfirmedError(AccountingError):
 
 class MissingPriceError(AccountingError):
     error_code = "MISSING_PRICE"
+
+
+class PriceTypeConflictError(InvalidFinancialValueError):
+    error_code = "PRICE_TYPE_CONFLICT"
+
+
+class QuoteTieBreakConflictError(ConflictError):
+    error_code = "QUOTE_TIE_BREAK_CONFLICT"
