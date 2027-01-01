@@ -292,3 +292,86 @@ async def test_a22_concurrent_rate_limit_circuit_breaker_and_probe_leases_pg(
             total_budget_seconds=0.05,
         )
     assert exc_budget.value.failure_category == "RETRY_BUDGET_EXCEEDED"
+
+    # 7. Concurrent half-open probes (max_half_open_probes=2): both completion orders
+    # Order A: Probe 1 succeeds (closes circuit) -> Probe 2 fails (counted as 1 normal closed failure)
+    prov_ho_a, _, _ = await _seed_provider(db_engine, rate_limit_rpm=50, max_half_open_probes=2)
+    t_ho = datetime.now(timezone.utc)
+    for _ in range(2):
+        p_t = await coord.acquire_dispatch_permit(provider_id=prov_ho_a, now_utc=t_ho)
+        await coord.record_failure(permit=p_t, error=ProviderTransientError("503"), now_utc=t_ho)
+    t_ho_open = t_ho + timedelta(seconds=65)
+    ho_p1 = await coord.acquire_dispatch_permit(provider_id=prov_ho_a, now_utc=t_ho_open)
+    ho_p2 = await coord.acquire_dispatch_permit(provider_id=prov_ho_a, now_utc=t_ho_open)
+    assert ho_p1.circuit_state == "half_open"
+    assert ho_p2.circuit_state == "half_open"
+    await coord.record_success(permit=ho_p1, now_utc=t_ho_open + timedelta(seconds=1))
+    await coord.record_failure(
+        permit=ho_p2,
+        error=ProviderTransientError("503"),
+        now_utc=t_ho_open + timedelta(seconds=2),
+    )
+    async with factory() as s:
+        p_a = (await s.execute(select(DataProvider).where(DataProvider.id == prov_ho_a))).scalar_one()
+        assert p_a.circuit_state == "closed"
+        assert p_a.consecutive_failures == 1
+
+    # Order B: Probe 1 fails (re-opens circuit) -> Probe 2 succeeds (stays 'open', fail-closed)
+    prov_ho_b, _, _ = await _seed_provider(db_engine, rate_limit_rpm=50, max_half_open_probes=2)
+    for _ in range(2):
+        p_t = await coord.acquire_dispatch_permit(provider_id=prov_ho_b, now_utc=t_ho)
+        await coord.record_failure(permit=p_t, error=ProviderTransientError("503"), now_utc=t_ho)
+    ho_b1 = await coord.acquire_dispatch_permit(provider_id=prov_ho_b, now_utc=t_ho_open)
+    ho_b2 = await coord.acquire_dispatch_permit(provider_id=prov_ho_b, now_utc=t_ho_open)
+    await coord.record_failure(
+        permit=ho_b1,
+        error=ProviderTransientError("503"),
+        now_utc=t_ho_open + timedelta(seconds=1),
+    )
+    await coord.record_success(permit=ho_b2, now_utc=t_ho_open + timedelta(seconds=2))
+    async with factory() as s:
+        p_b = (await s.execute(select(DataProvider).where(DataProvider.id == prov_ho_b))).scalar_one()
+        assert p_b.circuit_state == "open"
+        assert p_b.cooldown_until is not None
+
+    # 8. Operation's own TimeoutError before deadline -> OPERATION_TIMEOUT (retried) & delayed permit -> RETRY_BUDGET_EXCEEDED
+    prov_to_id, _, _ = await _seed_provider(db_engine, rate_limit_rpm=50)
+    to_calls = 0
+
+    async def _op_timeout_then_ok() -> str:
+        nonlocal to_calls
+        to_calls += 1
+        if to_calls == 1:
+            raise TimeoutError("socket read timeout")
+        return "recovered"
+
+    assert (
+        await coord_retry.execute_with_retry(
+            provider_id=prov_to_id,
+            operation=_op_timeout_then_ok,
+            max_attempts=2,
+            base_backoff_seconds=0.01,
+            max_backoff_seconds=0.01,
+            total_budget_seconds=5.0,
+        )
+        == "recovered"
+    )
+    assert to_calls == 2
+
+    # Delayed permit acquisition exceeding total_budget_seconds -> RETRY_BUDGET_EXCEEDED
+    orig_acquire = coord_retry.acquire_dispatch_permit
+
+    async def _slow_acquire(*, provider_id: UUID, now_utc: datetime | None = None):
+        await asyncio.sleep(0.25)
+        return await orig_acquire(provider_id=provider_id, now_utc=now_utc)
+
+    coord_slow = ProviderResilienceCoordinator(factory, failure_threshold=5)
+    coord_slow.acquire_dispatch_permit = _slow_acquire  # type: ignore[method-assign]
+    with pytest.raises(ProviderTransientError) as exc_permit_to:
+        await coord_slow.execute_with_retry(
+            provider_id=prov_to_id,
+            operation=_op_timeout_then_ok,
+            max_attempts=2,
+            total_budget_seconds=0.05,
+        )
+    assert exc_permit_to.value.failure_category == "RETRY_BUDGET_EXCEEDED"

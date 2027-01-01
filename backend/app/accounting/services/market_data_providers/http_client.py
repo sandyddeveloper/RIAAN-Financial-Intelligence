@@ -15,8 +15,8 @@ from app.accounting.services.market_data_providers.errors import (
     ProviderAuthError,
     ProviderDataValidationError,
     ProviderRateLimitError,
+    ProviderResourceNotFoundError,
     ProviderSsrfBlockedError,
-    ProviderSymbolNotFoundError,
     ProviderTransientError,
 )
 
@@ -218,7 +218,7 @@ class SecureProviderHttpClient:
                 status_code=response.status_code,
             )
         if response.status_code == 404:
-            raise ProviderSymbolNotFoundError(
+            raise ProviderResourceNotFoundError(
                 f"Provider resource not found (404) for {safe_url}."
             )
         if response.status_code == 408:

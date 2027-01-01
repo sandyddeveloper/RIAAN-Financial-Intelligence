@@ -18,8 +18,8 @@ from app.accounting.services.market_data_providers import (
     ProviderCredentialDecryptionError,
     ProviderDataValidationError,
     ProviderRateLimitError,
+    ProviderResourceNotFoundError,
     ProviderSsrfBlockedError,
-    ProviderSymbolNotFoundError,
     ProviderTransientError,
     SecureProviderHttpClient,
     validate_provider_capabilities,
@@ -232,7 +232,7 @@ async def test_secure_http_client_ssrf_pinning_redirects_and_redaction() -> None
         await client.get_json("https://api.example.com/rate-limit")
     assert exc_429.value.retry_after_seconds == 2.0
 
-    with pytest.raises(ProviderSymbolNotFoundError) as exc_404:
+    with pytest.raises(ProviderResourceNotFoundError) as exc_404:
         await client.get_json("https://api.example.com/not-found")
     assert exc_404.value.is_transient is False
     assert exc_404.value.trips_circuit is False

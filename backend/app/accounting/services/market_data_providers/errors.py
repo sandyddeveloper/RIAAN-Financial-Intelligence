@@ -109,6 +109,18 @@ class ProviderSymbolNotFoundError(ProviderError):
         )
 
 
+class ProviderResourceNotFoundError(ProviderError):
+    """Generic HTTP 404 resource-not-found error (adapter decides if symbol is missing)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            message,
+            is_transient=False,
+            trips_circuit=False,
+            failure_category="RESOURCE_NOT_FOUND",
+        )
+
+
 class ProviderDataValidationError(ProviderError):
     """Provider returned malformed, non-Decimal, or OHLC-inconsistent quote data."""
 

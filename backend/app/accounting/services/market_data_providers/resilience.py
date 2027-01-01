@@ -216,8 +216,14 @@ class ProviderResilienceCoordinator:
                 if prov is not None and error.trips_circuit:
                     prov.last_failure_at = now
                     prov.consecutive_failures += 1
+                    # Fail-closed half-open policy:
+                    # - If still half_open, a probe failure immediately re-opens the circuit.
+                    # - If another concurrent probe already closed it, treat as a normal closed failure.
                     if (
-                        permit.circuit_state == "half_open"
+                        (
+                            prov.circuit_state == "half_open"
+                            and permit.circuit_state == "half_open"
+                        )
                         or prov.consecutive_failures >= self._failure_threshold
                     ):
                         prov.circuit_state = "open"
@@ -275,22 +281,53 @@ class ProviderResilienceCoordinator:
                     failure_category="RETRY_BUDGET_EXCEEDED",
                 )
             attempt += 1
-            permit = await self.acquire_dispatch_permit(provider_id=provider_id)
             try:
-                op_remaining = deadline - time.monotonic()
-                if op_remaining <= 0:
-                    raise TimeoutError()
+                permit = await asyncio.wait_for(
+                    self.acquire_dispatch_permit(provider_id=provider_id),
+                    timeout=remaining,
+                )
+            except TimeoutError as exc:
+                raise ProviderTransientError(
+                    "Provider permit acquisition exceeded total retry budget.",
+                    failure_category="RETRY_BUDGET_EXCEEDED",
+                ) from exc
+
+            op_remaining = deadline - time.monotonic()
+            if op_remaining <= 0:
+                await self.release_probe(permit=permit)
+                raise ProviderTransientError(
+                    "Provider retry budget exhausted after permit acquisition.",
+                    failure_category="RETRY_BUDGET_EXCEEDED",
+                )
+
+            try:
                 result = await asyncio.wait_for(operation(), timeout=op_remaining)
             except asyncio.CancelledError:
                 await self.release_probe(permit=permit)
                 raise
             except TimeoutError as exc:
-                err = ProviderTransientError(
-                    "Provider operation exceeded total retry budget.",
-                    failure_category="RETRY_BUDGET_EXCEEDED",
+                if time.monotonic() >= deadline:
+                    err = ProviderTransientError(
+                        "Provider operation exceeded total retry budget.",
+                        failure_category="RETRY_BUDGET_EXCEEDED",
+                    )
+                    await self.record_failure(permit=permit, error=err)
+                    raise err from exc
+                op_err = ProviderTransientError(
+                    "Provider operation timed out.",
+                    failure_category="OPERATION_TIMEOUT",
                 )
-                await self.record_failure(permit=permit, error=err)
-                raise err from exc
+                await self.record_failure(permit=permit, error=op_err)
+                if attempt >= max_attempts:
+                    raise op_err from exc
+                rem_after = deadline - time.monotonic()
+                if rem_after <= 0:
+                    raise op_err from exc
+                cap = min(max_backoff_seconds, base_backoff_seconds * (2 ** (attempt - 1)))
+                delay = random.uniform(0.0, cap)
+                if delay > rem_after:
+                    raise op_err from exc
+                await asyncio.sleep(delay)
             except ProviderError as exc:
                 await self.record_failure(permit=permit, error=exc)
                 if not exc.is_transient or attempt >= max_attempts:
