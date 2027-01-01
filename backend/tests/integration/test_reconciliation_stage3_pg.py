@@ -562,7 +562,7 @@ async def test_stage3_selective_commit_rollback_and_3way_reconciliation_pg(
             assert [r.status for r in recs_inb] == ["VALID", "DUPLICATE_SUSPECTED"]
             await s.commit()
 
-        # Reversal on 2026-12-03 nets cleanly on/after 2026-12-03 while 2026-12-01 remains 50000.
+        # Reversal effective today (after 2026-12-03): 2026-12-04 keeps 52500, while today nets to 50000.
         async with factory() as s:
             dep_tmp = await PostingService(s).post_transaction(
                 PostTransactionCommand(
@@ -596,7 +596,7 @@ async def test_stage3_selective_commit_rollback_and_3way_reconciliation_pg(
                     ),
                 )
             )
-            await ReversalService(s).reverse_transaction(
+            rev_res = await ReversalService(s).reverse_transaction(
                 ReverseTransactionCommand(
                     user_id=user_id,
                     portfolio_id=portfolio_id,
@@ -604,12 +604,17 @@ async def test_stage3_selective_commit_rollback_and_3way_reconciliation_pg(
                     notes="Reverse temporary deposit",
                 )
             )
+            rev_txn = await s.get(Transaction, rev_res.transaction_id)
+            assert rev_txn is not None
+            rev_eff_date = rev_txn.effective_at.astimezone(timezone.utc).date()
+
             acct = await s.get(Account, account_id)
             assert acct is not None
-            acct.external_ref_masked = "FOLIO-REAL-1"
+            # Realistic masked ref alone must remain UNVERIFIED, never MISMATCH.
+            acct.external_ref_masked = "****1234"
             await s.flush()
 
-            rev_check = await ReconciliationService(s).run_reconciliation(
+            pre_and_masked = await ReconciliationService(s).run_reconciliation(
                 user_id=user_id,
                 portfolio_id=portfolio_id,
                 items=[
@@ -617,7 +622,7 @@ async def test_stage3_selective_commit_rollback_and_3way_reconciliation_pg(
                         reconciliation_scope="CASH_BALANCE",
                         source_side="broker_statement",
                         statement_date=date(2026, 12, 4),
-                        external_value=Decimal("50000.00"),
+                        external_value=Decimal("52500.00"),
                         account_id=account_id,
                         unit_or_currency="INR",
                     ),
@@ -628,14 +633,46 @@ async def test_stage3_selective_commit_rollback_and_3way_reconciliation_pg(
                         external_value=Decimal("5"),
                         account_id=account_id,
                         instrument_id=inst_id,
+                        external_position_key="FOLIO-1234",
+                        unit_or_currency="SHARES",
+                    ),
+                ],
+            )
+            assert pre_and_masked[0].status == "MATCHED"
+            assert pre_and_masked[0].ledger_value == Decimal("52500.000000000000")
+            assert pre_and_masked[1].folio_verification_status == "UNVERIFIED"
+
+            # Now set full folio metadata and verify MISMATCH + post-reversal cash netting.
+            acct.metadata_json = {"folio": "FOLIO-REAL-1"}
+            await s.flush()
+
+            post_and_mismatch = await ReconciliationService(s).run_reconciliation(
+                user_id=user_id,
+                portfolio_id=portfolio_id,
+                items=[
+                    ExternalReconciliationInput(
+                        reconciliation_scope="CASH_BALANCE",
+                        source_side="broker_statement",
+                        statement_date=rev_eff_date,
+                        external_value=Decimal("38350.00"),
+                        account_id=account_id,
+                        unit_or_currency="INR",
+                    ),
+                    ExternalReconciliationInput(
+                        reconciliation_scope="FOLIO_MISMATCH",
+                        source_side="cas_cams",
+                        statement_date=date(2026, 12, 29),
+                        external_value=Decimal("5"),
+                        account_id=account_id,
+                        instrument_id=inst_id,
                         external_position_key="FOLIO-OTHER-2",
                         unit_or_currency="SHARES",
                     ),
                 ],
             )
-            assert rev_check[0].status == "MATCHED"
-            assert rev_check[0].ledger_value == Decimal("50000.000000000000")
-            assert rev_check[1].folio_verification_status == "MISMATCH"
+            assert post_and_mismatch[0].status == "MATCHED"
+            assert post_and_mismatch[0].ledger_value == Decimal("38350.000000000000")
+            assert post_and_mismatch[1].folio_verification_status == "MISMATCH"
             await s.commit()
 
         async with factory() as s:

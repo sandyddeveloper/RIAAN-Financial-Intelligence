@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, exists, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -383,8 +383,18 @@ class ReconciliationService:
     ) -> Decimal | None:
         if not currency:
             return None
-        # Apply original and reversal entries according to their own trade_date <= as_of_date
-        # so pre-reversal historical balances remain accurate.
+        end_of_as_of_utc = datetime(
+            as_of_date.year,
+            as_of_date.month,
+            as_of_date.day,
+            23,
+            59,
+            59,
+            999999,
+            tzinfo=timezone.utc,
+        )
+        # Apply non-reversal entries by trade_date <= as_of_date, and reversal entries
+        # by their effective_at timestamp so historical pre-reversal balances remain intact.
         stmt = (
             select(
                 func.coalesce(
@@ -402,7 +412,16 @@ class ReconciliationService:
                 Transaction.user_id == user_id,
                 Transaction.portfolio_id == portfolio_id,
                 Transaction.status == "posted",
-                Transaction.trade_date <= as_of_date,
+                or_(
+                    and_(
+                        Transaction.is_reversal.is_(False),
+                        Transaction.trade_date <= as_of_date,
+                    ),
+                    and_(
+                        Transaction.is_reversal.is_(True),
+                        Transaction.effective_at <= end_of_as_of_utc,
+                    ),
+                ),
                 TransactionEntry.entry_account_type == "CASH",
                 TransactionEntry.currency == currency.upper(),
             )
@@ -555,20 +574,31 @@ class ReconciliationService:
                     else None
                 )
                 internal_folio = None
+                internal_folio_sha256 = None
                 if acct is not None:
-                    internal_folio = (
-                        (acct.metadata_json or {}).get("folio")
-                        or acct.external_ref_masked
-                    )
-                if not internal_folio or not item.external_position_key:
-                    folio_status = "UNVERIFIED"
-                elif (
-                    str(internal_folio).strip().upper()
-                    == item.external_position_key.strip().upper()
+                    meta = acct.metadata_json or {}
+                    internal_folio = meta.get("folio")
+                    internal_folio_sha256 = meta.get("folio_sha256")
+                if not item.external_position_key or (
+                    not internal_folio and not internal_folio_sha256
                 ):
-                    folio_status = "MATCHED"
+                    folio_status = "UNVERIFIED"
+                elif internal_folio:
+                    folio_status = (
+                        "MATCHED"
+                        if str(internal_folio).strip().upper()
+                        == item.external_position_key.strip().upper()
+                        else "MISMATCH"
+                    )
                 else:
-                    folio_status = "MISMATCH"
+                    ext_hash = hashlib.sha256(
+                        item.external_position_key.strip().upper().encode("utf-8")
+                    ).hexdigest()
+                    folio_status = (
+                        "MATCHED"
+                        if ext_hash == str(internal_folio_sha256).strip().lower()
+                        else "MISMATCH"
+                    )
             else:
                 ledger_val = None
 
