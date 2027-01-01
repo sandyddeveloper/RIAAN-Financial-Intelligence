@@ -19,6 +19,7 @@ from app.accounting.services.market_data_providers import (
     MarketDataSyncService,
     NormalizedFxQuote,
     NormalizedPriceQuote,
+    ProviderDataValidationError,
     ProviderHealthReport,
     ProviderSymbolNotFoundError,
     ProviderTransientError,
@@ -672,3 +673,260 @@ async def test_a23_sync_orchestration_idempotency_recovery_and_failure_audit_pg(
             )
         ).scalars().all()
         assert len(fx_rows) == 1
+
+
+async def test_a23_rev1_scope_validation_id_types_hash_heartbeat_and_duplicates_pg(
+    db_engine: AsyncEngine,
+) -> None:
+    uid, prov_id, prov_code, inst1_id, inst2_id = await _seed_a23_context(db_engine)
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+    keyring = KeyringSecretCipher({1: Fernet.generate_key().decode("utf-8")}, primary_version=1)
+    svc = MarketDataSyncService(
+        factory,
+        keyring=keyring,
+        stale_run_seconds=0.12,
+        heartbeat_interval_seconds=0.04,
+    )
+
+    async with factory() as s:
+        s.add_all(
+            [
+                InstrumentIdentifier(
+                    instrument_id=inst1_id,
+                    id_type="nse_symbol",
+                    id_value="TCS_R1",
+                    effective_from=date(2020, 1, 1),
+                ),
+                InstrumentIdentifier(
+                    instrument_id=inst1_id,
+                    id_type="isin",
+                    id_value=f"INE{inst1_id.hex[:9].upper()}",
+                    effective_from=date(2020, 1, 1),
+                ),
+            ]
+        )
+        await s.commit()
+
+    ts = datetime(2025, 4, 1, 10, 0, tzinfo=timezone.utc)
+    fetched = datetime(2025, 4, 1, 10, 5, tzinfo=timezone.utc)
+
+    # 1. Unexpected instrument ID rejected & never persisted
+    unreq_adapter = _FakeAdapter(
+        provider_code=prov_code,
+        prices=[
+            NormalizedPriceQuote(
+                instrument_id=inst2_id,  # inst2 was NOT requested
+                provider_id=prov_id,
+                price_date=date(2025, 4, 1),
+                price_timestamp=ts,
+                interval="1D",
+                price_type="EOD_CLOSE",
+                is_adjusted=False,
+                close_price=Decimal("500"),
+                currency="INR",
+                fetched_at=fetched,
+            )
+        ],
+    )
+    with pytest.raises(ProviderDataValidationError):
+        await svc.sync_prices(
+            user_id=uid,
+            adapter=unreq_adapter,
+            instrument_ids=[inst1_id],
+            preferred_id_types=("nse_symbol",),
+            from_date=date(2025, 4, 1),
+            to_date=date(2025, 4, 1),
+        )
+
+    # 2. Out-of-range price_date rejected & never persisted
+    oob_adapter = _FakeAdapter(
+        provider_code=prov_code,
+        prices=[
+            NormalizedPriceQuote(
+                instrument_id=inst1_id,
+                provider_id=prov_id,
+                price_date=date(2025, 4, 5),  # outside 2025-04-01..2025-04-02
+                price_timestamp=ts + timedelta(days=4),
+                interval="1D",
+                price_type="EOD_CLOSE",
+                is_adjusted=False,
+                close_price=Decimal("500"),
+                currency="INR",
+                fetched_at=fetched,
+            )
+        ],
+    )
+    with pytest.raises(ProviderDataValidationError):
+        await svc.sync_prices(
+            user_id=uid,
+            adapter=oob_adapter,
+            instrument_ids=[inst1_id],
+            preferred_id_types=("nse_symbol",),
+            from_date=date(2025, 4, 1),
+            to_date=date(2025, 4, 2),
+        )
+
+    # 3. Unexpected FX pair rejected & never persisted
+    bad_fx_adapter = _FakeAdapter(
+        provider_code=prov_code,
+        fx=[
+            NormalizedFxQuote(
+                base_currency="EUR",  # EUR/INR was NOT requested
+                quote_currency="INR",
+                rate=Decimal("90"),
+                rate_date=date(2025, 4, 1),
+                rate_timestamp=ts,
+                rate_type="REFERENCE_EOD",
+                provider_id=prov_id,
+                fetched_at=fetched,
+            )
+        ],
+    )
+    with pytest.raises(ProviderDataValidationError):
+        await svc.sync_fx_rates(
+            user_id=uid,
+            adapter=bad_fx_adapter,
+            fx_pairs=[("USD", "INR")],
+            from_date=date(2025, 4, 1),
+            to_date=date(2025, 4, 1),
+        )
+
+    # 4. Duplicate quote identity in single response rejected
+    dup_adapter = _FakeAdapter(
+        provider_code=prov_code,
+        prices=[
+            NormalizedPriceQuote(
+                instrument_id=inst1_id,
+                provider_id=prov_id,
+                price_date=date(2025, 4, 1),
+                price_timestamp=ts,
+                interval="1D",
+                price_type="EOD_CLOSE",
+                is_adjusted=False,
+                close_price=Decimal("500"),
+                currency="INR",
+                fetched_at=fetched,
+            ),
+            NormalizedPriceQuote(
+                instrument_id=inst1_id,
+                provider_id=prov_id,
+                price_date=date(2025, 4, 1),
+                price_timestamp=ts,
+                interval="1D",
+                price_type="EOD_CLOSE",
+                is_adjusted=False,
+                close_price=Decimal("505"),
+                currency="INR",
+                fetched_at=fetched,
+            ),
+        ],
+    )
+    with pytest.raises(ProviderDataValidationError):
+        await svc.sync_prices(
+            user_id=uid,
+            adapter=dup_adapter,
+            instrument_ids=[inst1_id],
+            preferred_id_types=("nse_symbol",),
+            from_date=date(2025, 4, 1),
+            to_date=date(2025, 4, 1),
+        )
+
+    async with factory() as s:
+        assert (
+            await s.execute(select(PriceHistory).where(PriceHistory.provider_id == prov_id))
+        ).scalars().all() == []
+        assert (
+            await s.execute(
+                select(CurrencyExchangeRate).where(CurrencyExchangeRate.provider_id == prov_id)
+            )
+        ).scalars().all() == []
+
+    # 5. Multi-date sync + active heartbeat survival past stale_run_seconds + preferred_id_types hash
+    class _SlowMultiDateAdapter(_FakeAdapter):
+        async def fetch_prices(self, **kwargs):  # type: ignore[override]
+            await asyncio.sleep(0.22)  # > stale_run_seconds (0.12s), kept alive by 0.04s heartbeat
+            return await super().fetch_prices(**kwargs)
+
+    slow_multi = _SlowMultiDateAdapter(
+        provider_code=prov_code,
+        prices=[
+            NormalizedPriceQuote(
+                instrument_id=inst1_id,
+                provider_id=prov_id,
+                price_date=date(2025, 4, 1),
+                price_timestamp=ts,
+                interval="1D",
+                price_type="EOD_CLOSE",
+                is_adjusted=False,
+                close_price=Decimal("510"),
+                currency="INR",
+                fetched_at=fetched,
+            ),
+            NormalizedPriceQuote(
+                instrument_id=inst1_id,
+                provider_id=prov_id,
+                price_date=date(2025, 4, 2),
+                price_timestamp=ts + timedelta(days=1),
+                interval="1D",
+                price_type="EOD_CLOSE",
+                is_adjusted=False,
+                close_price=Decimal("520"),
+                currency="INR",
+                fetched_at=fetched,
+            ),
+        ],
+    )
+    fast_fx = _FakeAdapter(
+        provider_code=prov_code,
+        fx=[
+            NormalizedFxQuote(
+                base_currency="USD",
+                quote_currency="INR",
+                rate=Decimal("84.50"),
+                rate_date=date(2025, 4, 1),
+                rate_timestamp=ts,
+                rate_type="REFERENCE_EOD",
+                provider_id=prov_id,
+                fetched_at=fetched,
+            )
+        ],
+    )
+
+    async def _delayed_concurrent_fx():
+        await asyncio.sleep(0.14)  # starts after stale_run_seconds while slow_multi is still fetching
+        return await svc.sync_fx_rates(
+            user_id=uid,
+            adapter=fast_fx,
+            fx_pairs=[("USD", "INR")],
+            from_date=date(2025, 4, 1),
+            to_date=date(2025, 4, 1),
+        )
+
+    res_multi, res_fx = await asyncio.gather(
+        svc.sync_prices(
+            user_id=uid,
+            adapter=slow_multi,
+            instrument_ids=[inst1_id],
+            preferred_id_types=("nse_symbol",),
+            from_date=date(2025, 4, 1),
+            to_date=date(2025, 4, 2),
+            idempotency_key="a23-r1-multi",
+        ),
+        _delayed_concurrent_fx(),
+    )
+    assert res_multi.status == "COMPLETED"
+    assert res_multi.requested_count == 2
+    assert res_multi.ingested_count == 2
+    assert res_fx.status == "COMPLETED"
+
+    # Reusing same idempotency_key with different preferred_id_types -> 409 Conflict
+    with pytest.raises(ConflictError):
+        await svc.sync_prices(
+            user_id=uid,
+            adapter=slow_multi,
+            instrument_ids=[inst1_id],
+            preferred_id_types=("isin",),
+            from_date=date(2025, 4, 1),
+            to_date=date(2025, 4, 2),
+            idempotency_key="a23-r1-multi",
+        )

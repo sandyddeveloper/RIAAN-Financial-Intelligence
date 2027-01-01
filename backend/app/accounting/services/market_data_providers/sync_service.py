@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ from app.accounting.services.market_data_providers.credentials import (
     ProviderCredentialResolver,
 )
 from app.accounting.services.market_data_providers.errors import (
+    ProviderDataValidationError,
     ProviderError,
     ProviderSsrfBlockedError,
 )
@@ -46,6 +48,7 @@ def _compute_sync_request_sha256(
     *,
     run_type: str,
     instrument_ids: list[UUID],
+    preferred_id_types: tuple[str, ...],
     fx_pairs: list[tuple[str, str]],
     from_date: date,
     to_date: date,
@@ -54,6 +57,7 @@ def _compute_sync_request_sha256(
     payload = {
         "run_type": run_type,
         "instrument_ids": sorted(str(i) for i in instrument_ids),
+        "preferred_id_types": [t.strip().lower() for t in preferred_id_types],
         "fx_pairs": sorted([f"{b.upper()}/{q.upper()}" for b, q in fx_pairs]),
         "from_date": from_date.isoformat(),
         "to_date": to_date.isoformat(),
@@ -87,10 +91,14 @@ class MarketDataSyncService:
         *,
         keyring: KeyringSecretCipher,
         resilience: ProviderResilienceCoordinator | None = None,
+        stale_run_seconds: float = _STALE_RUN_MINUTES * 60.0,
+        heartbeat_interval_seconds: float = 30.0,
     ) -> None:
         self._session_factory = session_factory
         self._keyring = keyring
         self._resilience = resilience or ProviderResilienceCoordinator(session_factory)
+        self._stale_run_seconds = stale_run_seconds
+        self._heartbeat_interval_seconds = heartbeat_interval_seconds
 
     async def sync_prices(
         self,
@@ -169,6 +177,7 @@ class MarketDataSyncService:
         req_sha = _compute_sync_request_sha256(
             run_type=run_type,
             instrument_ids=unique_insts,
+            preferred_id_types=preferred_id_types,
             fx_pairs=unique_pairs,
             from_date=from_date,
             to_date=to_date,
@@ -213,7 +222,7 @@ class MarketDataSyncService:
                 )
 
             # Guarded stale-run recovery: only transitions runs whose heartbeat is stale.
-            stale_cutoff = now - timedelta(minutes=_STALE_RUN_MINUTES)
+            stale_cutoff = now - timedelta(seconds=self._stale_run_seconds)
             await db.execute(
                 update(MarketDataSyncRun)
                 .where(
@@ -272,6 +281,7 @@ class MarketDataSyncService:
                 sanitized_params_json={
                     "run_type": run_type,
                     "instrument_count": len(unique_insts),
+                    "preferred_id_types": [t.strip().lower() for t in preferred_id_types],
                     "fx_pair_count": len(unique_pairs),
                     "from_date": from_date.isoformat(),
                     "to_date": to_date.isoformat(),
@@ -340,54 +350,98 @@ class MarketDataSyncService:
                 )
                 raise
 
-        # 2. Outbound provider fetch (strictly outside any DB transaction/lock).
+        # 2. Outbound provider fetch (strictly outside any DB transaction/lock), kept alive by heartbeat.
         fetched_prices: list[NormalizedPriceQuote] = []
         fetched_fx: list[NormalizedFxQuote] = []
+        hb_stop = asyncio.Event()
+        hb_task = asyncio.create_task(self._heartbeat_loop(run_id=run_id, stop_event=hb_stop))
         try:
+            try:
+                if run_type == "PRICES":
+                    fetched_prices = await self._resilience.execute_with_retry(
+                        provider_id=provider_id,
+                        operation=lambda: adapter.fetch_prices(
+                            provider_id=provider_id,
+                            symbols=symbol_map,
+                            from_date=from_date,
+                            to_date=to_date,
+                            api_key=api_key,
+                        ),
+                    )
+                else:
+                    fetched_fx = await self._resilience.execute_with_retry(
+                        provider_id=provider_id,
+                        operation=lambda: adapter.fetch_fx_rates(
+                            provider_id=provider_id,
+                            pairs=unique_pairs,
+                            from_date=from_date,
+                            to_date=to_date,
+                            api_key=api_key,
+                        ),
+                    )
+            except ProviderError as exc:
+                await self._mark_run_failed(
+                    run_id=run_id,
+                    failure_category=exc.failure_category,
+                    error_summary=str(exc),
+                )
+                raise
+            except Exception as exc:
+                await self._mark_run_failed(
+                    run_id=run_id,
+                    failure_category="PROVIDER_FETCH_ERROR",
+                    error_summary=f"{type(exc).__name__}: {exc}",
+                )
+                raise
+
+            # 2b. Validate response scope (instruments/pairs, date range) & duplicate quote identities
+            #     before touching the database so unexpected/duplicate records are never persisted.
             if run_type == "PRICES":
-                fetched_prices = await self._resilience.execute_with_retry(
-                    provider_id=provider_id,
-                    operation=lambda: adapter.fetch_prices(
-                        provider_id=provider_id,
-                        symbols=symbol_map,
-                        from_date=from_date,
-                        to_date=to_date,
-                        api_key=api_key,
-                    ),
-                )
+                requested_inst_set = set(unique_insts)
+                seen_quote_keys: set[tuple[UUID, datetime, str, bool]] = set()
+                for q in fetched_prices:
+                    if q.instrument_id not in requested_inst_set:
+                        raise ProviderDataValidationError(
+                            f"Provider returned unrequested instrument {q.instrument_id}."
+                        )
+                    if not (from_date <= q.price_date <= to_date):
+                        raise ProviderDataValidationError(
+                            f"Provider returned out-of-range price_date {q.price_date} "
+                            f"(expected {from_date}..{to_date})."
+                        )
+                    q_key = (q.instrument_id, q.price_timestamp, q.interval, q.is_adjusted)
+                    if q_key in seen_quote_keys:
+                        raise ProviderDataValidationError(
+                            f"Provider returned duplicate quote identity {q_key}."
+                        )
+                    seen_quote_keys.add(q_key)
             else:
-                fetched_fx = await self._resilience.execute_with_retry(
-                    provider_id=provider_id,
-                    operation=lambda: adapter.fetch_fx_rates(
-                        provider_id=provider_id,
-                        pairs=unique_pairs,
-                        from_date=from_date,
-                        to_date=to_date,
-                        api_key=api_key,
-                    ),
-                )
-        except ProviderError as exc:
-            await self._mark_run_failed(
-                run_id=run_id,
-                failure_category=exc.failure_category,
-                error_summary=str(exc),
-            )
-            raise
-        except Exception as exc:
-            await self._mark_run_failed(
-                run_id=run_id,
-                failure_category="PROVIDER_FETCH_ERROR",
-                error_summary=f"{type(exc).__name__}: {exc}",
-            )
-            raise
+                requested_pair_set = set(unique_pairs)
+                seen_fx_keys: set[tuple[str, str, date, str]] = set()
+                for fx in fetched_fx:
+                    pair = (fx.base_currency.upper(), fx.quote_currency.upper())
+                    if pair not in requested_pair_set:
+                        raise ProviderDataValidationError(
+                            f"Provider returned unrequested FX pair {pair[0]}/{pair[1]}."
+                        )
+                    if not (from_date <= fx.rate_date <= to_date):
+                        raise ProviderDataValidationError(
+                            f"Provider returned out-of-range rate_date {fx.rate_date} "
+                            f"(expected {from_date}..{to_date})."
+                        )
+                    fx_key = (pair[0], pair[1], fx.rate_date, fx.rate_type)
+                    if fx_key in seen_fx_keys:
+                        raise ProviderDataValidationError(
+                            f"Provider returned duplicate FX quote identity {fx_key}."
+                        )
+                    seen_fx_keys.add(fx_key)
 
-        # 3. Savepoint-protected ingestion into PriceHistory / CurrencyExchangeRate.
-        ingested_count = 0
-        skipped_count = 0
-        error_count = 0
-        last_error: str | None = None
+            # 3. Savepoint-protected ingestion into PriceHistory / CurrencyExchangeRate.
+            ingested_count = 0
+            skipped_count = 0
+            error_count = 0
+            last_error: str | None = None
 
-        try:
             from app.accounting.services.market_data_service import MarketDataService
 
             async with self._session_factory() as db:
@@ -426,12 +480,8 @@ class MarketDataSyncService:
                                     raise
                                 error_count += 1
                                 last_error = f"{type(exc).__name__}: {exc}"
-                        # Any requested instrument with no returned quote counts as skipped if not errored.
-                        missing_cnt = max(
-                            0,
-                            requested_count - min(requested_count, len(seen_insts) + error_count),
-                        )
-                        skipped_count += missing_cnt
+                        missing_targets = len(set(unique_insts) - seen_insts)
+                        skipped_count += missing_targets
                     else:
                         seen_pairs: set[tuple[str, str]] = set()
                         for fx in fetched_fx:
@@ -449,7 +499,7 @@ class MarketDataSyncService:
                                             fetched_at=fx.fetched_at,
                                         )
                                     )
-                                seen_pairs.add((fx.base_currency, fx.quote_currency))
+                                seen_pairs.add((fx.base_currency.upper(), fx.quote_currency.upper()))
                                 if created:
                                     ingested_count += 1
                                 else:
@@ -459,33 +509,30 @@ class MarketDataSyncService:
                                     raise
                                 error_count += 1
                                 last_error = f"{type(exc).__name__}: {exc}"
-                        missing_cnt = max(
-                            0,
-                            requested_count - min(requested_count, len(seen_pairs) + error_count),
-                        )
-                        skipped_count += missing_cnt
+                        missing_targets = len(set(unique_pairs) - seen_pairs)
+                        skipped_count += missing_targets
 
-                    # Align terminal counts with ck_md_sync_terminal_counts:
-                    # For COMPLETED / PARTIAL, ingested + skipped + error must equal requested_count.
-                    # Normalize multi-date quote counts cleanly if > requested_count or < requested_count:
                     done_utc = datetime.now(timezone.utc)
                     final_status = (
                         "FAILED"
                         if ingested_count == 0 and skipped_count == 0 and error_count > 0
                         else ("PARTIAL" if error_count > 0 else "COMPLETED")
                     )
-                    # Note: if a multi-day backfill ingested > requested_count quotes, requested_count
-                    # represents the quote-batch items; adjust requested_count to exact processed total
-                    # for COMPLETED/PARTIAL when multi-day quotes are returned.
                     total_processed = ingested_count + skipped_count + error_count
-                    await db.execute(
+                    final_req_count = (
+                        max(requested_count, total_processed)
+                        if final_status in ("COMPLETED", "PARTIAL")
+                        else requested_count
+                    )
+                    upd_res = await db.execute(
                         update(MarketDataSyncRun)
-                        .where(MarketDataSyncRun.id == run_id)
+                        .where(
+                            MarketDataSyncRun.id == run_id,
+                            MarketDataSyncRun.status == "RUNNING",
+                        )
                         .values(
                             status=final_status,
-                            requested_count=max(requested_count, total_processed)
-                            if final_status in ("COMPLETED", "PARTIAL")
-                            else requested_count,
+                            requested_count=final_req_count,
                             ingested_count=ingested_count,
                             skipped_count=skipped_count,
                             error_count=error_count,
@@ -495,14 +542,16 @@ class MarketDataSyncService:
                             heartbeat_at=done_utc,
                         )
                     )
+                    if upd_res.rowcount != 1:
+                        raise ConflictError(
+                            f"Sync run {run_id} is no longer RUNNING; terminal transition aborted."
+                        )
                     return SyncRunResult(
                         sync_run_id=run_id,
                         provider_code=provider_code,
                         run_type=run_type,
                         status=final_status,
-                        requested_count=max(requested_count, total_processed)
-                        if final_status in ("COMPLETED", "PARTIAL")
-                        else requested_count,
+                        requested_count=final_req_count,
                         ingested_count=ingested_count,
                         skipped_count=skipped_count,
                         error_count=error_count,
@@ -511,7 +560,6 @@ class MarketDataSyncService:
                         error_summary=last_error,
                     )
         except Exception as exc:
-            # Ingestion transaction rolled back; persist FAILED audit in a separate transaction.
             cat = (
                 "SSRF_BLOCKED"
                 if isinstance(exc, ProviderSsrfBlockedError)
@@ -523,6 +571,33 @@ class MarketDataSyncService:
                 error_summary=f"{type(exc).__name__}: {exc}",
             )
             raise
+        finally:
+            hb_stop.set()
+            await hb_task
+
+    async def _heartbeat_loop(self, *, run_id: UUID, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    stop_event.wait(), timeout=self._heartbeat_interval_seconds
+                )
+                break
+            except TimeoutError:
+                pass
+            try:
+                async with self._session_factory() as hb_db:
+                    async with hb_db.begin():
+                        await hb_db.execute(
+                            update(MarketDataSyncRun)
+                            .where(
+                                MarketDataSyncRun.id == run_id,
+                                MarketDataSyncRun.status == "RUNNING",
+                            )
+                            .values(heartbeat_at=datetime.now(timezone.utc))
+                        )
+            except Exception:
+                # Best-effort heartbeat; guarded terminal transition still protects correctness.
+                pass
 
     async def _mark_run_failed(
         self,
@@ -536,7 +611,10 @@ class MarketDataSyncService:
             async with err_db.begin():
                 await err_db.execute(
                     update(MarketDataSyncRun)
-                    .where(MarketDataSyncRun.id == run_id)
+                    .where(
+                        MarketDataSyncRun.id == run_id,
+                        MarketDataSyncRun.status == "RUNNING",
+                    )
                     .values(
                         status="FAILED",
                         failure_category=failure_category[:64],
