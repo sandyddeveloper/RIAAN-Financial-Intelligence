@@ -542,16 +542,33 @@ async def test_a32_end_to_end_nav_valuation_freshness_isolation_and_ledger_immut
             to_date=d_latest,
         )
 
-    # AMFI historical backfill rejection also persists FAILED run without mutating data
-    with pytest.raises(InvalidFinancialValueError):
+    # AMFI historical backfill rejection also persists FAILED run without mutating data or making outbound HTTP calls
+    backfill_http_calls = 0
+
+    def _tracked_amfi_handler(_r: httpx.Request) -> httpx.Response:
+        nonlocal backfill_http_calls
+        backfill_http_calls += 1
+        return httpx.Response(200, text=amfi_txt)
+
+    tracked_amfi = AmfiNavAdapter(
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"www.amfiindia.com"}),
+            transport=httpx.MockTransport(_tracked_amfi_handler),
+            dns_resolver=_public_dns,
+        )
+    )
+    with pytest.raises(InvalidFinancialValueError) as exc_backfill:
         await sync_svc.sync_prices(
             user_id=uid,
-            adapter=amfi_adapter,
+            adapter=tracked_amfi,
             instrument_ids=[inst_a],
             preferred_id_types=("amfi_code",),
-            from_date=d_hist,
+            from_date=d_latest - timedelta(days=1),
             to_date=d_latest,
         )
+    assert backfill_http_calls == 0
+    backfill_run_id = getattr(exc_backfill.value, "sync_run_id", None)
+    assert backfill_run_id is not None
 
     # MFAPI remains completely operational despite AMFI failure
     r_mfapi_after = await sync_svc.sync_prices(
@@ -579,6 +596,11 @@ async def test_a32_end_to_end_nav_valuation_freshness_isolation_and_ledger_immut
         assert ssrf_run is not None
         assert ssrf_run.status == "FAILED"
         assert ssrf_run.failure_category == "SSRF_BLOCKED"
+
+        backfill_run = await s.get(MarketDataSyncRun, backfill_run_id)
+        assert backfill_run is not None
+        assert backfill_run.status == "FAILED"
+        assert backfill_run.failure_category == "UNSUPPORTED_HISTORICAL_BACKFILL"
 
         # Ledger & persisted valuation remain 100% immutable across all subsequent syncs/failures
         after_all = await _ledger_snapshot(s, pid)
