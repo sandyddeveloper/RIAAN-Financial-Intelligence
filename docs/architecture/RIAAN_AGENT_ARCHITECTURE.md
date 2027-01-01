@@ -1,6 +1,6 @@
 # RIAAN Wealth — AI Agent Architecture (`RIAAN Core` & `RIAAN Research`)
 
-> **Design Goal:** High-accuracy, evidence-grounded, zero-hallucination investment intelligence running cleanly on **local Ollama models** with **zero recurring AI API costs** and **strictly zero execution authority**.
+> **Design Goal:** High-accuracy, evidence-grounded, zero-hallucination investment intelligence with **pluggable LLM providers** — **local Ollama models** as the zero-egress privacy default, plus optional **BYOK cloud/custom providers** (Google Gemini, Anthropic Claude, and OpenAI-compatible endpoints) — and **strictly zero execution authority**.
 
 ---
 
@@ -140,4 +140,27 @@ Every recommendation surfaced to the user must pass the Independent Reviewer's h
 | `max_output_tokens_synthesis` | 1,500 | Room for final structured recommendation + risks. |
 | `max_tool_iterations` | 4 | Hard stop + forced text-only synthesis to prevent loops. |
 | `max_revisions` | 1 | Reviewer triggers at most one revision pass; remaining disagreements are shown transparently. |
-| `structured_output` | Ollama JSON Schema (`format`) | Reduces parse failures dramatically on quantized 7B–8B models. |
+| `structured_output` | Ollama JSON Schema (`format`) / provider native schema | Reduces parse failures across local quantized 7B–8B models and cloud providers. |
+
+---
+
+## 7. Multi-Provider LLM Abstraction, BYOK & Cloud Egress Guard
+
+RIAAN supports multiple user-selectable LLM backends behind a single provider-agnostic interface (`backend/app/ai_core/llm/`):
+
+1. **Unified `LLMClient` Protocol:**
+   - Normalizes `chat(messages, tools, response_schema, timeout)` into a common `LLMResponse` (text, structured tool calls, token usage, latency, `llm_provider`, `llm_model`).
+   - **Adapters:**
+     - `OllamaAdapter` *(default)* — local inference, zero network egress, serialized queue (`llm_semaphore = 1`).
+     - `GeminiAdapter` — Google Gemini via user-supplied API key.
+     - `AnthropicAdapter` — Anthropic Claude via user-supplied API key.
+     - `OpenAICompatibleAdapter` — OpenAI, OpenRouter, Groq, LM Studio, or vLLM via base URL + optional API key.
+2. **BYOK Secret Storage & Redaction:**
+   - User API keys are stored encrypted at rest using the existing `SecretCipher` (Fernet) — never plaintext.
+   - Settings/provider APIs return only `has_api_key: bool` and masked metadata, never raw keys.
+   - `RedactingJsonFormatter` / `RedactingTextFormatter` must scrub provider API key patterns in addition to existing PII/secret rules.
+3. **Cloud Egress & PII Guard:**
+   - **Local Ollama** keeps all portfolio context on-device.
+   - **Cloud providers (Gemini, Claude, OpenAI, etc.)** require explicit user opt-in and pass all outbound prompts/tool results through a deterministic **Cloud Egress Scrubbing Gate** that strips Indian PII and account identifiers (PAN, Aadhaar, BOID, folio numbers, account numbers, raw vault files) before external transmission.
+4. **Provider & Model Provenance:**
+   - Every `agent_executions`, `research_reports`, and `recommendations` record persists `llm_provider` and `llm_model` so the user always knows which model produced each analysis.

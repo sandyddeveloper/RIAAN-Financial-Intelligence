@@ -85,22 +85,22 @@ flowchart LR
 ---
 
 ## Task 5: RIAAN Core AI Engine
-- **Objective:** Build the lightweight local AI engine (`RIAAN Core`) over Ollama with strict read-only tool firewall, on-demand skill registry, evidence ledger, and PII-guarded research memory.
-- **Features:** Thin `LLMClient` adapter for Ollama REST (`/api/chat`, JSON-schema `format`, timeout/retry, model capability check); kernel loop with stall watchdog + forced text-only synthesis; serialized LLM queue (`concurrency = 1`); `ToolRegistry` with 5-layer read-only firewall + deterministic call cache; `SkillRegistry` (on-demand Markdown/YAML loader with starter Indian-market skills); PostgreSQL-backed `EvidenceLedger` (`[E<n>]` provenance); `research_memory` with Indian PII blocker (PAN, Aadhaar, BOID, Folio, card, key) & user-ownership protection.
-- **Modules Involved:** `backend/app/ai_core/`, `backend/app/api/v1/research.py`.
+- **Objective:** Build the lightweight, provider-agnostic AI engine (`RIAAN Core`) with **local Ollama as the zero-egress default** plus optional **BYOK cloud/custom providers** (Google Gemini, Anthropic Claude, OpenAI-compatible endpoints), strict read-only tool firewall, on-demand skill registry, evidence ledger, and PII-guarded research memory.
+- **Features:** Unified `LLMClient` protocol & adapters (`OllamaAdapter`, `GeminiAdapter`, `AnthropicAdapter`, `OpenAICompatibleAdapter`) with JSON-schema structured output, timeout/retry, and model capability check; `SecretCipher`-encrypted BYOK key management (never returned in API responses); deterministic **Cloud Egress PII Scrubbing Gate** (explicit opt-in required before sending sanitized prompts to cloud LLMs); kernel loop with stall watchdog + forced text-only synthesis; serialized local LLM queue (`concurrency = 1` for Ollama); `ToolRegistry` with 5-layer read-only firewall + deterministic call cache; `SkillRegistry` (on-demand Markdown/YAML loader with starter Indian-market skills); PostgreSQL-backed `EvidenceLedger` (`[E<n>]` provenance + `llm_provider`/`llm_model` metadata); `research_memory` with Indian PII blocker (PAN, Aadhaar, BOID, Folio, card, key) & user-ownership protection.
+- **Modules Involved:** `backend/app/ai_core/` (`llm/`, `tools/`, `skills/`, `memory/`), `backend/app/api/v1/research.py`.
 - **Dependencies:** Tasks 2, 3, & 4.
-- **Deliverables:** Working `/api/v1/research/query` (REST + SSE progress streaming), 6+ core India-adapted finance skills (`SKILL.md`), tool firewall & PII-guard test suites.
-- **Testing Requirements:** Unit tests with fake LLM client verifying loop termination, stall watchdog, forbidden tool rejection, PAN/Aadhaar memory rejection, evidence ID binding, and prompt-injection `<untrusted-data>` wrapping. Integration smoke test against local Ollama model.
-- **Acceptance Criteria:** Zero forbidden tools can register; PII never enters `research_memory` or prompts; single-agent query cites `[E<n>]` accurately using deterministic tools.
+- **Deliverables:** Working `/api/v1/research/query` (REST + SSE progress streaming), encrypted BYOK provider configuration endpoints, 6+ core India-adapted finance skills (`SKILL.md`), tool firewall, cloud-egress PII scrubbing, & BYOK key-redaction test suites.
+- **Testing Requirements:** Unit tests with fake `LLMClient` verifying adapter normalization, loop termination, stall watchdog, forbidden tool rejection, PAN/Aadhaar memory rejection, cloud-egress PII scrubbing, BYOK key encryption/redaction, evidence ID binding, and prompt-injection `<untrusted-data>` wrapping. Integration smoke test against local Ollama model (and optional mocked/gated cloud adapter tests).
+- **Acceptance Criteria:** Zero forbidden tools can register; PII and raw BYOK keys never leak into `research_memory`, logs, or cloud prompts; single-agent query cites `[E<n>]` accurately across local or configured BYOK providers.
 - **Estimated Complexity:** High.
-- **Risks:** Small local quantized models emitting malformed tool calls/JSON; slow CPU inference latency.
-- **Completion Condition:** Reliable structured responses from chosen local Ollama model within target latency budget.
+- **Risks:** Small local quantized models emitting malformed tool calls/JSON; slow CPU inference latency; accidental PII egress to cloud LLMs if scrubbing gate is bypassed.
+- **Completion Condition:** Reliable structured responses from local Ollama and configured BYOK adapters within target latency and privacy guarantees.
 
 ---
 
 ## Task 6: Specialist Financial Agents (12 Agents)
 - **Objective:** Implement the 12 specialist agents, DAG orchestrator, deterministic-first execution routing, Chief Investment synthesis, and mandatory Independent Reviewer audit.
-- **Features:** YAML role definitions & Pydantic output schemas for all 12 agents (Chief Investment Intelligence, Indian Stock, Global Equity, Mutual Fund, ETF, Crypto, Technical, Fundamental, Quant Research, Portfolio Risk Manager, Macro Research, Independent Reviewer); `TopologicalSorter` DAG executor; deterministic-only default for Technical/ETF/Quant/Risk calculations; Independent Reviewer hybrid gate (freshness, citation verification, numeric tolerance check, bias/blind-spot critique); `recommendations` persistence with user accept/dismiss/defer workflow.
+- **Features:** YAML role definitions & Pydantic output schemas for all 12 agents (Chief Investment Intelligence, Indian Stock, Global Equity, Mutual Fund, ETF, Crypto, Technical, Fundamental, Quant Research, Portfolio Risk Manager, Macro Research, Independent Reviewer); `TopologicalSorter` DAG executor; configurable active/per-agent `llm_provider` + `llm_model` routing; deterministic-only default for Technical/ETF/Quant/Risk calculations; Independent Reviewer hybrid gate (freshness, citation verification, numeric tolerance check, bias/blind-spot critique); `recommendations` persistence with user accept/dismiss/defer workflow and model provenance.
 - **Modules Involved:** `backend/app/agents/`, `backend/app/ai_core/orchestrator.py`, `backend/app/api/v1/recommendations.py`.
 - **Dependencies:** Task 5.
 - **Deliverables:** Complete 12-agent roster, report generator (`research_reports` + SHA-256 verification bundle + `nh3` HTML sanitization), SSE streaming of DAG execution steps.
