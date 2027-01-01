@@ -201,7 +201,7 @@ async def _seed_stage62(engine: AsyncEngine) -> dict[str, object]:
                         account_type="mf_folio",
                         institution_name="CAMS",
                         base_currency="INR",
-                        metadata_json={"folio": "cas_cams:INF209K01157:fa5117a78636"},
+                        metadata_json={"folio": "91029384/12"},
                     ),
                     Account(
                         id=acct_demat_id,
@@ -689,22 +689,79 @@ async def test_a62_cas_reconciliation_corporate_actions_reversals_folios_and_imm
                 )
                 assert r1.status_code == 200 and r2.status_code == 200
                 d1, d2 = r1.json()["data"], r2.json()["data"]
-                assert sorted([d1["created_count"], d2["created_count"]]) == [0, 2]
-                assert sorted([d1["reused_count"], d2["reused_count"]]) == [0, 2]
-                assert d1["counts_by_scope"] == {"HOLDING_QTY": 1, "MISSING_IN_EXTERNAL": 1}
-                assert d1["counts_by_status"] == {"MATCHED": 1, "DISCREPANCY_OPEN": 1}
+                assert sorted([d1["created_count"], d2["created_count"]]) == [0, 1]
+                assert sorted([d1["reused_count"], d2["reused_count"]]) == [0, 1]
+                assert d1["counts_by_scope"] == {"HOLDING_QTY": 1}
+                assert d1["counts_by_status"] == {"MATCHED": 1}
                 qty_rec = next(
                     r for r in d1["records"] if r["reconciliation_scope"] == "HOLDING_QTY"
                 )
                 assert Decimal(qty_rec["ledger_value"]) == Decimal("110")
-                assert qty_rec["folio_verification_status"] == "VERIFIED"
+                # Masked folio (****4/12) remains UNVERIFIED even with external_position_key present
+                assert qty_rec["folio_verification_status"] == "UNVERIFIED"
 
-                # 5. Resolution preservation on rerun
+                # 5. Unmasked folio matching Account.metadata_json["folio"] -> VERIFIED +
+                #    MISSING_IN_EXTERNAL emitted, and resolution preserved on rerun.
+                ver_imp_id = uuid4()
+                async with factory() as s:
+                    async with s.begin():
+                        s.add(
+                            ExternalImport(
+                                id=ver_imp_id,
+                                user_id=owner_id,
+                                portfolio_id=port_id,
+                                account_id=acct_mf_id,
+                                source_type="cas_cams",
+                                original_filename="verified_folio.pdf",
+                                file_sha256="c" * 64,
+                                file_size_bytes=100,
+                                parser_version="cas_cams_v1",
+                                status="VALIDATED",
+                                total_rows=1,
+                                valid_rows=1,
+                            )
+                        )
+                        await s.flush()
+                        s.add(
+                            ImportRecord(
+                                import_id=ver_imp_id,
+                                user_id=owner_id,
+                                portfolio_id=port_id,
+                                row_number=1,
+                                record_kind="holding_snapshot",
+                                raw_payload_encrypted="enc",
+                                normalized_json={
+                                    "record_kind": "holding_snapshot",
+                                    "statement_date": "2025-01-31",
+                                    "folio_number": "91029384/12",
+                                    "closing_units": "110.000",
+                                    "instrument_id": str(inst_mf_id),
+                                    "external_position_key": "cas_cams:INF209K01157:ver1",
+                                },
+                                status="VALID",
+                            )
+                        )
+                ver_resp = await client.post(
+                    f"{_PREFIX}/portfolios/{port_id}/imports/{ver_imp_id}/reconcile",
+                    headers=headers,
+                    json={"include_cost_basis": False},
+                )
+                assert ver_resp.status_code == 200
+                ver_data = ver_resp.json()["data"]
+                assert ver_data["counts_by_scope"] == {
+                    "HOLDING_QTY": 1,
+                    "MISSING_IN_EXTERNAL": 1,
+                }
+                assert ver_data["counts_by_status"] == {
+                    "MATCHED": 1,
+                    "DISCREPANCY_OPEN": 1,
+                }
                 miss_rec = next(
                     r
-                    for r in d1["records"]
+                    for r in ver_data["records"]
                     if r["reconciliation_scope"] == "MISSING_IN_EXTERNAL"
                 )
+                assert miss_rec["folio_verification_status"] == "VERIFIED"
                 res_resp = await client.post(
                     f"{_PREFIX}/portfolios/{port_id}/reconciliation/records/{miss_rec['id']}/resolve",
                     headers=headers,
@@ -716,7 +773,7 @@ async def test_a62_cas_reconciliation_corporate_actions_reversals_folios_and_imm
                 assert res_resp.status_code == 200
 
                 rerun = await client.post(
-                    f"{_PREFIX}/portfolios/{port_id}/imports/{imp_id}/reconcile",
+                    f"{_PREFIX}/portfolios/{port_id}/imports/{ver_imp_id}/reconcile",
                     headers=headers,
                     json={"include_cost_basis": False},
                 )

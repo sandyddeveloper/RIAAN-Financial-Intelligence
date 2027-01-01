@@ -1117,28 +1117,18 @@ class ReconciliationService:
         return bool(re.search(r"x{2,}", s, re.IGNORECASE))
 
     @staticmethod
-    def _verify_account_folio_match(
-        *, acct: Account, folio_ref: str | None, ext_key: str | None
-    ) -> str:
-        """Compare CAS folio against Account.metadata_json without guessing.
+    def _verify_account_folio_match(*, acct: Account, folio_ref: str | None) -> str:
+        """Compare unmasked CAS folio against Account.metadata_json without guessing.
 
-        Masked folio references (containing ``*`` or ``XX+``) always remain
-        ``UNVERIFIED`` unless matched via the deterministic ``external_position_key``.
+        Missing or masked folio references (containing ``*`` or ``XX+``) always
+        remain ``UNVERIFIED``. ``external_position_key`` is never used to prove
+        folio ownership.
         """
         meta = acct.metadata_json or {}
         internal_folio = meta.get("folio")
         internal_sha = meta.get("folio_sha256")
         if not internal_folio and not internal_sha:
             return "UNVERIFIED"
-
-        if ext_key:
-            ext_norm = ext_key.strip().upper()
-            if internal_folio and str(internal_folio).strip().upper() == ext_norm:
-                return "VERIFIED"
-            if internal_sha:
-                ext_hash = hashlib.sha256(ext_norm.encode("utf-8")).hexdigest()
-                if ext_hash == str(internal_sha).strip().lower():
-                    return "VERIFIED"
 
         if not folio_ref or ReconciliationService._is_masked_folio_ref(folio_ref):
             return "UNVERIFIED"
@@ -1448,7 +1438,6 @@ class ReconciliationService:
                     match_status = self._verify_account_folio_match(
                         acct=batch_acct,
                         folio_ref=str(folio_ref) if folio_ref else None,
-                        ext_key=ext_key,
                     )
                     if match_status == "MISMATCH":
                         is_folio_conflict = True
@@ -1472,7 +1461,6 @@ class ReconciliationService:
                     match_status = self._verify_account_folio_match(
                         acct=mapped_acct,
                         folio_ref=str(folio_ref) if folio_ref else None,
-                        ext_key=ext_key,
                     )
                     if match_status == "MISMATCH":
                         is_folio_conflict = True
