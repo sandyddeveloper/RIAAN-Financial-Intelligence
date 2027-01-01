@@ -13,6 +13,7 @@ from app.accounting.api import (
     portfolios,
     positions,
     reconciliation,
+    tax_lots,
     transactions,
     valuations,
 )
@@ -28,3 +29,4 @@ accounting_router.include_router(reconciliation.router)
 accounting_router.include_router(corporate_actions.router)
 accounting_router.include_router(market_data.router)
 accounting_router.include_router(ingestion.router)
+accounting_router.include_router(tax_lots.router)
