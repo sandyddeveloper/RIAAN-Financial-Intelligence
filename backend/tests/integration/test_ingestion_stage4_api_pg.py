@@ -360,3 +360,172 @@ async def test_stage4_review_resolution_and_security_apis_pg(
                 },
             )
             assert re_resolve.status_code == 409
+
+
+async def test_stage4_reconciliation_import_scope_and_metadata_persistence_pg(
+    db_engine: AsyncEngine,
+    tmp_path: Path,
+) -> None:
+    owner_hdr, _, other_hdr, pid, aid, inst_id, isin = (
+        await _seed_stage4_api_context(db_engine)
+    )
+    # Seed a folio on the owner's account and a separate portfolio/import for other_user.
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+    other_pid = uuid4()
+    async with factory() as s:
+        acct = await s.get(Account, aid)
+        assert acct is not None
+        acct.metadata_json = {"folio": "FOL12345"}
+
+        owner_port = await s.get(Portfolio, pid)
+        assert owner_port is not None
+        # Find other user via Portfolio or create a portfolio for another user using /portfolios API below.
+        await s.commit()
+
+    settings = make_test_settings(vault_dir=str(tmp_path / "vault_rev1"))
+    app = create_app(settings=settings)
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            # Create a second portfolio for owner to test cross-portfolio import_id rejection,
+            # and also upload an import under other_hdr's portfolio for cross-user rejection.
+            p2_resp = await client.post(
+                f"{_PREFIX}/portfolios",
+                headers=owner_hdr,
+                json={"name": "Second Portfolio", "base_currency": "INR"},
+            )
+            assert p2_resp.status_code == 201
+            pid2 = p2_resp.json()["data"]["id"]
+
+            other_port_resp = await client.post(
+                f"{_PREFIX}/portfolios",
+                headers=other_hdr,
+                json={"name": "Other User Portfolio", "base_currency": "INR"},
+            )
+            assert other_port_resp.status_code == 201
+            other_pid = other_port_resp.json()["data"]["id"]
+
+            csv_bytes = (
+                "date,type,isin,quantity,price,order_id\n"
+                f"2026-12-10,Buy,{isin},2,1500.00,S4-R1-BUY\n"
+            ).encode("utf-8")
+
+            up_owner = await client.post(
+                f"{_PREFIX}/portfolios/{pid}/imports",
+                headers={**owner_hdr, "Content-Type": "text/csv"},
+                params={
+                    "source_type": "groww_csv",
+                    "original_filename": "owner_r1.csv",
+                    "account_id": str(aid),
+                },
+                content=csv_bytes,
+            )
+            assert up_owner.status_code == 201
+            owner_imp_id = up_owner.json()["data"]["id"]
+
+            parse_owner = await client.post(
+                f"{_PREFIX}/portfolios/{pid}/imports/{owner_imp_id}/parse",
+                headers=owner_hdr,
+            )
+            assert parse_owner.status_code == 200
+            commit_owner = await client.post(
+                f"{_PREFIX}/portfolios/{pid}/imports/{owner_imp_id}/commit",
+                headers=owner_hdr,
+                json={"decisions": []},
+            )
+            assert commit_owner.status_code == 200
+            assert commit_owner.json()["data"]["committed_rows"] == 1
+
+            up_other = await client.post(
+                f"{_PREFIX}/portfolios/{other_pid}/imports",
+                headers={**other_hdr, "Content-Type": "text/csv"},
+                params={"source_type": "groww_csv", "original_filename": "other_r1.csv"},
+                content=csv_bytes,
+            )
+            assert up_other.status_code == 201
+            other_imp_id = up_other.json()["data"]["id"]
+
+            # 1. Nonexistent, cross-portfolio, and cross-user import_id all return 404 identically
+            for bad_imp_id in (str(uuid4()), other_imp_id):
+                bad_resp = await client.post(
+                    f"{_PREFIX}/portfolios/{pid}/reconciliation/run",
+                    headers=owner_hdr,
+                    json={
+                        "items": [
+                            {
+                                "reconciliation_scope": "HOLDING_QTY",
+                                "source_side": "broker_statement",
+                                "statement_date": "2026-12-31",
+                                "external_value": "2",
+                                "account_id": str(aid),
+                                "import_id": bad_imp_id,
+                                "instrument_id": str(inst_id),
+                            }
+                        ]
+                    },
+                )
+                assert bad_resp.status_code == 404
+
+            cross_port_resp = await client.post(
+                f"{_PREFIX}/portfolios/{pid2}/reconciliation/run",
+                headers=owner_hdr,
+                json={
+                    "items": [
+                        {
+                            "reconciliation_scope": "HOLDING_QTY",
+                            "source_side": "broker_statement",
+                            "statement_date": "2026-12-31",
+                            "external_value": "2",
+                            "import_id": owner_imp_id,
+                            "instrument_id": str(inst_id),
+                        }
+                    ]
+                },
+            )
+            assert cross_port_resp.status_code == 404
+
+            # 2. Valid import_id + FIFO vs WAC + missing FX + folio mismatch -> persisted across GET
+            run_resp = await client.post(
+                f"{_PREFIX}/portfolios/{pid}/reconciliation/run",
+                headers=owner_hdr,
+                json={
+                    "items": [
+                        {
+                            "reconciliation_scope": "COST_BASIS",
+                            "source_side": "broker_statement",
+                            "statement_date": "2026-12-31",
+                            "external_value": "100.00",
+                            "account_id": str(aid),
+                            "import_id": owner_imp_id,
+                            "instrument_id": str(inst_id),
+                            "unit_or_currency": "USD",
+                            "external_cost_basis_method": "FIFO",
+                        },
+                        {
+                            "reconciliation_scope": "FOLIO_MISMATCH",
+                            "source_side": "cas_cams",
+                            "statement_date": "2026-12-31",
+                            "external_value": "0",
+                            "account_id": str(aid),
+                            "import_id": owner_imp_id,
+                            "instrument_id": str(inst_id),
+                            "external_position_key": "FOL99999",
+                        },
+                    ]
+                },
+            )
+            assert run_resp.status_code == 200
+            run_data = run_resp.json()["data"]
+            assert run_data[0]["methodology_difference"] == "FIFO_VS_WAC"
+            assert run_data[0]["fx_status"] == "MISSING_FX"
+            assert run_data[1]["folio_verification_status"] == "MISMATCH"
+
+            get_resp = await client.get(
+                f"{_PREFIX}/portfolios/{pid}/reconciliation/records",
+                headers=owner_hdr,
+            )
+            assert get_resp.status_code == 200
+            by_scope = {r["reconciliation_scope"]: r for r in get_resp.json()["data"]}
+            assert by_scope["COST_BASIS"]["methodology_difference"] == "FIFO_VS_WAC"
+            assert by_scope["COST_BASIS"]["fx_status"] == "MISSING_FX"
+            assert by_scope["FOLIO_MISMATCH"]["folio_verification_status"] == "MISMATCH"

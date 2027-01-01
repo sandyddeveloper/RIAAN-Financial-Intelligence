@@ -240,9 +240,17 @@ def _to_output(
         resolution_txn_id=rec.resolution_txn_id,
         resolution_notes=rec.resolution_notes,
         resolved_at=rec.resolved_at,
-        methodology_difference=methodology_difference,
-        fx_status=fx_status,
-        folio_verification_status=folio_verification_status,
+        methodology_difference=(
+            methodology_difference
+            if methodology_difference is not None
+            else rec.methodology_difference
+        ),
+        fx_status=fx_status if fx_status is not None else rec.fx_status,
+        folio_verification_status=(
+            folio_verification_status
+            if folio_verification_status is not None
+            else rec.folio_verification_status
+        ),
     )
 
 
@@ -466,6 +474,12 @@ class ReconciliationService:
                 )
                 if acct is None:
                     raise NotFoundError("Account not found in portfolio.")
+            if item.import_id is not None:
+                imp = await self._repo.get_import_by_id(
+                    user_id=user_id, portfolio_id=portfolio.id, import_id=item.import_id
+                )
+                if imp is None:
+                    raise NotFoundError("Import not found in portfolio.")
 
             as_of_date = item.statement_date
             run_key = compute_reconciliation_run_key(
@@ -624,6 +638,9 @@ class ReconciliationService:
                 existing.difference = diff
                 existing.tolerance_used = tol
                 existing.status = status
+                existing.methodology_difference = methodology_diff
+                existing.fx_status = fx_status
+                existing.folio_verification_status = folio_status
                 saved = existing
             else:
                 rec = ReconciliationRecord(
@@ -647,6 +664,9 @@ class ReconciliationService:
                     tolerance_used=tol,
                     unit_or_currency=item.unit_or_currency,
                     status=status,
+                    methodology_difference=methodology_diff,
+                    fx_status=fx_status,
+                    folio_verification_status=folio_status,
                 )
                 saved = await self._repo.add_reconciliation_record(rec)
 

@@ -273,3 +273,6 @@ class ReconciliationRecord(Base, UtcTimestampMixin):
     resolution_txn_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
     resolution_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    methodology_difference: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    fx_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    folio_verification_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
