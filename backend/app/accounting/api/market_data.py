@@ -33,6 +33,7 @@ from app.accounting.services.market_data_providers import (
     ProviderCircuitOpenError,
     ProviderError,
     ProviderRateLimitError,
+    ProviderTransientError,
     SyncRunFailedError,
     sanitize_provider_error_summary,
 )
@@ -260,15 +261,14 @@ async def sync_provider_market_data(
             )
     except ProviderError as exc:
         run_id = getattr(exc, "sync_run_id", None)
-        http_status = (
-            status.HTTP_429_TOO_MANY_REQUESTS
-            if isinstance(exc, ProviderRateLimitError)
-            else (
-                status.HTTP_503_SERVICE_UNAVAILABLE
-                if isinstance(exc, ProviderCircuitOpenError)
-                else status.HTTP_422_UNPROCESSABLE_CONTENT
-            )
-        )
+        if isinstance(exc, ProviderRateLimitError):
+            http_status = status.HTTP_429_TOO_MANY_REQUESTS
+        elif isinstance(exc, ProviderCircuitOpenError):
+            http_status = status.HTTP_503_SERVICE_UNAVAILABLE
+        elif isinstance(exc, ProviderTransientError):
+            http_status = status.HTTP_502_BAD_GATEWAY
+        else:
+            http_status = status.HTTP_422_UNPROCESSABLE_CONTENT
         safe_msg = sanitize_provider_error_summary(exc) or "Provider sync failed."
         if run_id is not None:
             raise SyncRunFailedError(

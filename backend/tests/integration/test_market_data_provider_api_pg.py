@@ -29,6 +29,7 @@ from app.db.models.connections import DataProvider
 from app.db.models.user import AuthSession, User
 from app.main import create_app
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from tests.conftest import TEST_JWT_SECRET, make_test_settings
@@ -266,13 +267,32 @@ async def _seed_a24_context(engine: AsyncEngine) -> dict[str, object]:
     }
 
 
-async def test_a24_startup_keyring_validation_fails_closed() -> None:
+async def test_a24_startup_keyring_validation_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.main as main_mod
+
+    init_called = False
+    orig_init_db = main_mod.init_db
+
+    def _spy_init_db(cfg):
+        nonlocal init_called
+        init_called = True
+        return orig_init_db(cfg)
+
+    monkeypatch.setattr(main_mod, "init_db", _spy_init_db)
+
+    raw_secret_json = json.dumps({"1": "not-a-valid-fernet-key"})
     bad_settings = make_test_settings()
-    bad_settings.provider_keyring_keys_json = json.dumps({"1": "not-a-valid-fernet-key"})
+    bad_settings.provider_keyring_keys_json = SecretStr(raw_secret_json)
+    assert "not-a-valid-fernet-key" not in repr(bad_settings)
+    assert "not-a-valid-fernet-key" not in str(bad_settings)
+
     bad_app = create_app(settings=bad_settings)
     with pytest.raises(ValueError):
         async with bad_app.router.lifespan_context(bad_app):
             pass
+    assert init_called is False
 
 
 async def test_a24_provider_rbac_concurrent_credential_rotation_and_fallback_pg(
@@ -580,7 +600,8 @@ async def test_a24_sync_api_validation_redaction_idempotency_and_failed_run_disc
             )
             assert r_conflict.status_code == 409
 
-            # 3. Failed sync preserves sync_run_id in error.details & redacts secrets in HTTP + DB
+            # 3. Failed transient sync returns HTTP 502, preserves sync_run_id in error.details,
+            #    and redacts secrets in HTTP + DB
             await client.put(
                 f"{_PREFIX}/providers/{auth_code}/credentials",
                 headers=o1_hdr,
@@ -591,7 +612,7 @@ async def test_a24_sync_api_validation_redaction_idempotency_and_failed_run_disc
                 headers=o1_hdr,
                 json=sync_body,
             )
-            assert r_fail.status_code == 422
+            assert r_fail.status_code == 502
             assert "RAW_SECRET_999" not in r_fail.text
             assert "SUPER_BEARER_888" not in r_fail.text
             assert "api.vendor.com" not in r_fail.text

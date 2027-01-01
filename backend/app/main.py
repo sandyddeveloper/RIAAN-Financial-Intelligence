@@ -25,9 +25,9 @@ def _build_provider_keyring(cfg: Settings) -> KeyringSecretCipher:
     """Build and fail-closed-validate versioned provider keyring from Settings."""
     import json as _json
 
-    if cfg.provider_keyring_keys_json:
+    if cfg.provider_keyring_keys_json is not None:
         try:
-            raw_map = _json.loads(cfg.provider_keyring_keys_json)
+            raw_map = _json.loads(cfg.provider_keyring_keys_json.get_secret_value())
         except ValueError as exc:
             raise ValueError("Invalid RIAAN_PROVIDER_KEYRING_KEYS_JSON format.") from exc
         if not isinstance(raw_map, dict) or not raw_map:
@@ -58,9 +58,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             cfg.read_only_mode,
             cfg.redis_enabled,
         )
-        init_db(cfg)
         app.state.provider_keyring = _build_provider_keyring(cfg)
         app.state.market_data_adapter_registry = MarketDataAdapterRegistry()
+        init_db(cfg)
         try:
             yield
         finally:
