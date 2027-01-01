@@ -136,9 +136,12 @@ def _find_fuzzy_match(
             continue
         if abs(cand.net_amount - row.net_amount) > tol:
             continue
-        # Only trigger cross-source / different-ref fuzzy suspicion.
-        if cand.source_type != source_type or (
-            row.external_ref_id and cand.external_ref_id != row.external_ref_id
+        # Only trigger cross-source, different-ref, or near-duplicate (date/amount delta) suspicion.
+        if (
+            cand.source_type != source_type
+            or (row.external_ref_id and cand.external_ref_id != row.external_ref_id)
+            or cand.trade_date != row.trade_date
+            or cand.net_amount != row.net_amount
         ):
             return cand
     return None

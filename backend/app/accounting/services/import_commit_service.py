@@ -15,7 +15,11 @@ from app.accounting.repositories.containers import AccountRepository, PortfolioR
 from app.accounting.repositories.ingestion import IngestionRepository
 from app.accounting.schemas.ingestion import ExternalImportStageOutput
 from app.accounting.services.commands import FeeInput, JournalLegInput, PostTransactionCommand
-from app.accounting.services.import_dedup import _find_fuzzy_match, build_economic_tuple_key
+from app.accounting.services.import_dedup import (
+    ExistingLedgerCandidate,
+    _find_fuzzy_match,
+    build_economic_tuple_key,
+)
 from app.accounting.services.import_normalization import NormalizedImportRow
 from app.accounting.services.ingestion_service import _to_stage_output
 from app.accounting.services.posting_service import PostingService
@@ -408,6 +412,7 @@ class ImportCommitService:
 
             newly_flagged_duplicates = False
             to_post: list[ImportRecord] = []
+            in_batch_candidates: list[ExistingLedgerCandidate] = []
 
             for rec in committable:
                 norm = dict(rec.normalized_json or {})
@@ -489,7 +494,7 @@ class ImportCommitService:
                     fuzzy = _find_fuzzy_match(
                         row=row_proxy,
                         source_type=imp.source_type,
-                        fuzzy_candidates=fuzzy_candidates,
+                        fuzzy_candidates=fuzzy_candidates + in_batch_candidates,
                     )
                     if fuzzy is not None:
                         rec.status = "DUPLICATE_SUSPECTED"
@@ -497,6 +502,21 @@ class ImportCommitService:
                         rec.normalized_json = norm
                         newly_flagged_duplicates = True
                         continue
+
+                    in_batch_candidates.append(
+                        ExistingLedgerCandidate(
+                            txn_id=rec.id,
+                            source_type=imp.source_type,
+                            external_ref_id=ext_ref,
+                            instrument_id=inst_id,
+                            txn_type=norm["txn_type"],
+                            trade_date=t_date,
+                            currency=norm["currency"],
+                            net_amount=Decimal(norm["net_amount"]),
+                            quantity=Decimal(norm["quantity"]),
+                            unit_price=Decimal(norm["unit_price"]),
+                        )
+                    )
 
                 to_post.append(rec)
 

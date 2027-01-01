@@ -105,6 +105,7 @@ class ReconciliationOutput:
     resolved_at: datetime | None
     methodology_difference: str | None = None
     fx_status: str | None = None
+    folio_verification_status: str | None = None
 
 
 def compute_reconciliation_run_key(
@@ -162,9 +163,7 @@ def select_tolerance(
         return _ZERO_12
     if reconciliation_scope == "HOLDING_QTY":
         if asset_group == "mutual_fund":
-            if source_side in _CAS_SOURCES:
-                return Decimal("0.001000000000")
-            return Decimal("0.000500000000")
+            return Decimal("0.001000000000")
         if asset_group == "crypto":
             return Decimal("0.000000010000")
         return _ZERO_12
@@ -176,9 +175,8 @@ def select_tolerance(
             if (unit_or_currency or "").upper() == "INR"
             else Decimal("0.010000000000")
         )
-        pct_factor = Decimal("0.001") if source_side in _CAS_SOURCES else Decimal("0.0005")
         pct = (
-            (abs(external_value) * pct_factor).quantize(_TOLERANCE_QUANT)
+            (abs(external_value) * Decimal("0.001")).quantize(_TOLERANCE_QUANT)
             if external_value is not None
             else _ZERO_12
         )
@@ -216,6 +214,7 @@ def _to_output(
     *,
     methodology_difference: str | None = None,
     fx_status: str | None = None,
+    folio_verification_status: str | None = None,
 ) -> ReconciliationOutput:
     return ReconciliationOutput(
         id=rec.id,
@@ -243,6 +242,7 @@ def _to_output(
         resolved_at=rec.resolved_at,
         methodology_difference=methodology_difference,
         fx_status=fx_status,
+        folio_verification_status=folio_verification_status,
     )
 
 
@@ -383,7 +383,8 @@ class ReconciliationService:
     ) -> Decimal | None:
         if not currency:
             return None
-        rev = aliased(Transaction)
+        # Apply original and reversal entries according to their own trade_date <= as_of_date
+        # so pre-reversal historical balances remain accurate.
         stmt = (
             select(
                 func.coalesce(
@@ -401,11 +402,9 @@ class ReconciliationService:
                 Transaction.user_id == user_id,
                 Transaction.portfolio_id == portfolio_id,
                 Transaction.status == "posted",
-                Transaction.is_reversal.is_(False),
                 Transaction.trade_date <= as_of_date,
                 TransactionEntry.entry_account_type == "CASH",
                 TransactionEntry.currency == currency.upper(),
-                ~exists().where(rev.reverses_txn_id == Transaction.id),
             )
         )
         if account_id is not None:
@@ -441,6 +440,7 @@ class ReconciliationService:
         methodology_notes: list[str] = []
 
         for item in items:
+            acct = None
             if item.account_id is not None:
                 acct = await self._acct_repo.get_by_id(
                     user_id=user_id, portfolio_id=portfolio.id, account_id=item.account_id
@@ -479,6 +479,7 @@ class ReconciliationService:
             )
             fx_status: str | None = None
             methodology_diff: str | None = None
+            folio_status: str | None = None
 
             if item.reconciliation_scope == "HOLDING_QTY":
                 ledger_val: Decimal | None = await self._get_as_of_holding_qty(
@@ -553,6 +554,21 @@ class ReconciliationService:
                     if item.instrument_id is not None
                     else None
                 )
+                internal_folio = None
+                if acct is not None:
+                    internal_folio = (
+                        (acct.metadata_json or {}).get("folio")
+                        or acct.external_ref_masked
+                    )
+                if not internal_folio or not item.external_position_key:
+                    folio_status = "UNVERIFIED"
+                elif (
+                    str(internal_folio).strip().upper()
+                    == item.external_position_key.strip().upper()
+                ):
+                    folio_status = "MATCHED"
+                else:
+                    folio_status = "MISMATCH"
             else:
                 ledger_val = None
 
@@ -609,6 +625,7 @@ class ReconciliationService:
                     saved,
                     methodology_difference=methodology_diff,
                     fx_status=fx_status,
+                    folio_verification_status=folio_status,
                 )
             )
 

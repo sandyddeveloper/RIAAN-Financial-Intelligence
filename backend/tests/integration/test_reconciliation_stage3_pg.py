@@ -3,23 +3,37 @@
 from __future__ import annotations
 
 import tempfile
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 from app.accounting.errors import InsufficientPositionError, InvalidFinancialValueError
+from app.accounting.services.commands import (
+    JournalLegInput,
+    PostTransactionCommand,
+    ReverseTransactionCommand,
+)
 from app.accounting.services.import_commit_service import (
     DuplicateDecisionInput,
     ImportCommitService,
 )
 from app.accounting.services.ingestion_service import ImportFoundationService
+from app.accounting.services.posting_service import PostingService
 from app.accounting.services.reconciliation_service import (
     ExternalReconciliationInput,
     ReconciliationService,
 )
+from app.accounting.services.reversal_service import ReversalService
 from app.accounting.services.vault import EncryptedFileVault
+from app.accounting.types import (
+    EntryAccountType,
+    EntryDirection,
+    SettlementStatus,
+    SourceType,
+    TxnType,
+)
 from app.core.crypto import SecretCipher
 from app.core.exceptions import ConflictError
 from app.core.security import hash_password
@@ -431,6 +445,7 @@ async def test_stage3_selective_commit_rollback_and_3way_reconciliation_pg(
             assert rev1_runs[1].external_value == Decimal("0.000000000000")
             assert rev1_runs[2].status == "DISCREPANCY_OPEN"
             assert rev1_runs[2].ledger_value == Decimal("5.000000000000")
+            assert rev1_runs[2].folio_verification_status == "UNVERIFIED"
             assert rev1_runs[3].status == "MATCHED"
             assert rev1_runs[3].methodology_difference == "FIFO_VS_WAC"
             assert rev1_runs[4].status == "DISCREPANCY_OPEN"
@@ -500,6 +515,127 @@ async def test_stage3_selective_commit_rollback_and_3way_reconciliation_pg(
                 )
             ).scalar_one()
             assert rec_b.status == "DUPLICATE_SUSPECTED"
+            await s.commit()
+
+        # 6. Stage 3 Rev 2: In-batch near-duplicate detection within ONE import & historical reversal netting.
+        csv_in_batch = (
+            "date,type,isin,quantity,price,order_id\n"
+            f"2026-12-25,Buy,{isin},1,2000.00,INB-1\n"
+            f"2026-12-26,Buy,{isin},1,2000.00,INB-2\n"
+        ).encode("utf-8")
+        async with factory() as s:
+            ing = ImportFoundationService(s, cipher=cipher, vault=vault)
+            st_inb = await ing.stage_raw_upload(
+                user_id=user_id,
+                portfolio_id=portfolio_id,
+                account_id=account_id,
+                source_type="groww_csv",
+                original_filename="in_batch_fuzzy.csv",
+                mime_type="text/csv",
+                statement_from=None,
+                statement_to=None,
+                raw_bytes=csv_in_batch,
+            )
+            await ing.parse_and_normalize_import(
+                user_id=user_id, portfolio_id=portfolio_id, import_id=st_inb.id
+            )
+            await s.commit()
+
+        async with factory() as s:
+            c_inb = await ImportCommitService(s).commit_import_batch(
+                user_id=user_id, portfolio_id=portfolio_id, import_id=st_inb.id
+            )
+            assert c_inb.status == "VALIDATED"
+            assert c_inb.committed_rows == 0
+            assert c_inb.duplicate_rows == 1
+            recs_inb = list(
+                (
+                    await s.execute(
+                        select(ImportRecord)
+                        .where(ImportRecord.import_id == st_inb.id)
+                        .order_by(ImportRecord.row_number.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert [r.status for r in recs_inb] == ["VALID", "DUPLICATE_SUSPECTED"]
+            await s.commit()
+
+        # Reversal on 2026-12-03 nets cleanly on/after 2026-12-03 while 2026-12-01 remains 50000.
+        async with factory() as s:
+            dep_tmp = await PostingService(s).post_transaction(
+                PostTransactionCommand(
+                    user_id=user_id,
+                    portfolio_id=portfolio_id,
+                    account_id=account_id,
+                    txn_type=TxnType.DEPOSIT,
+                    trade_date=date(2026, 12, 3),
+                    settlement_date=date(2026, 12, 3),
+                    settlement_status=SettlementStatus.CONFIRMED,
+                    effective_at=datetime(2026, 12, 3, tzinfo=timezone.utc),
+                    currency="INR",
+                    gross_amount=Decimal("2500.00"),
+                    net_amount=Decimal("2500.00"),
+                    is_external_cash_flow=True,
+                    source_type=SourceType.MANUAL,
+                    idempotency_key=f"rev-hist-{uuid4()}",
+                    legs=(
+                        JournalLegInput(
+                            entry_account_type=EntryAccountType.CASH,
+                            direction=EntryDirection.DEBIT,
+                            amount=Decimal("2500.00"),
+                            currency="INR",
+                        ),
+                        JournalLegInput(
+                            entry_account_type=EntryAccountType.EXTERNAL_CAPITAL,
+                            direction=EntryDirection.CREDIT,
+                            amount=Decimal("2500.00"),
+                            currency="INR",
+                        ),
+                    ),
+                )
+            )
+            await ReversalService(s).reverse_transaction(
+                ReverseTransactionCommand(
+                    user_id=user_id,
+                    portfolio_id=portfolio_id,
+                    transaction_id=dep_tmp.transaction_id,
+                    notes="Reverse temporary deposit",
+                )
+            )
+            acct = await s.get(Account, account_id)
+            assert acct is not None
+            acct.external_ref_masked = "FOLIO-REAL-1"
+            await s.flush()
+
+            rev_check = await ReconciliationService(s).run_reconciliation(
+                user_id=user_id,
+                portfolio_id=portfolio_id,
+                items=[
+                    ExternalReconciliationInput(
+                        reconciliation_scope="CASH_BALANCE",
+                        source_side="broker_statement",
+                        statement_date=date(2026, 12, 4),
+                        external_value=Decimal("50000.00"),
+                        account_id=account_id,
+                        unit_or_currency="INR",
+                    ),
+                    ExternalReconciliationInput(
+                        reconciliation_scope="FOLIO_MISMATCH",
+                        source_side="cas_cams",
+                        statement_date=date(2026, 12, 30),
+                        external_value=Decimal("5"),
+                        account_id=account_id,
+                        instrument_id=inst_id,
+                        external_position_key="FOLIO-OTHER-2",
+                        unit_or_currency="SHARES",
+                    ),
+                ],
+            )
+            assert rev_check[0].status == "MATCHED"
+            assert rev_check[0].ledger_value == Decimal("50000.000000000000")
+            assert rev_check[1].folio_verification_status == "MISMATCH"
             await s.commit()
 
         async with factory() as s:

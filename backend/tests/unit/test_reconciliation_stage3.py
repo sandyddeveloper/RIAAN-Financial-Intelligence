@@ -92,7 +92,7 @@ def test_source_asset_and_scope_tolerances_and_classification() -> None:
         unit_or_currency="INR",
         external_value=Decimal("100.000"),
     )
-    assert mf_tol_broker == Decimal("0.000500000000")
+    assert mf_tol_broker == Decimal("0.001000000000")
 
     manual_tol = select_tolerance(
         source_side="manual_check",
@@ -146,7 +146,7 @@ def test_source_asset_and_scope_tolerances_and_classification() -> None:
         unit_or_currency="INR",
         external_value=Decimal("50000"),
     )
-    assert cb_tol_broker_large == Decimal("25.000000000000")
+    assert cb_tol_broker_large == Decimal("50.000000000000")
 
     assert classify_reconciliation_status(
         reconciliation_scope="HOLDING_QTY",
