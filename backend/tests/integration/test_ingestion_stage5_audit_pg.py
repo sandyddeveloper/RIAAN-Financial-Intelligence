@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from app.accounting.repositories.ingestion import IngestionRepository
-from app.core.logging import RedactingJsonFormatter
+from app.core.logging import REDACTED, RedactingJsonFormatter
 from app.core.security import create_access_token, hash_password
 from app.db.models.accounting import (
     Account,
@@ -234,6 +234,11 @@ async def test_stage5_e2e_ingestion_valuation_returns_security_and_legacy_audit_
                 assert conns.status_code == 200
                 assert "enc_broker_creds_should_never_leak" not in conns.text
                 assert "secret_ref_encrypted" not in conns.text
+                other_conns = await client.get(f"{_PREFIX}/broker-connections", headers=other_hdr)
+                assert other_conns.status_code == 200
+                assert other_conns.json()["data"] == []
+                assert "Zerodha ReadOnly" not in other_conns.text
+                assert "enc_broker_creds_should_never_leak" not in other_conns.text
 
                 # 2. Concurrent duplicate raw upload with X-PDF-Password -> single batch, no plaintext.
                 up_results = await asyncio.gather(
@@ -508,9 +513,30 @@ async def test_stage5_e2e_ingestion_valuation_returns_security_and_legacy_audit_
                     ).scalars().all()
                     assert len(rows) == 2
 
-        # Verify formatted JSON logs never recorded the PDF password or plaintext sentinel.
+        # Emit controlled secret-bearing log and exception records through RedactingJsonFormatter
+        # to prove both message/extra_fields and exc_info are actively scrubbed.
+        nested_secret = "tok_secret_123"
+        exc_secret = "ExcPdfSecret!77"
+        riaan_logger.info(
+            "Header X-PDF-Password: %s",
+            pdf_secret,
+            extra={
+                "extra_fields": {
+                    "headers": {"x-pdf-password": pdf_secret, "nested_token": nested_secret}
+                }
+            },
+        )
+        try:
+            raise RuntimeError(f"boom X-PDF-Password={exc_secret}")
+        except RuntimeError:
+            riaan_logger.exception("Simulated upload failure with secret")
+
+        # Verify formatted JSON logs never recorded any secret or plaintext sentinel.
         logged_output = log_stream.getvalue()
+        assert REDACTED in logged_output
         assert pdf_secret not in logged_output
+        assert nested_secret not in logged_output
+        assert exc_secret not in logged_output
         assert plaintext_sentinel.decode() not in logged_output
     finally:
         riaan_logger.removeHandler(log_handler)
