@@ -34,6 +34,9 @@ from app.accounting.services.market_data_providers.errors import (
 from app.accounting.services.market_data_providers.resilience import (
     ProviderResilienceCoordinator,
 )
+from app.accounting.services.market_data_providers.sanitizer import (
+    sanitize_provider_error_summary,
+)
 from app.accounting.services.market_data_providers.symbol_resolver import (
     InstrumentSymbolResolver,
 )
@@ -373,6 +376,7 @@ class MarketDataSyncService:
                     failure_category=getattr(exc, "failure_category", "PREFLIGHT_ERROR"),
                     error_summary=str(exc),
                 )
+                setattr(exc, "sync_run_id", run_id)
                 raise
 
             if hb_error:
@@ -424,11 +428,18 @@ class MarketDataSyncService:
                         failure_category="HEARTBEAT_LEASE_LOST",
                         error_summary=f"Heartbeat lease lost during provider fetch: {err_msg}",
                     )
-                    raise ConflictError(
-                        f"Heartbeat lease lost during provider fetch: {err_msg}"
+                    err = ConflictError(
+                        sanitize_provider_error_summary(
+                            f"Heartbeat lease lost during provider fetch: {err_msg}"
+                        )
+                        or "Heartbeat lease lost."
                     )
+                    setattr(err, "sync_run_id", run_id)
+                    setattr(err, "failure_category", "HEARTBEAT_LEASE_LOST")
+                    raise err
                 fetched_prices, fetched_fx = await fetch_task
-            except ConflictError:
+            except ConflictError as exc:
+                setattr(exc, "sync_run_id", run_id)
                 raise
             except ProviderError as exc:
                 await self._mark_run_failed(
@@ -436,6 +447,7 @@ class MarketDataSyncService:
                     failure_category=exc.failure_category,
                     error_summary=str(exc),
                 )
+                setattr(exc, "sync_run_id", run_id)
                 raise
             except Exception as exc:
                 await self._mark_run_failed(
@@ -443,6 +455,7 @@ class MarketDataSyncService:
                     failure_category="PROVIDER_FETCH_ERROR",
                     error_summary=f"{type(exc).__name__}: {exc}",
                 )
+                setattr(exc, "sync_run_id", run_id)
                 raise
             finally:
                 if not hb_lost_task.done():
@@ -552,7 +565,7 @@ class MarketDataSyncService:
                                 if fail_fast:
                                     raise
                                 error_count += 1
-                                last_error = f"{type(exc).__name__}: {exc}"
+                                last_error = sanitize_provider_error_summary(exc)
                     else:
                         for fx in fetched_fx:
                             try:
@@ -577,7 +590,7 @@ class MarketDataSyncService:
                                 if fail_fast:
                                     raise
                                 error_count += 1
-                                last_error = f"{type(exc).__name__}: {exc}"
+                                last_error = sanitize_provider_error_summary(exc)
 
                     if hb_error:
                         raise ConflictError(
@@ -644,6 +657,7 @@ class MarketDataSyncService:
                 failure_category=cat,
                 error_summary=f"{type(exc).__name__}: {exc}",
             )
+            setattr(exc, "sync_run_id", run_id)
             raise
         finally:
             hb_stop.set()
@@ -695,6 +709,7 @@ class MarketDataSyncService:
         error_summary: str,
     ) -> None:
         done_utc = datetime.now(timezone.utc)
+        safe_summary = sanitize_provider_error_summary(error_summary, max_len=2000)
         async with self._session_factory() as err_db:
             async with err_db.begin():
                 await err_db.execute(
@@ -706,7 +721,7 @@ class MarketDataSyncService:
                     .values(
                         status="FAILED",
                         failure_category=failure_category[:64],
-                        error_summary=error_summary[:2000],
+                        error_summary=safe_summary,
                         completed_at=done_utc,
                         heartbeat_at=done_utc,
                     )

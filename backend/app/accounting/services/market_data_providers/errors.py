@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from fastapi import status
+
+from app.core.exceptions import RiaanError
+
 
 class ProviderError(Exception):
     """Base error for all market data provider operations."""
@@ -142,4 +146,28 @@ class ProviderSsrfBlockedError(ProviderError):
             is_transient=False,
             trips_circuit=False,
             failure_category="SSRF_BLOCKED",
+        )
+
+
+class SyncRunFailedError(RiaanError):
+    """API-layer error carrying durable sync_run_id when a committed sync run fails."""
+
+    error_code = "MARKET_DATA_SYNC_FAILED"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        sync_run_id: str,
+        failure_category: str,
+        status_code: int = status.HTTP_422_UNPROCESSABLE_CONTENT,
+    ) -> None:
+        super().__init__(
+            message,
+            details={
+                "sync_run_id": sync_run_id,
+                "status": "FAILED",
+                "failure_category": failure_category,
+            },
+            status_code=status_code,
         )

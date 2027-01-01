@@ -24,15 +24,25 @@ from app.accounting.services.market_data_providers.errors import (
     ProviderSsrfBlockedError,
     ProviderSymbolNotFoundError,
     ProviderTransientError,
+    SyncRunFailedError,
 )
 from app.accounting.services.market_data_providers.http_client import (
     SecureProviderHttpClient,
     validate_outbound_https_url,
     validate_resolved_ip,
 )
+from app.accounting.services.market_data_providers.provider_service import (
+    MarketDataProviderManagementService,
+)
+from app.accounting.services.market_data_providers.registry import (
+    MarketDataAdapterRegistry,
+)
 from app.accounting.services.market_data_providers.resilience import (
     DispatchPermit,
     ProviderResilienceCoordinator,
+)
+from app.accounting.services.market_data_providers.sanitizer import (
+    sanitize_provider_error_summary,
 )
 from app.accounting.services.market_data_providers.symbol_resolver import (
     AmbiguousIdentifierError,
@@ -48,7 +58,9 @@ __all__ = [
     "DispatchPermit",
     "InstrumentSymbolResolver",
     "KeyringSecretCipher",
+    "MarketDataAdapterRegistry",
     "MarketDataProviderAdapter",
+    "MarketDataProviderManagementService",
     "MarketDataSyncService",
     "NormalizedFxQuote",
     "NormalizedPriceQuote",
@@ -67,8 +79,10 @@ __all__ = [
     "ProviderTransientError",
     "ResolvedProviderCredential",
     "SecureProviderHttpClient",
+    "SyncRunFailedError",
     "SyncRunResult",
     "compute_quote_payload_sha256",
+    "sanitize_provider_error_summary",
     "validate_outbound_https_url",
     "validate_provider_capabilities",
     "validate_resolved_ip",

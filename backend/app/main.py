@@ -9,6 +9,8 @@ from typing import AsyncIterator
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.accounting.services.market_data_providers.credentials import KeyringSecretCipher
+from app.accounting.services.market_data_providers.registry import MarketDataAdapterRegistry
 from app.api.v1 import api_v1_router
 from app.config.settings import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
@@ -17,6 +19,28 @@ from app.core.middleware import RiaanSecurityMiddleware
 from app.db.session import dispose_db, init_db
 
 logger = logging.getLogger("riaan.main")
+
+
+def _build_provider_keyring(cfg: Settings) -> KeyringSecretCipher:
+    """Build and fail-closed-validate versioned provider keyring from Settings."""
+    import json as _json
+
+    if cfg.provider_keyring_keys_json:
+        try:
+            raw_map = _json.loads(cfg.provider_keyring_keys_json)
+        except ValueError as exc:
+            raise ValueError("Invalid RIAAN_PROVIDER_KEYRING_KEYS_JSON format.") from exc
+        if not isinstance(raw_map, dict) or not raw_map:
+            raise ValueError("RIAAN_PROVIDER_KEYRING_KEYS_JSON must be a non-empty JSON object.")
+        keys_by_version = {int(k): str(v) for k, v in raw_map.items()}
+        return KeyringSecretCipher(
+            keys_by_version, primary_version=cfg.provider_keyring_primary_version
+        )
+
+    return KeyringSecretCipher(
+        {1: cfg.encryption_master_key.get_secret_value()},
+        primary_version=1,
+    )
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -35,6 +59,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             cfg.redis_enabled,
         )
         init_db(cfg)
+        app.state.provider_keyring = _build_provider_keyring(cfg)
+        app.state.market_data_adapter_registry = MarketDataAdapterRegistry()
         try:
             yield
         finally:

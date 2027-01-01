@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     jwt_secret_key: SecretStr = Field(min_length=32)
     jwt_algorithm: Literal["HS256"] = "HS256"
     encryption_master_key: SecretStr
+    provider_keyring_keys_json: str | None = None
+    provider_keyring_primary_version: int = Field(default=1, ge=1)
     access_token_expire_minutes: int = Field(default=15, ge=1, le=60)
     refresh_token_expire_days: int = Field(default=7, ge=1, le=30)
     cookie_secure: bool = True
