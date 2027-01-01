@@ -16,9 +16,9 @@ _IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 # Versioned authoritative NSE Equity (CM) calendar dataset from official NSE circulars:
 # - 2024: NSE Circular 154/2023
 # - 2025: NSE Circular 170/2024
-# - 2026: NSE Circular 212/2025
+# - 2026: NSE Circular 172/2025 (and Muhurat Trading Circular 149/2026)
 # Uncovered dates outside [NSE_CALENDAR_START, NSE_CALENDAR_END] fail closed.
-NSE_CALENDAR_VERSION = "nse_cm_2024_2026_v1"
+NSE_CALENDAR_VERSION = "nse_cm_2024_2026_v2"
 NSE_CALENDAR_START = date(2024, 1, 1)
 NSE_CALENDAR_END = date(2026, 12, 31)
 _NSE_STANDARD_CLOSE_IST = time(15, 30)
@@ -54,7 +54,7 @@ _NSE_HOLIDAYS: frozenset[date] = frozenset(
         date(2025, 10, 22),
         date(2025, 11, 5),
         date(2025, 12, 25),
-        # 2026 (NSE Circular 212/2025)
+        # 2026 (NSE Circular 172/2025)
         date(2026, 1, 26),
         date(2026, 3, 3),
         date(2026, 3, 26),
@@ -80,7 +80,7 @@ _NSE_SPECIAL_SESSIONS: dict[date, tuple[time, time]] = {
     date(2024, 11, 1): (time(18, 0), time(19, 0)),    # Diwali Muhurat Trading
     date(2025, 2, 1): (time(9, 15), time(15, 30)),    # Union Budget Saturday session
     date(2025, 10, 21): (time(13, 45), time(14, 45)), # Diwali Muhurat Trading
-    date(2026, 11, 8): (time(13, 45), time(14, 45)),  # Diwali Muhurat Trading
+    date(2026, 11, 8): (time(14, 20), time(15, 40)),  # Diwali Muhurat Trading (Circular 149/2026)
 }
 
 # Canonical & Yahoo Finance exchange codes -> (calendar key, IANA timezone)

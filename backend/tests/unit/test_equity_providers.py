@@ -396,6 +396,9 @@ def test_nse_calendar_distinct_from_bse_and_special_sessions() -> None:
     assert is_trading_session("NSE", date(2025, 2, 26)) is False
     assert is_trading_session("NSE", date(2026, 9, 14)) is False
     assert is_trading_session("NSE", date(2026, 11, 8)) is True  # 2026 Diwali Muhurat Sunday
+    assert session_close_utc("NSE", date(2026, 11, 8)) == datetime(
+        2026, 11, 8, 10, 10, tzinfo=timezone.utc
+    )
 
     # Uncovered dates outside 2024-01-01..2026-12-31 fail closed
     for uncovered in (date(2023, 12, 29), date(2027, 1, 4)):
