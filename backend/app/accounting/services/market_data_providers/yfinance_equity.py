@@ -93,11 +93,17 @@ def parse_yfinance_chart_payload(
     to_date: date,
     fetched_at: datetime,
     expected_currency: str | None = None,
+    allow_delayed: bool = False,
 ) -> list[NormalizedPriceQuote]:
     """Parse Yahoo Finance Chart v8 JSON into unadjusted ``NormalizedPriceQuote`` records.
 
     Strictly reads ``indicators.quote[0]`` (raw unadjusted prices) and never reads
     ``indicators.adjclose[0]``. Normalizes timestamps via exchange calendars.
+
+    Unfinished daily candles (``fetched_at < session_close_utc``) are NEVER classified
+    as ``EOD_CLOSE``: when ``allow_delayed=False`` (default) they are deferred/omitted;
+    when ``allow_delayed=True`` they are emitted as ``DELAYED`` with ``price_timestamp``
+    capped at ``fetched_at``.
     """
     if not isinstance(payload, dict) or "chart" not in payload:
         raise ProviderDataValidationError("Yahoo Finance payload missing 'chart' object.")
@@ -208,13 +214,26 @@ def parse_yfinance_chart_payload(
                 )
             continue
 
+        close_utc = session_close_utc(exchange_name, session_dt)
+        is_completed_eod = fetched_at >= close_utc
+        if not is_completed_eod:
+            if not allow_delayed:
+                # Defer unfinished current-session candle rather than misclassifying as EOD_CLOSE
+                continue
+            bar_utc = datetime.fromtimestamp(float(ts_val), tz=timezone.utc)
+            eff_ts = min(bar_utc, fetched_at) if bar_utc <= fetched_at else fetched_at
+            eff_price_type = "DELAYED"
+        else:
+            eff_ts = close_utc
+            eff_price_type = "EOD_CLOSE"
+
         by_date[session_dt] = NormalizedPriceQuote(
             instrument_id=instrument_id,
             provider_id=provider_id,
             price_date=session_dt,
-            price_timestamp=session_close_utc(exchange_name, session_dt),
+            price_timestamp=eff_ts,
             interval="1D",
-            price_type="EOD_CLOSE",
+            price_type=eff_price_type,
             is_adjusted=False,
             open_price=open_p,
             high_price=high_p,
@@ -241,6 +260,8 @@ class YfinanceEquityAdapter:
         max_concurrency: int = 5,
         batch_timeout_seconds: float = 120.0,
         expected_currencies: dict[UUID, str] | None = None,
+        allow_delayed: bool = False,
+        now_provider: Any = None,
     ) -> None:
         if batch_timeout_seconds <= 0:
             raise ValueError("batch_timeout_seconds must be positive.")
@@ -251,6 +272,8 @@ class YfinanceEquityAdapter:
         self._max_concurrency = max(1, max_concurrency)
         self._batch_timeout_seconds = float(batch_timeout_seconds)
         self._expected_currencies = expected_currencies or {}
+        self._allow_delayed = allow_delayed
+        self._now_provider = now_provider or (lambda: datetime.now(timezone.utc))
 
     @property
     def provider_code(self) -> str:
@@ -283,7 +306,7 @@ class YfinanceEquityAdapter:
         fail_fast: bool = False,
     ) -> PriceBatchResult:
         sem = asyncio.Semaphore(self._max_concurrency)
-        fetched_at = datetime.now(timezone.utc)
+        fetched_at: datetime = self._now_provider()
         period1 = int(datetime.combine(from_date - timedelta(days=1), time(0, 0), tzinfo=timezone.utc).timestamp())
         period2 = int(datetime.combine(to_date + timedelta(days=2), time(0, 0), tzinfo=timezone.utc).timestamp())
 
@@ -322,6 +345,7 @@ class YfinanceEquityAdapter:
                         to_date=to_date,
                         fetched_at=fetched_at,
                         expected_currency=self._expected_currencies.get(inst_id),
+                        allow_delayed=self._allow_delayed,
                     )
                     return parsed, None
                 except (

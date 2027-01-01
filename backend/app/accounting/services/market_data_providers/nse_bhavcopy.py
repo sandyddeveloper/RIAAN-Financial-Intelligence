@@ -296,9 +296,12 @@ class NseBhavcopyAdapter:
         cur = from_date
         while cur <= to_date:
             if is_trading_session("NSE", cur):
-                if cur == today_ist and now_ist.time() < _NSE_PUBLISH_CUTOFF_IST:
+                if cur == today_ist and (
+                    now_utc < session_close_utc("NSE", cur)
+                    or now_ist.time() < _NSE_PUBLISH_CUTOFF_IST
+                ):
                     raise ProviderTransientError(
-                        "NSE EOD Bhavcopy for today is not yet published before 18:00 IST.",
+                        "NSE EOD Bhavcopy for today is not yet published.",
                         failure_category="ARCHIVE_NOT_YET_PUBLISHED",
                     )
                 trading_dates.append(cur)

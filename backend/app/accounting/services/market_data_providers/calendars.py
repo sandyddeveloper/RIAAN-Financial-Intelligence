@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
@@ -11,11 +11,14 @@ import pandas as pd
 
 from app.accounting.services.market_data_providers.errors import ProviderDataValidationError
 
-# Canonical & Yahoo Finance exchange codes -> (exchange_calendars code, IANA timezone)
+_IST = timezone(timedelta(hours=5, minutes=30), name="IST")
+
+# Canonical & Yahoo Finance exchange codes -> (calendar key, IANA timezone)
+# NOTE: XNSE is our explicit NSE calendar (not aliased blindly to BSE/XBOM).
 EXCHANGE_TO_CALENDAR: dict[str, tuple[str, str]] = {
-    # India
-    "NSE": ("XBOM", "Asia/Kolkata"),
-    "NSI": ("XBOM", "Asia/Kolkata"),
+    # India (NSE distinct from BSE)
+    "NSE": ("XNSE", "Asia/Kolkata"),
+    "NSI": ("XNSE", "Asia/Kolkata"),
     "BSE": ("XBOM", "Asia/Kolkata"),
     "BOM": ("XBOM", "Asia/Kolkata"),
     # United States
@@ -48,13 +51,26 @@ EXCHANGE_TO_CALENDAR: dict[str, tuple[str, str]] = {
 }
 
 
+# Explicit NSE special trading sessions (open_ist, close_ist) and NSE-only holiday overrides
+# where NSE diverges from the baseline XBOM calendar (e.g. Diwali Muhurat & Saturday DR/Budget sessions).
+_NSE_SPECIAL_SESSIONS: dict[date, tuple[time, time]] = {
+    date(2024, 3, 2): (time(9, 15), time(12, 30)),    # NSE Saturday DR live-site switch
+    date(2024, 5, 18): (time(9, 15), time(12, 30)),   # NSE Saturday DR live-site switch
+    date(2024, 11, 1): (time(18, 0), time(19, 0)),    # Diwali Muhurat Trading
+    date(2025, 2, 1): (time(9, 15), time(15, 30)),    # Union Budget Saturday session
+    date(2025, 10, 21): (time(13, 45), time(14, 45)), # Diwali Muhurat Trading
+}
+_NSE_EXTRA_HOLIDAYS: frozenset[date] = frozenset()
+
+
 @lru_cache(maxsize=16)
 def _get_calendar(calendar_code: str) -> xcals.ExchangeCalendar:
-    return xcals.get_calendar(calendar_code)
+    base_code = "XBOM" if calendar_code == "XNSE" else calendar_code
+    return xcals.get_calendar(base_code)
 
 
-def resolve_exchange_calendar(exchange_code: str) -> tuple[xcals.ExchangeCalendar, str]:
-    """Resolve an exchange code to its exchange_calendars instance and IANA timezone.
+def resolve_exchange_calendar(exchange_code: str) -> tuple[str, xcals.ExchangeCalendar, str]:
+    """Resolve an exchange code to ``(calendar_key, base_calendar, iana_tz)``.
 
     Fails closed for unsupported or unknown exchanges.
     """
@@ -64,27 +80,40 @@ def resolve_exchange_calendar(exchange_code: str) -> tuple[xcals.ExchangeCalenda
         raise ProviderDataValidationError(
             f"Unsupported or unknown exchange code for calendar normalization: {exchange_code!r}."
         )
-    cal_code, tz_name = mapping
-    return _get_calendar(cal_code), tz_name
+    cal_key, tz_name = mapping
+    return cal_key, _get_calendar(cal_key), tz_name
 
 
 def is_trading_session(exchange_code: str, session_date: date) -> bool:
     """Return True if ``session_date`` is a scheduled trading session on ``exchange_code``."""
-    cal, _ = resolve_exchange_calendar(exchange_code)
+    cal_key, cal, _ = resolve_exchange_calendar(exchange_code)
+    if cal_key == "XNSE":
+        if session_date in _NSE_EXTRA_HOLIDAYS:
+            return False
+        if session_date in _NSE_SPECIAL_SESSIONS:
+            return True
     ts = pd.Timestamp(session_date.isoformat())
     return bool(cal.is_session(ts))
 
 
 def session_date_from_epoch(exchange_code: str, epoch_seconds: int | float) -> date:
     """Derive the local exchange trading session date from a Unix UTC timestamp."""
-    _, tz_name = resolve_exchange_calendar(exchange_code)
+    _, _, tz_name = resolve_exchange_calendar(exchange_code)
     dt_utc = datetime.fromtimestamp(float(epoch_seconds), tz=timezone.utc)
     return dt_utc.astimezone(ZoneInfo(tz_name)).date()
 
 
 def session_close_utc(exchange_code: str, session_date: date) -> datetime:
-    """Return the exact UTC closing timestamp (handling DST & early closes) for ``session_date``."""
-    cal, _ = resolve_exchange_calendar(exchange_code)
+    """Return the exact UTC closing timestamp (handling DST, early closes & NSE special sessions)."""
+    cal_key, cal, _ = resolve_exchange_calendar(exchange_code)
+    if cal_key == "XNSE":
+        if session_date in _NSE_EXTRA_HOLIDAYS:
+            raise ProviderDataValidationError(
+                f"{session_date.isoformat()} is an NSE holiday."
+            )
+        if session_date in _NSE_SPECIAL_SESSIONS:
+            _, close_ist = _NSE_SPECIAL_SESSIONS[session_date]
+            return datetime.combine(session_date, close_ist, tzinfo=_IST).astimezone(timezone.utc)
     ts = pd.Timestamp(session_date.isoformat())
     if not cal.is_session(ts):
         raise ProviderDataValidationError(

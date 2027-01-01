@@ -498,6 +498,117 @@ async def test_a41_capabilities_nse_yfinance_sync_and_valuation_precedence_pg(
         assert best_uk.price_type == "EOD_CLOSE"
         assert best_uk.close_price == Decimal("15.250000")
 
+    # 5b. Unfinished Yahoo session guard in PG18 (2025-01-28 LSE closes at 16:30 UTC):
+    #     Before close (16:00 UTC), allow_delayed=False defers (0 ingested),
+    #     allow_delayed=True ingests DELAYED, and at close (16:30 UTC) EOD_CLOSE is ingested & wins.
+    d_next = date(2025, 1, 28)
+    ts_uk_next = int(datetime(2025, 1, 28, 15, 30, tzinfo=timezone.utc).timestamp())
+
+    def _yf_next_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "chart": {
+                    "result": [
+                        {
+                            "meta": {"exchangeName": "LSE", "currency": "GBp"},
+                            "timestamp": [ts_uk_next],
+                            "indicators": {
+                                "quote": [
+                                    {
+                                        "open": [1600],
+                                        "high": [1620],
+                                        "low": [1590],
+                                        "close": [1610],
+                                        "volume": [200],
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                    "error": None,
+                }
+            },
+        )
+
+    yf_deferred = YfinanceEquityAdapter(
+        resilience=coord,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"query1.finance.yahoo.com"}),
+            transport=httpx.MockTransport(_yf_next_handler),
+            dns_resolver=_public_dns,
+        ),
+        expected_currencies={inst_uk: "GBP"},
+        allow_delayed=False,
+        now_provider=lambda: datetime(2025, 1, 28, 16, 0, tzinfo=timezone.utc),
+    )
+    r_def = await svc.sync_prices(
+        user_id=uid,
+        adapter=yf_deferred,
+        instrument_ids=[inst_uk],
+        preferred_id_types=("yahoo_ticker",),
+        from_date=d_next,
+        to_date=d_next,
+    )
+    assert r_def.status == "COMPLETED"
+    assert r_def.ingested_count == 0
+
+    yf_delayed = YfinanceEquityAdapter(
+        resilience=coord,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"query1.finance.yahoo.com"}),
+            transport=httpx.MockTransport(_yf_next_handler),
+            dns_resolver=_public_dns,
+        ),
+        expected_currencies={inst_uk: "GBP"},
+        allow_delayed=True,
+        now_provider=lambda: datetime(2025, 1, 28, 16, 0, tzinfo=timezone.utc),
+    )
+    r_del = await svc.sync_prices(
+        user_id=uid,
+        adapter=yf_delayed,
+        instrument_ids=[inst_uk],
+        preferred_id_types=("yahoo_ticker",),
+        from_date=d_next,
+        to_date=d_next,
+    )
+    assert r_del.status == "COMPLETED"
+    assert r_del.ingested_count == 1
+
+    yf_closed = YfinanceEquityAdapter(
+        resilience=coord,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"query1.finance.yahoo.com"}),
+            transport=httpx.MockTransport(_yf_next_handler),
+            dns_resolver=_public_dns,
+        ),
+        expected_currencies={inst_uk: "GBP"},
+        allow_delayed=False,
+        now_provider=lambda: datetime(2025, 1, 28, 16, 30, tzinfo=timezone.utc),
+    )
+    r_cls = await svc.sync_prices(
+        user_id=uid,
+        adapter=yf_closed,
+        instrument_ids=[inst_uk],
+        preferred_id_types=("yahoo_ticker",),
+        from_date=d_next,
+        to_date=d_next,
+    )
+    assert r_cls.status == "COMPLETED"
+    assert r_cls.ingested_count == 1
+
+    async with factory() as s:
+        val_svc = PortfolioValuationService(s)
+        best_next = await val_svc._find_best_price(
+            instrument_id=inst_uk,
+            valuation_date=d_next,
+            as_of_ts=datetime(2025, 1, 28, 17, 0, tzinfo=timezone.utc),
+            max_lookback_days=7,
+        )
+        assert best_next is not None
+        assert best_next.price_type == "EOD_CLOSE"
+        assert best_next.price_timestamp == datetime(2025, 1, 28, 16, 30, tzinfo=timezone.utc)
+
         # 6. Ledger & tax-lot immutability check
         assert (
             await s.execute(select(func.count(Transaction.id)).where(Transaction.portfolio_id == pid))

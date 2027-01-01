@@ -365,3 +365,155 @@ async def test_yfinance_per_symbol_permits_and_batch_deadline() -> None:
     assert exc_dl.value.failure_category == "BATCH_DEADLINE_EXCEEDED"
     assert resilience.calls >= 1
     assert cancelled >= 1
+
+
+def test_nse_calendar_distinct_from_bse_and_special_sessions() -> None:
+    # NSE uses XNSE, distinct from BSE's XBOM
+    assert resolve_exchange_calendar("NSE")[0] == "XNSE"
+    assert resolve_exchange_calendar("NSI")[0] == "XNSE"
+    assert resolve_exchange_calendar("BSE")[0] == "XBOM"
+
+    # Diwali Muhurat Trading (2024-11-01): NSE special session 18:00-19:00 IST (13:30 UTC close),
+    # whereas XBOM (BSE) marks 2024-11-01 as non-session.
+    assert is_trading_session("NSE", date(2024, 11, 1)) is True
+    assert is_trading_session("BSE", date(2024, 11, 1)) is False
+    assert session_close_utc("NSE", date(2024, 11, 1)) == datetime(
+        2024, 11, 1, 13, 30, tzinfo=timezone.utc
+    )
+
+    # NSE Saturday DR live-site switch (2024-05-18): 12:30 IST close (07:00 UTC)
+    assert is_trading_session("NSE", date(2024, 5, 18)) is True
+    assert is_trading_session("BSE", date(2024, 5, 18)) is False
+    assert session_close_utc("NSE", date(2024, 5, 18)) == datetime(
+        2024, 5, 18, 7, 0, tzinfo=timezone.utc
+    )
+
+
+def test_yfinance_unfinished_candle_before_at_after_close_and_early_close() -> None:
+    inst_id = uuid4()
+    prov_id = uuid4()
+
+    # 1. Regular US session (2025-07-01, NMS, close 20:00 UTC)
+    ts_bar = int(datetime(2025, 7, 1, 15, 0, tzinfo=timezone.utc).timestamp())
+    payload = {
+        "chart": {
+            "result": [
+                {
+                    "meta": {"exchangeName": "NMS", "currency": "USD"},
+                    "timestamp": [ts_bar],
+                    "indicators": {
+                        "quote": [
+                            {
+                                "open": [200.0],
+                                "high": [203.0],
+                                "low": [199.0],
+                                "close": [202.0],
+                                "volume": [100],
+                            }
+                        ]
+                    },
+                }
+            ],
+            "error": None,
+        }
+    }
+
+    before_close = datetime(2025, 7, 1, 19, 59, 59, tzinfo=timezone.utc)
+    # allow_delayed=False -> deferred (never classified as EOD_CLOSE)
+    assert (
+        parse_yfinance_chart_payload(
+            payload=payload,
+            instrument_id=inst_id,
+            provider_id=prov_id,
+            from_date=date(2025, 7, 1),
+            to_date=date(2025, 7, 1),
+            fetched_at=before_close,
+            expected_currency="USD",
+            allow_delayed=False,
+        )
+        == []
+    )
+    # allow_delayed=True -> explicitly classified as DELAYED with price_timestamp <= fetched_at
+    delayed_q = parse_yfinance_chart_payload(
+        payload=payload,
+        instrument_id=inst_id,
+        provider_id=prov_id,
+        from_date=date(2025, 7, 1),
+        to_date=date(2025, 7, 1),
+        fetched_at=before_close,
+        expected_currency="USD",
+        allow_delayed=True,
+    )
+    assert len(delayed_q) == 1
+    assert delayed_q[0].price_type == "DELAYED"
+    assert delayed_q[0].price_timestamp <= before_close
+
+    # At close (20:00:00 UTC) and after close (20:05:00 UTC) -> EOD_CLOSE
+    for fetch_ts in (
+        datetime(2025, 7, 1, 20, 0, 0, tzinfo=timezone.utc),
+        datetime(2025, 7, 1, 20, 5, 0, tzinfo=timezone.utc),
+    ):
+        eod_q = parse_yfinance_chart_payload(
+            payload=payload,
+            instrument_id=inst_id,
+            provider_id=prov_id,
+            from_date=date(2025, 7, 1),
+            to_date=date(2025, 7, 1),
+            fetched_at=fetch_ts,
+            expected_currency="USD",
+            allow_delayed=False,
+        )
+        assert len(eod_q) == 1
+        assert eod_q[0].price_type == "EOD_CLOSE"
+        assert eod_q[0].price_timestamp == datetime(2025, 7, 1, 20, 0, tzinfo=timezone.utc)
+
+    # 2. Early-close session (2024-11-29 Black Friday, NYSE closes at 18:00 UTC instead of 21:00 UTC)
+    ts_early = int(datetime(2024, 11, 29, 16, 0, tzinfo=timezone.utc).timestamp())
+    early_payload = {
+        "chart": {
+            "result": [
+                {
+                    "meta": {"exchangeName": "NYQ", "currency": "USD"},
+                    "timestamp": [ts_early],
+                    "indicators": {
+                        "quote": [
+                            {
+                                "open": [100.0],
+                                "high": [102.0],
+                                "low": [99.5],
+                                "close": [101.5],
+                                "volume": [50],
+                            }
+                        ]
+                    },
+                }
+            ],
+            "error": None,
+        }
+    }
+    assert (
+        parse_yfinance_chart_payload(
+            payload=early_payload,
+            instrument_id=inst_id,
+            provider_id=prov_id,
+            from_date=date(2024, 11, 29),
+            to_date=date(2024, 11, 29),
+            fetched_at=datetime(2024, 11, 29, 17, 59, 59, tzinfo=timezone.utc),
+            expected_currency="USD",
+            allow_delayed=False,
+        )
+        == []
+    )
+    early_eod = parse_yfinance_chart_payload(
+        payload=early_payload,
+        instrument_id=inst_id,
+        provider_id=prov_id,
+        from_date=date(2024, 11, 29),
+        to_date=date(2024, 11, 29),
+        fetched_at=datetime(2024, 11, 29, 18, 0, 0, tzinfo=timezone.utc),
+        expected_currency="USD",
+        allow_delayed=False,
+    )
+    assert len(early_eod) == 1
+    assert early_eod[0].price_type == "EOD_CLOSE"
+    assert early_eod[0].price_timestamp == datetime(2024, 11, 29, 18, 0, tzinfo=timezone.utc)
