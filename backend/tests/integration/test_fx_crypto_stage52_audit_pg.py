@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import socket
 import ssl
 from datetime import date, datetime, timezone
@@ -27,9 +28,11 @@ from app.accounting.services.market_data_providers import (
     SecureProviderHttpClient,
 )
 from app.accounting.services.posting_service import PostingService
+from app.accounting.services.valuation_calc import resolve_fx_rate
 from app.accounting.services.valuation_service import PortfolioValuationService
 from app.accounting.types import SettlementStatus, SourceType, TxnType
 from app.core.exceptions import NotFoundError
+from app.core.logging import RedactingJsonFormatter
 from app.core.security import hash_password
 from app.db.models.accounting import (
     Account,
@@ -47,10 +50,11 @@ from app.db.models.accounting import (
     Transaction,
     TransactionEntry,
 )
+from app.db.models.audit import AuditEvent
 from app.db.models.connections import DataProvider, ProviderInstrumentMapping
 from app.db.models.user import User
 from cryptography.fernet import Fernet
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 pytestmark = pytest.mark.integration
@@ -62,6 +66,22 @@ def _public_dns(host: str, port: int, **_: Any) -> list[Any]:
 
 def _full_row_tuple(row: Any) -> tuple[tuple[str, str], ...]:
     return tuple((col.name, repr(getattr(row, col.name))) for col in row.__table__.columns)
+
+
+async def _market_data_snapshot(s: AsyncSession) -> dict[str, Any]:
+    prices = [
+        _full_row_tuple(r)
+        for r in (await s.execute(select(PriceHistory).order_by(PriceHistory.id))).scalars().all()
+    ]
+    fx = [
+        _full_row_tuple(r)
+        for r in (
+            await s.execute(select(CurrencyExchangeRate).order_by(CurrencyExchangeRate.id))
+        )
+        .scalars()
+        .all()
+    ]
+    return {"counts": (len(prices), len(fx)), "prices": prices, "fx": fx}
 
 
 async def _protected_snapshot(s: AsyncSession, portfolio_id: UUID) -> dict[str, Any]:
@@ -278,7 +298,7 @@ async def _seed_a52_context(db_engine: AsyncEngine) -> dict[str, Any]:
             await s.execute(
                 delete(CurrencyExchangeRate).where(
                     CurrencyExchangeRate.rate_date.in_(
-                        [date(2025, 1, 3), date(2025, 1, 6), date(2025, 7, 3)]
+                        [date(2025, 1, 3), date(2025, 1, 6), date(2025, 7, 3), date(2025, 7, 15)]
                     ),
                     CurrencyExchangeRate.provider_id.in_([rbi_prov.id, fred_prov.id]),
                 )
@@ -565,6 +585,20 @@ async def test_a52_fx_crypto_valuation_cutoffs_staleness_isolation_and_immutabil
     assert r_c_del.ingested_count == 2
     async with factory() as s:
         assert await _protected_snapshot(s, port_a) == baseline_snap
+        delayed_rows = list(
+            (
+                await s.execute(
+                    select(PriceHistory).where(
+                        PriceHistory.instrument_id.in_([inst_btc, inst_eth]),
+                        PriceHistory.price_date == d_crypto,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(delayed_rows) == 2
+        assert all(r.price_type == "DELAYED" for r in delayed_rows)
 
     # 4c. Completed candle (strictly after close_ms, 2025-07-04 00:00:00Z) -> EOD_CLOSE
     crypto_eod = CcxtPublicCryptoAdapter(
@@ -664,6 +698,52 @@ async def test_a52_fx_crypto_valuation_cutoffs_staleness_isolation_and_immutabil
             as_of_ts=datetime(2025, 7, 3, 23, 59, 59, tzinfo=timezone.utc),
         )
         assert dir_jpy_usd is None and inv_jpy_usd is not None and inv_jpy_usd.rate == Decimal("148.0000000000")
+        resolved_jpy_usd = resolve_fx_rate(
+            from_currency="JPY",
+            to_currency="USD",
+            direct=dir_jpy_usd,
+            inverse=inv_jpy_usd,
+            valuation_date=date(2025, 7, 3),
+            as_of_ts=datetime(2025, 7, 3, 23, 59, 59, tzinfo=timezone.utc),
+            valuation_mode="daily_snapshot",
+        )
+        assert resolved_jpy_usd.rate_type == "INVERSE_DERIVED"
+        assert resolved_jpy_usd.provider_code == "fred"
+        assert resolved_jpy_usd.rate_used == (Decimal("1") / Decimal("148.0000000000")).quantize(
+            Decimal("0.0000000001")
+        )
+
+        # Future FX exclusion: seed both a future rate_date (2025-07-15) and a same-date future rate_timestamp
+        # (2025-07-03 23:59:59 when querying as_of 12:00:00) and verify historical valuation excludes both.
+        s.add(
+            CurrencyExchangeRate(
+                base_currency="USD",
+                quote_currency="INR",
+                provider_id=ctx["rbi_id"],
+                rate_timestamp=datetime(2025, 7, 15, 7, 30, tzinfo=timezone.utc),
+                rate_date=date(2025, 7, 15),
+                rate=Decimal("99.9900000000"),
+                rate_type="REFERENCE_EOD",
+                fetched_at=datetime.now(timezone.utc),
+            )
+        )
+        await s.flush()
+        fx_not_future = await val_svc._find_best_fx_row(
+            base_currency="USD",
+            quote_currency="INR",
+            valuation_date=date(2025, 7, 4),
+            as_of_ts=datetime(2025, 7, 4, 23, 59, 59, tzinfo=timezone.utc),
+        )
+        assert fx_not_future is not None
+        assert fx_not_future.rate_date == date(2025, 7, 3)
+        assert fx_not_future.rate == Decimal("85.5000000000")
+        fx_midday = await val_svc._find_best_fx_row(
+            base_currency="EUR",
+            quote_currency="USD",
+            valuation_date=date(2025, 7, 3),
+            as_of_ts=datetime(2025, 7, 3, 12, 0, 0, tzinfo=timezone.utc),
+        )
+        assert fx_midday is None
 
         # Exact Decimal valuation on 2025-07-03 (RBI 85.50 > FRED 85.20; EOD_CLOSE crypto beats DELAYED):
         # - BTC: 0.5 * 110,000 USD = 55,000 USD * 85.50 = 4,702,500.000000 INR
@@ -755,10 +835,9 @@ async def test_a52_fx_crypto_valuation_cutoffs_staleness_isolation_and_immutabil
         assert await _protected_snapshot(s, port_a) == after_val_snap
 
     # 8. Failed syncs (SSRF, RBI missing working day, uncovered RBI date, FRED 401, Crypto TLS) leave
-    #    PriceHistory, CurrencyExchangeRate, and all 6 protected tables unchanged
+    #    PriceHistory, CurrencyExchangeRate, and all 6 protected tables unchanged (full-row snapshots)
     async with factory() as s:
-        ph_before = (await s.execute(select(func.count(PriceHistory.id)))).scalar_one()
-        fx_before = (await s.execute(select(func.count(CurrencyExchangeRate.id)))).scalar_one()
+        md_before_failures = await _market_data_snapshot(s)
 
     # 8a. RBI SSRF
     with pytest.raises(ProviderSsrfBlockedError) as exc_rbi_ssrf:
@@ -780,6 +859,7 @@ async def test_a52_fx_crypto_valuation_cutoffs_staleness_isolation_and_immutabil
         )
     async with factory() as s:
         assert await _protected_snapshot(s, port_a) == after_val_snap
+        assert await _market_data_snapshot(s) == md_before_failures
 
     # 8b. RBI missing working day (empty response on 2025-09-08 working day)
     with pytest.raises(ProviderTransientError) as exc_rbi_miss:
@@ -800,6 +880,7 @@ async def test_a52_fx_crypto_valuation_cutoffs_staleness_isolation_and_immutabil
     assert exc_rbi_miss.value.failure_category == "ARCHIVE_MISSING_FOR_TRADING_DAY"
     async with factory() as s:
         assert await _protected_snapshot(s, port_a) == after_val_snap
+        assert await _market_data_snapshot(s) == md_before_failures
 
     # 8c. Uncovered RBI calendar date (2023-12-29)
     with pytest.raises(ProviderDataValidationError) as exc_rbi_uncov:
@@ -812,26 +893,47 @@ async def test_a52_fx_crypto_valuation_cutoffs_staleness_isolation_and_immutabil
         )
     async with factory() as s:
         assert await _protected_snapshot(s, port_a) == after_val_snap
+        assert await _market_data_snapshot(s) == md_before_failures
 
-    # 8d. FRED 401 key redaction
-    with pytest.raises(ProviderAuthError) as exc_fred_401:
-        await sync_svc.sync_fx_rates(
-            user_id=uid_a,
-            adapter=FredFxAdapter(
-                resilience=coord,
-                http_client=SecureProviderHttpClient(
-                    allowed_hosts=frozenset({"api.stlouisfed.org"}),
-                    transport=httpx.MockTransport(lambda _r: httpx.Response(401)),
-                    dns_resolver=_public_dns,
+    # 8d. FRED 401 key redaction across exception, formatted logs, MarketDataSyncRun, and AuditEvent
+    captured_logs: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured_logs.append(self.format(record))
+
+    handler = _ListHandler()
+    handler.setFormatter(RedactingJsonFormatter())
+    root_logger = logging.getLogger()
+    root_logger.addHandler(handler)
+    try:
+        with pytest.raises(ProviderAuthError) as exc_fred_401:
+            await sync_svc.sync_fx_rates(
+                user_id=uid_a,
+                adapter=FredFxAdapter(
+                    resilience=coord,
+                    http_client=SecureProviderHttpClient(
+                        allowed_hosts=frozenset({"api.stlouisfed.org"}),
+                        transport=httpx.MockTransport(lambda _r: httpx.Response(401)),
+                        dns_resolver=_public_dns,
+                    ),
                 ),
-            ),
-            fx_pairs=[("USD", "INR")],
-            from_date=date(2025, 7, 3),
-            to_date=date(2025, 7, 3),
-        )
+                fx_pairs=[("USD", "INR")],
+                from_date=date(2025, 7, 3),
+                to_date=date(2025, 7, 3),
+            )
+    finally:
+        root_logger.removeHandler(handler)
+
     assert fred_secret not in str(exc_fred_401.value)
+    assert all(fred_secret not in line for line in captured_logs)
     async with factory() as s:
         assert await _protected_snapshot(s, port_a) == after_val_snap
+        assert await _market_data_snapshot(s) == md_before_failures
+        audit_rows = list(
+            (await s.execute(select(AuditEvent).where(AuditEvent.actor_id == uid_a))).scalars().all()
+        )
+        assert all(fred_secret not in repr(a.action_metadata) for a in audit_rows)
 
     # 8e. Crypto TLS failure fatal even with fail_fast=False
     def _tls_fail(_r: httpx.Request) -> httpx.Response:
@@ -860,8 +962,7 @@ async def test_a52_fx_crypto_valuation_cutoffs_staleness_isolation_and_immutabil
     assert exc_crypto_tls.value.failure_category == "TLS_HANDSHAKE_FAILED"
 
     async with factory() as s:
-        assert (await s.execute(select(func.count(PriceHistory.id)))).scalar_one() == ph_before
-        assert (await s.execute(select(func.count(CurrencyExchangeRate.id)))).scalar_one() == fx_before
+        assert await _market_data_snapshot(s) == md_before_failures
         assert await _protected_snapshot(s, port_a) == after_val_snap
 
         for exc_obj, exp_cat in [
