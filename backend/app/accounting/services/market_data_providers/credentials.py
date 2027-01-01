@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.accounting.services.market_data_providers.errors import (
     ProviderAuthError,
@@ -64,9 +64,16 @@ class ResolvedProviderCredential:
 class ProviderCredentialResolver:
     """Resolves user BYOK or system-managed credentials for a DataProvider."""
 
-    def __init__(self, db: AsyncSession, keyring: KeyringSecretCipher) -> None:
+    def __init__(
+        self,
+        db: AsyncSession,
+        keyring: KeyringSecretCipher,
+        *,
+        session_factory: async_sessionmaker[AsyncSession] | None = None,
+    ) -> None:
         self._db = db
         self._keyring = keyring
+        self._session_factory = session_factory
 
     async def resolve_for_provider(
         self, *, provider: DataProvider, user_id: UUID
@@ -118,8 +125,17 @@ class ProviderCredentialResolver:
                 cred.encrypted_secret, key_version=cred.encryption_key_version
             )
         except ProviderCredentialDecryptionError:
-            cred.auth_status = "invalid"
-            await self._db.flush()
+            if self._session_factory is not None:
+                async with self._session_factory() as err_db:
+                    async with err_db.begin():
+                        await err_db.execute(
+                            update(MarketDataProviderCredential)
+                            .where(MarketDataProviderCredential.id == cred.id)
+                            .values(auth_status="invalid")
+                        )
+            else:
+                cred.auth_status = "invalid"
+                await self._db.flush()
             raise
 
         return ResolvedProviderCredential(

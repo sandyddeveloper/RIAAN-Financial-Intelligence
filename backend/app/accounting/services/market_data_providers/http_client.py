@@ -13,8 +13,10 @@ import httpx
 
 from app.accounting.services.market_data_providers.errors import (
     ProviderAuthError,
+    ProviderDataValidationError,
     ProviderRateLimitError,
     ProviderSsrfBlockedError,
+    ProviderSymbolNotFoundError,
     ProviderTransientError,
 )
 
@@ -215,6 +217,16 @@ class SecureProviderHttpClient:
                 f"Provider authentication rejected ({response.status_code}) for {safe_url}.",
                 status_code=response.status_code,
             )
+        if response.status_code == 404:
+            raise ProviderSymbolNotFoundError(
+                f"Provider resource not found (404) for {safe_url}."
+            )
+        if response.status_code == 408:
+            raise ProviderTransientError(
+                f"Provider request timeout (408) for {safe_url}.",
+                status_code=408,
+                failure_category="HTTP_408",
+            )
         if response.status_code == 429:
             raise ProviderRateLimitError(
                 f"Provider rate limit (429) for {safe_url}.",
@@ -228,9 +240,7 @@ class SecureProviderHttpClient:
                 failure_category="HTTP_5XX",
             )
         if response.status_code >= 400:
-            raise ProviderTransientError(
-                f"Unexpected provider HTTP status ({response.status_code}) for {safe_url}.",
-                status_code=response.status_code,
-                failure_category="HTTP_4XX",
+            raise ProviderDataValidationError(
+                f"Permanent provider client error ({response.status_code}) for {safe_url}."
             )
         return response

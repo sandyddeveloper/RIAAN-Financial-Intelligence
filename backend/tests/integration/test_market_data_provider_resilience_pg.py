@@ -131,13 +131,13 @@ async def test_a22_credential_resolver_byok_system_and_decryption_failure_pg(
         assert res_u2.scope_type == "system"
         assert res_u2.api_key == "sys-key-v1"
 
-        # Decryption failure marks credential auth_status='invalid'
+        # Decryption failure marks credential auth_status='invalid' even if caller rolls back
         bad_ring = KeyringSecretCipher({1: k1}, primary_version=1)  # missing key version 2
         with pytest.raises(ProviderCredentialDecryptionError):
-            await ProviderCredentialResolver(s, bad_ring).resolve_for_provider(
-                provider=prov, user_id=u1
-            )
-        await s.commit()
+            await ProviderCredentialResolver(
+                s, bad_ring, session_factory=factory
+            ).resolve_for_provider(provider=prov, user_id=u1)
+        await s.rollback()
 
         u1_cred = (
             await s.execute(
@@ -252,3 +252,43 @@ async def test_a22_concurrent_rate_limit_circuit_breaker_and_probe_leases_pg(
             max_backoff_seconds=0.02,
         )
     assert attempts == 2
+
+    # 5. Stale closed-state success must NOT close a circuit that has since tripped open
+    prov_race_id, _, _ = await _seed_provider(db_engine, rate_limit_rpm=50)
+    t_race = datetime.now(timezone.utc)
+    stale_permit = await coord.acquire_dispatch_permit(provider_id=prov_race_id, now_utc=t_race)
+    fail_permit_1 = await coord.acquire_dispatch_permit(provider_id=prov_race_id, now_utc=t_race)
+    fail_permit_2 = await coord.acquire_dispatch_permit(provider_id=prov_race_id, now_utc=t_race)
+    await coord.record_failure(
+        permit=fail_permit_1, error=ProviderTransientError("503"), now_utc=t_race
+    )
+    await coord.record_failure(
+        permit=fail_permit_2, error=ProviderTransientError("503"), now_utc=t_race
+    )
+    # Older closed-state permit now succeeds -> circuit must remain 'open'
+    await coord.record_success(
+        permit=stale_permit, now_utc=t_race + timedelta(seconds=1)
+    )
+    async with factory() as s:
+        prov_race = (
+            await s.execute(select(DataProvider).where(DataProvider.id == prov_race_id))
+        ).scalar_one()
+        assert prov_race.circuit_state == "open"
+        assert prov_race.cooldown_until is not None
+        assert prov_race.consecutive_failures >= 2
+
+    # 6. Strict total_budget_seconds deadline aborts slow operations
+    prov_budget_id, _, _ = await _seed_provider(db_engine, rate_limit_rpm=50)
+
+    async def _slow_op() -> str:
+        await asyncio.sleep(0.25)
+        return "too-late"
+
+    with pytest.raises(ProviderTransientError) as exc_budget:
+        await coord_retry.execute_with_retry(
+            provider_id=prov_budget_id,
+            operation=_slow_op,
+            max_attempts=3,
+            total_budget_seconds=0.05,
+        )
+    assert exc_budget.value.failure_category == "RETRY_BUDGET_EXCEEDED"

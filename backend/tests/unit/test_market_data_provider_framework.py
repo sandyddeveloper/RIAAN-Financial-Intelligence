@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import socket
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Any
 from uuid import uuid4
 
@@ -19,6 +19,7 @@ from app.accounting.services.market_data_providers import (
     ProviderDataValidationError,
     ProviderRateLimitError,
     ProviderSsrfBlockedError,
+    ProviderSymbolNotFoundError,
     ProviderTransientError,
     SecureProviderHttpClient,
     validate_provider_capabilities,
@@ -66,6 +67,23 @@ def test_normalized_quote_validation_and_canonical_sha256() -> None:
         fetched_at=fetched,
     )
     assert q1.canonical_sha256() == q2.canonical_sha256()
+
+    # Canonical digest is independent of active decimal context precision (e.g., prec=2)
+    q_diff = NormalizedPriceQuote(
+        instrument_id=inst_id,
+        provider_id=prov_id,
+        price_date=date(2025, 3, 1),
+        price_timestamp=ts,
+        interval="1D",
+        price_type="EOD_CLOSE",
+        is_adjusted=False,
+        close_price=Decimal("102.26"),
+        currency="INR",
+        fetched_at=fetched,
+    )
+    with localcontext() as ctx:
+        ctx.prec = 2
+        assert q1.canonical_sha256() != q_diff.canonical_sha256()
 
     # Reject float
     with pytest.raises(ProviderDataValidationError):
@@ -167,6 +185,12 @@ async def test_secure_http_client_ssrf_pinning_redirects_and_redaction() -> None
             return httpx.Response(401)
         if request.url.path == "/rate-limit":
             return httpx.Response(429, headers={"Retry-After": "2"})
+        if request.url.path == "/not-found":
+            return httpx.Response(404)
+        if request.url.path == "/bad-request":
+            return httpx.Response(400)
+        if request.url.path == "/timeout-408":
+            return httpx.Response(408)
         if request.url.path == "/server-err":
             return httpx.Response(503)
         return httpx.Response(200, json={"ok": True})
@@ -207,6 +231,21 @@ async def test_secure_http_client_ssrf_pinning_redirects_and_redaction() -> None
     with pytest.raises(ProviderRateLimitError) as exc_429:
         await client.get_json("https://api.example.com/rate-limit")
     assert exc_429.value.retry_after_seconds == 2.0
+
+    with pytest.raises(ProviderSymbolNotFoundError) as exc_404:
+        await client.get_json("https://api.example.com/not-found")
+    assert exc_404.value.is_transient is False
+    assert exc_404.value.trips_circuit is False
+
+    with pytest.raises(ProviderDataValidationError) as exc_400:
+        await client.get_json("https://api.example.com/bad-request")
+    assert exc_400.value.is_transient is False
+    assert exc_400.value.trips_circuit is False
+
+    with pytest.raises(ProviderTransientError) as exc_408:
+        await client.get_json("https://api.example.com/timeout-408")
+    assert exc_408.value.is_transient is True
+    assert exc_408.value.trips_circuit is True
 
     with pytest.raises(ProviderTransientError):
         await client.get_json("https://api.example.com/server-err")

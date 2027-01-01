@@ -18,6 +18,7 @@ from app.accounting.services.market_data_providers.errors import (
     ProviderCircuitOpenError,
     ProviderError,
     ProviderRateLimitError,
+    ProviderTransientError,
 )
 from app.db.models.accounting import MarketDataProbeReservation
 from app.db.models.connections import DataProvider
@@ -173,10 +174,16 @@ class ProviderResilienceCoordinator:
                     )
                 ).scalar_one_or_none()
                 if prov is not None:
-                    prov.circuit_state = "closed"
-                    prov.consecutive_failures = 0
-                    prov.cooldown_until = None
-                    prov.last_success_at = now
+                    # Only close an open/half-open circuit if this permit was an active half-open probe.
+                    # A stale closed-state permit must never close a circuit that has since tripped open.
+                    if prov.circuit_state == "closed":
+                        prov.consecutive_failures = 0
+                        prov.last_success_at = now
+                    elif prov.circuit_state == "half_open" and permit.circuit_state == "half_open":
+                        prov.circuit_state = "closed"
+                        prov.consecutive_failures = 0
+                        prov.cooldown_until = None
+                        prov.last_success_at = now
                 if permit.reservation_token is not None:
                     await db.execute(
                         update(MarketDataProbeReservation)
@@ -257,17 +264,33 @@ class ProviderResilienceCoordinator:
         max_backoff_seconds: float = 4.0,
         total_budget_seconds: float = 15.0,
     ) -> T:
-        """Execute operation with shared rate-limit consumption per attempt and bounded retries."""
+        """Execute operation with shared rate-limit consumption per attempt and strict total deadline."""
         deadline = time.monotonic() + total_budget_seconds
         attempt = 0
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProviderTransientError(
+                    "Provider retry budget exhausted before attempt.",
+                    failure_category="RETRY_BUDGET_EXCEEDED",
+                )
             attempt += 1
             permit = await self.acquire_dispatch_permit(provider_id=provider_id)
             try:
-                result = await operation()
+                op_remaining = deadline - time.monotonic()
+                if op_remaining <= 0:
+                    raise TimeoutError()
+                result = await asyncio.wait_for(operation(), timeout=op_remaining)
             except asyncio.CancelledError:
                 await self.release_probe(permit=permit)
                 raise
+            except TimeoutError as exc:
+                err = ProviderTransientError(
+                    "Provider operation exceeded total retry budget.",
+                    failure_category="RETRY_BUDGET_EXCEEDED",
+                )
+                await self.record_failure(permit=permit, error=err)
+                raise err from exc
             except ProviderError as exc:
                 await self.record_failure(permit=permit, error=exc)
                 if not exc.is_transient or attempt >= max_attempts:

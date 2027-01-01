@@ -6,7 +6,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation
 from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
@@ -50,7 +50,9 @@ def _require_utc(dt: datetime, *, field_name: str) -> datetime:
 def _norm_dec_str(value: Decimal | None) -> str | None:
     if value is None:
         return None
-    normalized = value.normalize()
+    # Use a context wide enough for all significant digits so active decimal context never rounds.
+    exact_ctx = Context(prec=max(1, len(value.as_tuple().digits)))
+    normalized = value.normalize(exact_ctx)
     text = format(normalized, "f")
     if "." in text:
         text = text.rstrip("0").rstrip(".")
