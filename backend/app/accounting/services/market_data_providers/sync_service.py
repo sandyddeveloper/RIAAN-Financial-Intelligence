@@ -397,9 +397,9 @@ class MarketDataSyncService:
                     ).resolve_for_provider(provider=preflight_prov, user_id=user_id)
                     api_key = cred.api_key
                     if run_type == "PRICES":
-                        symbol_map = await InstrumentSymbolResolver(
+                        symbol_map, symbol_sources = await InstrumentSymbolResolver(
                             preflight_db
-                        ).resolve_external_symbols(
+                        ).resolve_external_symbols_with_sources(
                             instrument_ids=unique_insts,
                             preferred_id_types=preferred_id_types,
                             as_of_date=to_date,
@@ -426,26 +426,22 @@ class MarketDataSyncService:
                     fetch_batch_fn = getattr(adapter, "fetch_prices_batch", None)
                     manages_own = bool(getattr(adapter, "manages_own_resilience", False))
                     if callable(fetch_batch_fn):
+                        batch_kwargs: dict[str, object] = {
+                            "provider_id": provider_id,
+                            "symbols": symbol_map,
+                            "from_date": from_date,
+                            "to_date": to_date,
+                            "api_key": api_key,
+                            "fail_fast": fail_fast,
+                        }
+                        if bool(getattr(adapter, "accepts_symbol_sources", False)):
+                            batch_kwargs["symbol_sources"] = symbol_sources
                         if manages_own:
-                            batch_res: PriceBatchResult = await fetch_batch_fn(
-                                provider_id=provider_id,
-                                symbols=symbol_map,
-                                from_date=from_date,
-                                to_date=to_date,
-                                api_key=api_key,
-                                fail_fast=fail_fast,
-                            )
+                            batch_res: PriceBatchResult = await fetch_batch_fn(**batch_kwargs)
                         else:
                             batch_res = await self._resilience.execute_with_retry(
                                 provider_id=provider_id,
-                                operation=lambda: fetch_batch_fn(
-                                    provider_id=provider_id,
-                                    symbols=symbol_map,
-                                    from_date=from_date,
-                                    to_date=to_date,
-                                    api_key=api_key,
-                                    fail_fast=fail_fast,
-                                ),
+                                operation=lambda: fetch_batch_fn(**batch_kwargs),
                             )
                         return batch_res.quotes, batch_res.item_errors, []
 

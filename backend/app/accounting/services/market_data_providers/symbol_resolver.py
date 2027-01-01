@@ -38,20 +38,31 @@ class InstrumentSymbolResolver:
         as_of_date: date,
         provider_id: UUID | None = None,
     ) -> dict[UUID, str]:
-        """Resolve each instrument_id to an external symbol.
+        """Resolve each instrument_id to an external symbol."""
+        resolved, _ = await self.resolve_external_symbols_with_sources(
+            instrument_ids=instrument_ids,
+            preferred_id_types=preferred_id_types,
+            as_of_date=as_of_date,
+            provider_id=provider_id,
+        )
+        return resolved
 
-        When ``provider_id`` is supplied, active ``ProviderInstrumentMapping`` rows scoped
-        to that exact ``provider_id`` are checked first before falling back to
-        ``InstrumentIdentifier`` (with ``preferred_id_types`` priority).
-        Fails closed if zero active identifiers exist or if overlapping effective-date ranges
-        produce ambiguity for the same ``(instrument_id, id_type)`` or provider mapping.
-        """
+    async def resolve_external_symbols_with_sources(
+        self,
+        *,
+        instrument_ids: list[UUID],
+        preferred_id_types: tuple[str, ...],
+        as_of_date: date,
+        provider_id: UUID | None = None,
+    ) -> tuple[dict[UUID, str], dict[UUID, str]]:
+        """Resolve each instrument_id to ``(symbol, source)`` where source is ``'provider_mapping'`` or ``id_type``."""
         if not instrument_ids:
-            return {}
+            return {}, {}
         if not preferred_id_types and provider_id is None:
             raise ProviderDataValidationError("preferred_id_types must be non-empty.")
 
         resolved: dict[UUID, str] = {}
+        sources: dict[UUID, str] = {}
         remaining_ids = list(instrument_ids)
 
         if provider_id is not None:
@@ -80,6 +91,7 @@ class InstrumentSymbolResolver:
                     )
                 if len(pm_matches) == 1:
                     resolved[inst_id] = pm_matches[0].provider_symbol.strip()
+                    sources[inst_id] = "provider_mapping"
                 else:
                     remaining_ids.append(inst_id)
 
@@ -105,6 +117,7 @@ class InstrumentSymbolResolver:
 
             for inst_id in remaining_ids:
                 chosen_symbol: str | None = None
+                chosen_type: str | None = None
                 for id_type in preferred_id_types:
                     matches = by_inst_type.get((inst_id, id_type), [])
                     if len(matches) > 1:
@@ -113,12 +126,14 @@ class InstrumentSymbolResolver:
                         )
                     if len(matches) == 1:
                         chosen_symbol = matches[0].id_value.strip()
+                        chosen_type = id_type
                         break
-                if not chosen_symbol:
+                if not chosen_symbol or chosen_type is None:
                     raise ProviderSymbolNotFoundError(
                         f"No active identifier in {list(preferred_id_types)} for instrument {inst_id} on {as_of_date}."
                     )
                 resolved[inst_id] = chosen_symbol
+                sources[inst_id] = chosen_type
 
         # Also ensure two requested instruments did not resolve to the exact same external symbol.
         seen_symbols: dict[str, UUID] = {}
@@ -129,7 +144,7 @@ class InstrumentSymbolResolver:
                 )
             seen_symbols[sym] = inst_id
 
-        return resolved
+        return resolved, sources
 
     async def resolve_instrument_id(
         self,

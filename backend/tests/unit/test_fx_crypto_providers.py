@@ -304,11 +304,25 @@ async def test_crypto_millisecond_finality_ohlcv_currency_and_deadline() -> None
             expected_currency="INR",
         )
 
-    # Provider-scoped mapping: rejects arbitrary/unlisted symbols, accepts explicit override or CoinGecko ID
+    # Provider-scoped mapping: rejects arbitrary/unlisted symbols even if syntactically exchange-like (FOOBARUSDT)
     iid_map = uuid4()
     assert (
-        _resolve_crypto_pair(inst_id=iid_map, raw_symbol="bitcoin", provider_symbol_overrides={})
+        _resolve_crypto_pair(
+            inst_id=iid_map,
+            raw_symbol="bitcoin",
+            provider_symbol_overrides={},
+            symbol_source="coingecko_id",
+        )
         == "BTCUSDT"
+    )
+    assert (
+        _resolve_crypto_pair(
+            inst_id=iid_map,
+            raw_symbol="FOOBARUSDT",
+            provider_symbol_overrides={},
+            symbol_source="provider_mapping",
+        )
+        == "FOOBARUSDT"
     )
     assert (
         _resolve_crypto_pair(
@@ -318,8 +332,14 @@ async def test_crypto_millisecond_finality_ohlcv_currency_and_deadline() -> None
         )
         == "BTCINR"
     )
-    with pytest.raises(ProviderSymbolNotFoundError):
-        _resolve_crypto_pair(inst_id=iid_map, raw_symbol="BTC-USD", provider_symbol_overrides={})
+    for bad_sym, bad_src in [("BTC-USD", "coingecko_id"), ("FOOBARUSDT", "coingecko_id")]:
+        with pytest.raises(ProviderSymbolNotFoundError):
+            _resolve_crypto_pair(
+                inst_id=iid_map,
+                raw_symbol=bad_sym,
+                provider_symbol_overrides={},
+                symbol_source=bad_src,
+            )
 
     # Batch deadline cancels outstanding crypto tasks
     cancelled = 0

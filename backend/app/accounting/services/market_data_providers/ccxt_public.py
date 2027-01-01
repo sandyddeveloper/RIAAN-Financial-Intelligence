@@ -69,6 +69,7 @@ def _resolve_crypto_pair(
     inst_id: UUID,
     raw_symbol: str,
     provider_symbol_overrides: dict[UUID, str],
+    symbol_source: str | None = None,
 ) -> str:
     if inst_id in provider_symbol_overrides:
         override = provider_symbol_overrides[inst_id].strip().upper().replace("/", "").replace("-", "")
@@ -79,17 +80,20 @@ def _resolve_crypto_pair(
             f"Invalid provider-scoped crypto mapping {override!r} for instrument {inst_id}."
         )
     tok = raw_symbol.strip()
+    if symbol_source == "provider_mapping":
+        upper = tok.upper()
+        if _EXCHANGE_PAIR_RE.fullmatch(upper):
+            _extract_quote_currency(upper)
+            return upper
+        raise ProviderSymbolNotFoundError(
+            f"Invalid provider_mapping crypto symbol {raw_symbol!r} for instrument {inst_id}."
+        )
+    # Generic identifier fallback: ONLY allowlisted CoinGecko IDs (never arbitrary exchange strings)
     low = tok.lower()
-    if low in COINGECKO_TO_BINANCE_SYMBOL:
+    if (symbol_source is None or symbol_source == "coingecko_id") and low in COINGECKO_TO_BINANCE_SYMBOL:
         return COINGECKO_TO_BINANCE_SYMBOL[low]
-    # Accept valid exchange spot symbols resolved from DB ProviderInstrumentMapping (e.g. BTCUSDT)
-    # while rejecting generic/unmapped strings like 'BTC-USD' or arbitrary names.
-    upper = tok.upper()
-    if _EXCHANGE_PAIR_RE.fullmatch(upper):
-        _extract_quote_currency(upper)
-        return upper
     raise ProviderSymbolNotFoundError(
-        f"Crypto symbol {raw_symbol!r} is not a valid provider mapping or listed CoinGecko ID."
+        f"Crypto symbol {raw_symbol!r} (source={symbol_source!r}) is not a valid provider mapping or allowlisted CoinGecko ID."
     )
 
 
@@ -227,6 +231,7 @@ class CcxtPublicCryptoAdapter:
     """Zero-key public crypto spot OHLCV adapter with millisecond finality checks."""
 
     manages_own_resilience: bool = True
+    accepts_symbol_sources: bool = True
 
     def __init__(
         self,
@@ -284,6 +289,7 @@ class CcxtPublicCryptoAdapter:
         to_date: date,
         api_key: str | None = None,
         fail_fast: bool = False,
+        symbol_sources: dict[UUID, str] | None = None,
     ) -> PriceBatchResult:
         sem = asyncio.Semaphore(self._max_concurrency)
         fetched_at: datetime = self._now_provider()
@@ -300,6 +306,7 @@ class CcxtPublicCryptoAdapter:
                     inst_id=inst_id,
                     raw_symbol=raw_sym,
                     provider_symbol_overrides=self._provider_symbol_overrides,
+                    symbol_source=(symbol_sources or {}).get(inst_id),
                 )
             except ProviderSymbolNotFoundError as exc:
                 if fail_fast:

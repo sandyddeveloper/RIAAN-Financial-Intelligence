@@ -29,6 +29,7 @@ from app.db.models.accounting import (
     AssetCategory,
     CurrencyExchangeRate,
     FinancialInstrument,
+    InstrumentIdentifier,
     MarketDataSyncRun,
     PortfolioValuation,
     PositionSnapshot,
@@ -51,13 +52,17 @@ def _public_dns(host: str, port: int, **_: Any) -> list[Any]:
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
 
 
+def _full_row_tuple(row: Any) -> tuple[tuple[str, str], ...]:
+    return tuple((col.name, repr(getattr(row, col.name))) for col in row.__table__.columns)
+
+
 async def _protected_snapshot(s: AsyncSession) -> dict[str, Any]:
-    txns = [tuple(r) for r in (await s.execute(select(Transaction.id, Transaction.status, Transaction.net_amount).order_by(Transaction.id))).all()]
-    entries = [tuple(r) for r in (await s.execute(select(TransactionEntry.id, TransactionEntry.direction, TransactionEntry.base_amount).order_by(TransactionEntry.id))).all()]
-    snaps = [tuple(r) for r in (await s.execute(select(PositionSnapshot.id, PositionSnapshot.quantity, PositionSnapshot.avg_cost_base).order_by(PositionSnapshot.id))).all()]
-    lots = [tuple(r) for r in (await s.execute(select(TaxLot.id, TaxLot.remaining_qty).order_by(TaxLot.id))).all()]
-    disposals = [tuple(r) for r in (await s.execute(select(TaxLotDisposal.id, TaxLotDisposal.disposed_qty).order_by(TaxLotDisposal.id))).all()]
-    vals = [tuple(r) for r in (await s.execute(select(PortfolioValuation.id, PortfolioValuation.valuation_date, PortfolioValuation.total_market_value).order_by(PortfolioValuation.id))).all()]
+    txns = [_full_row_tuple(r) for r in (await s.execute(select(Transaction).order_by(Transaction.id))).scalars().all()]
+    entries = [_full_row_tuple(r) for r in (await s.execute(select(TransactionEntry).order_by(TransactionEntry.id))).scalars().all()]
+    snaps = [_full_row_tuple(r) for r in (await s.execute(select(PositionSnapshot).order_by(PositionSnapshot.id))).scalars().all()]
+    lots = [_full_row_tuple(r) for r in (await s.execute(select(TaxLot).order_by(TaxLot.id))).scalars().all()]
+    disposals = [_full_row_tuple(r) for r in (await s.execute(select(TaxLotDisposal).order_by(TaxLotDisposal.id))).scalars().all()]
+    vals = [_full_row_tuple(r) for r in (await s.execute(select(PortfolioValuation).order_by(PortfolioValuation.id))).scalars().all()]
     return {
         "counts": (len(txns), len(entries), len(snaps), len(lots), len(disposals), len(vals)),
         "txns": txns,
@@ -140,9 +145,21 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
                 valuation_basis="market_close",
                 allows_short=False,
             )
-            s.add_all([btc, eth_foreign])
+            fake_cg = FinancialInstrument(
+                category_id=crypto_cat.id,
+                canonical_symbol=f"FAKE_{uid.hex[:6]}",
+                name="Fake Unlisted Exchange-Looking CG ID",
+                exchange_code="BINANCE",
+                currency="USD",
+                quantity_scale=8,
+                allows_fractional=True,
+                valuation_basis="market_close",
+                allows_short=False,
+            )
+            s.add_all([btc, eth_foreign, fake_cg])
             await s.flush()
-            # Provider-scoped DB mapping on ccxt_public for btc; eth_foreign only has a yfinance mapping
+            # Provider-scoped DB mapping on ccxt_public for btc; eth_foreign only has a yfinance mapping;
+            # fake_cg has a generic coingecko_id='FOOBARUSDT' (plausible exchange pair, NOT allowlisted)
             s.add_all(
                 [
                     ProviderInstrumentMapping(
@@ -156,6 +173,12 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
                         instrument_id=eth_foreign.id,
                         provider_symbol="ETH-USD",
                         is_active=True,
+                    ),
+                    InstrumentIdentifier(
+                        instrument_id=fake_cg.id,
+                        id_type="coingecko_id",
+                        id_value="FOOBARUSDT",
+                        is_primary=True,
                     ),
                 ]
             )
@@ -297,6 +320,7 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
         assert await _protected_snapshot(s) == baseline_snap
 
     # 4. Crypto sync:
+    #    - Generic coingecko_id='FOOBARUSDT' (plausible exchange symbol, not allowlisted) is rejected
     #    - Default allow_usdt_as_usd=False rejects BTCUSDT for USD-denominated instrument
     #    - Mapping belonging to another provider (yfinance) cannot be reused for ccxt_public
     #    - Explicit allow_usdt_as_usd=True ingests EOD_CLOSE cleanly
@@ -318,6 +342,19 @@ async def test_a51_capabilities_rbi_fred_fx_and_crypto_sync_pg(
         expected_currencies={btc.id: "USD"},
         now_provider=lambda: datetime(2025, 7, 2, 0, 0, 0, tzinfo=timezone.utc),
     )
+    r_fake_cg = await svc.sync_prices(
+        user_id=uid,
+        adapter=crypto_default,
+        instrument_ids=[fake_cg.id],
+        preferred_id_types=("coingecko_id",),
+        from_date=date(2025, 7, 1),
+        to_date=date(2025, 7, 1),
+    )
+    assert r_fake_cg.status == "FAILED"
+    assert r_fake_cg.error_count == 1
+    assert r_fake_cg.ingested_count == 0
+    async with factory() as s:
+        assert await _protected_snapshot(s) == baseline_snap
     with pytest.raises(ProviderSymbolNotFoundError):
         await svc.sync_prices(
             user_id=uid,
