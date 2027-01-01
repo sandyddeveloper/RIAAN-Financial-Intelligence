@@ -34,6 +34,8 @@ from app.core.exceptions import NotFoundError
 from app.db.models.accounting import (
     Account,
     AssetCategory,
+    CorporateAction,
+    CorporateActionApplication,
     FinancialInstrument,
     TaxLot,
     TaxLotDisposal,
@@ -84,6 +86,7 @@ class TaxLotRebuildResult:
     open_lot_count: int
     computed_at: datetime
     sec_112a_provenance: list[dict[str, Any]]
+    ca_review_flags: list[dict[str, Any]]
     disclaimer: str = TAX_DISCLAIMER
 
 
@@ -330,22 +333,40 @@ class TaxLotReplayService:
                 ).scalars().all()
                 categories = {c.id: c for c in cat_rows}
 
+        ca_ids = {t.corporate_action_id for t in txns if t.corporate_action_id is not None}
+        ca_app_ids = {
+            t.corporate_action_application_id
+            for t in txns
+            if t.corporate_action_application_id is not None
+        }
+        corporate_actions: dict[UUID, CorporateAction] = {}
+        ca_apps: dict[UUID, CorporateActionApplication] = {}
+        if ca_ids:
+            ca_rows = (
+                await self._db.execute(
+                    select(CorporateAction).where(CorporateAction.id.in_(ca_ids))
+                )
+            ).scalars().all()
+            corporate_actions = {c.id: c for c in ca_rows}
+        if ca_app_ids:
+            app_rows = (
+                await self._db.execute(
+                    select(CorporateActionApplication).where(
+                        CorporateActionApplication.id.in_(ca_app_ids)
+                    )
+                )
+            ).scalars().all()
+            ca_apps = {a.id: a for a in app_rows}
+
         queues: dict[tuple[UUID, str, UUID], list[TaxLot]] = {}
         pending_transfers: dict[tuple[UUID, UUID], list[_TransferredLotSlice]] = {}
         created_lots: list[TaxLot] = []
         created_disposals: list[TaxLotDisposal] = []
         sec_112a_provenance: list[dict[str, Any]] = []
         external_transfers_out: list[dict[str, Any]] = []
+        ca_review_flags: list[dict[str, Any]] = []
 
         for txn in txns:
-            if (
-                txn.txn_type in {"SPLIT", "BONUS", "MERGER"}
-                or txn.corporate_action_application_id is not None
-            ):
-                raise InvalidFinancialValueError(
-                    f"Corporate-action transaction {txn.id} ({txn.txn_type}) requires Phase A1.3 replay."
-                )
-
             acct = accounts[txn.account_id]
             folio_key = extract_folio_key(acct)
             t_entries = entries_by_txn.get(txn.id, [])
@@ -357,6 +378,322 @@ class TaxLotReplayService:
                 and e.quantity is not None
                 and e.quantity > _ZERO
             ]
+
+            # 0. Explicit Corporate-Action FIFO replay (Phase A1.3).
+            if txn.corporate_action_id is not None and txn.txn_type != "SELL":
+                ca = corporate_actions.get(txn.corporate_action_id)
+                if ca is None:
+                    raise InvalidFinancialValueError(
+                        f"Missing CorporateAction {txn.corporate_action_id} for txn {txn.id}."
+                    )
+                ca_app = (
+                    ca_apps.get(txn.corporate_action_application_id)
+                    if txn.corporate_action_application_id is not None
+                    else None
+                )
+                if ca.action_type == "BONUS" and txn.txn_type == "BONUS":
+                    allot_date = ca.allotment_date or txn.trade_date
+                    for entry in asset_entries:
+                        if entry.direction != "DEBIT" or entry.instrument_id is None:
+                            continue
+                        qty = Decimal(entry.quantity).quantize(_QTY_QUANT)
+                        lot = TaxLot(
+                            id=uuid4(),
+                            user_id=user_id,
+                            portfolio_id=portfolio.id,
+                            account_id=acct.id,
+                            folio_key=folio_key,
+                            instrument_id=entry.instrument_id,
+                            opening_txn_id=txn.id,
+                            source_ca_app_id=txn.corporate_action_application_id,
+                            rebuild_run_id=run_row.id,
+                            lot_origin="BONUS",
+                            acquired_date=allot_date,
+                            holding_period_start_date=allot_date,
+                            original_qty=qty,
+                            remaining_qty=qty,
+                            unit_cost_native=_ZERO.quantize(_COST_QUANT),
+                            unit_cost_base=_ZERO.quantize(_COST_QUANT),
+                            fmv_2018_01_31_base=None,
+                            sec_112a_eligible=False,
+                            sec_112a_provenance=None,
+                            tax_rule_version=tax_rule_version,
+                            jurisdiction="IN",
+                            is_closed=False,
+                            computed_at=now_utc,
+                        )
+                        self._db.add(lot)
+                        created_lots.append(lot)
+                        queues.setdefault(
+                            (acct.id, folio_key, entry.instrument_id), []
+                        ).append(lot)
+                    continue
+
+                if ca.action_type in {"SPLIT", "REVERSE_SPLIT"} and txn.txn_type == "SPLIT":
+                    if (
+                        ca.ratio_numerator is None
+                        or ca.ratio_denominator is None
+                        or ca.ratio_denominator <= _ZERO
+                    ):
+                        raise InvalidFinancialValueError(
+                            f"SPLIT/REVERSE_SPLIT {ca.id} missing valid ratio."
+                        )
+                    ratio = Decimal(ca.ratio_numerator) / Decimal(ca.ratio_denominator)
+                    pool = queues.get((acct.id, folio_key, ca.instrument_id), [])
+                    for lot in pool:
+                        if lot.is_closed or lot.remaining_qty <= _ZERO:
+                            continue
+                        lot.original_qty = (lot.original_qty * ratio).quantize(_QTY_QUANT)
+                        lot.remaining_qty = (lot.remaining_qty * ratio).quantize(_QTY_QUANT)
+                        lot.unit_cost_native = (lot.unit_cost_native / ratio).quantize(_COST_QUANT)
+                        lot.unit_cost_base = (lot.unit_cost_base / ratio).quantize(_COST_QUANT)
+                        if lot.fmv_2018_01_31_base is not None:
+                            lot.fmv_2018_01_31_base = (
+                                lot.fmv_2018_01_31_base / ratio
+                            ).quantize(_COST_QUANT)
+                    if (
+                        ca_app is not None
+                        and ca.cash_in_lieu_policy == "flag_manual_review"
+                        and ca_app.fractional_qty_residual is not None
+                        and ca_app.fractional_qty_residual > _ZERO
+                    ):
+                        ca_review_flags.append(
+                            {
+                                "corporate_action_id": str(ca.id),
+                                "ca_app_id": str(ca_app.id),
+                                "flag": "FRACTIONAL_MANUAL_REVIEW",
+                                "fractional_qty_residual": str(ca_app.fractional_qty_residual),
+                            }
+                        )
+                    continue
+
+                if (
+                    ca.action_type == "DEMERGER"
+                    and txn.txn_type == "MERGER"
+                    and txn.txn_subtype == "demerger_spin_off"
+                ):
+                    if ca.target_instrument_id is None or ca.cost_allocation_ratio is None:
+                        raise InvalidFinancialValueError(
+                            f"DEMERGER {ca.id} missing target_instrument_id or cost_allocation_ratio."
+                        )
+                    alloc_ratio = Decimal(ca.cost_allocation_ratio)
+                    retain_ratio = Decimal("1") - alloc_ratio
+                    debit_target = next(
+                        (
+                            e
+                            for e in asset_entries
+                            if e.direction == "DEBIT"
+                            and e.instrument_id == ca.target_instrument_id
+                        ),
+                        None,
+                    )
+                    if debit_target is None or debit_target.quantity is None:
+                        raise InvalidFinancialValueError(
+                            f"DEMERGER txn {txn.id} missing target DEBIT entry."
+                        )
+                    target_total_qty = Decimal(debit_target.quantity).quantize(_QTY_QUANT)
+                    parent_pool = [
+                        lot
+                        for lot in queues.get((acct.id, folio_key, ca.instrument_id), [])
+                        if not lot.is_closed and lot.remaining_qty > _ZERO
+                    ]
+                    parent_total_qty = sum((lot.remaining_qty for lot in parent_pool), _ZERO)
+                    if parent_total_qty <= _ZERO:
+                        raise InsufficientPositionError(
+                            f"DEMERGER {ca.id} has zero open parent units."
+                        )
+                    allocated_target_qty = _ZERO
+                    for p_idx, p_lot in enumerate(parent_pool):
+                        p_cost_native_total = p_lot.remaining_qty * p_lot.unit_cost_native
+                        p_cost_base_total = p_lot.remaining_qty * p_lot.unit_cost_base
+                        p_lot.unit_cost_native = (p_lot.unit_cost_native * retain_ratio).quantize(
+                            _COST_QUANT
+                        )
+                        p_lot.unit_cost_base = (p_lot.unit_cost_base * retain_ratio).quantize(
+                            _COST_QUANT
+                        )
+                        if p_idx == len(parent_pool) - 1:
+                            t_qty = (target_total_qty - allocated_target_qty).quantize(_QTY_QUANT)
+                        else:
+                            t_qty = (
+                                target_total_qty * (p_lot.remaining_qty / parent_total_qty)
+                            ).quantize(_QTY_QUANT)
+                            allocated_target_qty += t_qty
+                        if t_qty > _ZERO:
+                            t_lot = TaxLot(
+                                id=uuid4(),
+                                user_id=user_id,
+                                portfolio_id=portfolio.id,
+                                account_id=acct.id,
+                                folio_key=folio_key,
+                                instrument_id=ca.target_instrument_id,
+                                opening_txn_id=txn.id,
+                                source_ca_app_id=txn.corporate_action_application_id,
+                                rebuild_run_id=run_row.id,
+                                lot_origin="DEMERGER",
+                                acquired_date=p_lot.acquired_date,
+                                holding_period_start_date=p_lot.holding_period_start_date,
+                                original_qty=t_qty,
+                                remaining_qty=t_qty,
+                                unit_cost_native=(
+                                    (p_cost_native_total * alloc_ratio) / t_qty
+                                ).quantize(_COST_QUANT),
+                                unit_cost_base=(
+                                    (p_cost_base_total * alloc_ratio) / t_qty
+                                ).quantize(_COST_QUANT),
+                                fmv_2018_01_31_base=None,
+                                sec_112a_eligible=p_lot.sec_112a_eligible,
+                                sec_112a_provenance=p_lot.sec_112a_provenance,
+                                tax_rule_version=tax_rule_version,
+                                jurisdiction="IN",
+                                is_closed=False,
+                                computed_at=now_utc,
+                            )
+                            self._db.add(t_lot)
+                            created_lots.append(t_lot)
+                            queues.setdefault(
+                                (acct.id, folio_key, ca.target_instrument_id), []
+                            ).append(t_lot)
+                    continue
+
+                if (
+                    ca.action_type == "MERGER"
+                    and txn.txn_type == "MERGER"
+                    and txn.txn_subtype == "merger_in"
+                ):
+                    if ca.target_instrument_id is None:
+                        raise InvalidFinancialValueError(
+                            f"MERGER {ca.id} missing target_instrument_id."
+                        )
+                    debit_target = next(
+                        (
+                            e
+                            for e in asset_entries
+                            if e.direction == "DEBIT"
+                            and e.instrument_id == ca.target_instrument_id
+                        ),
+                        None,
+                    )
+                    if debit_target is None or debit_target.quantity is None:
+                        raise InvalidFinancialValueError(
+                            f"MERGER txn {txn.id} missing target DEBIT entry."
+                        )
+                    target_total_qty = Decimal(debit_target.quantity).quantize(_QTY_QUANT)
+                    parent_pool = [
+                        lot
+                        for lot in queues.get((acct.id, folio_key, ca.instrument_id), [])
+                        if not lot.is_closed and lot.remaining_qty > _ZERO
+                    ]
+                    parent_total_qty = sum((lot.remaining_qty for lot in parent_pool), _ZERO)
+                    if parent_total_qty <= _ZERO:
+                        raise InsufficientPositionError(
+                            f"MERGER {ca.id} has zero open parent units."
+                        )
+                    allocated_target_qty = _ZERO
+                    for p_idx, p_lot in enumerate(parent_pool):
+                        p_cost_native_total = p_lot.remaining_qty * p_lot.unit_cost_native
+                        p_cost_base_total = p_lot.remaining_qty * p_lot.unit_cost_base
+                        p_lot.remaining_qty = _ZERO.quantize(_QTY_QUANT)
+                        p_lot.is_closed = True
+                        if p_idx == len(parent_pool) - 1:
+                            t_qty = (target_total_qty - allocated_target_qty).quantize(_QTY_QUANT)
+                        else:
+                            t_qty = (
+                                target_total_qty * (p_lot.remaining_qty / parent_total_qty)
+                            ).quantize(_QTY_QUANT)
+                            allocated_target_qty += t_qty
+                        if t_qty > _ZERO:
+                            t_lot = TaxLot(
+                                id=uuid4(),
+                                user_id=user_id,
+                                portfolio_id=portfolio.id,
+                                account_id=acct.id,
+                                folio_key=folio_key,
+                                instrument_id=ca.target_instrument_id,
+                                opening_txn_id=txn.id,
+                                source_ca_app_id=txn.corporate_action_application_id,
+                                rebuild_run_id=run_row.id,
+                                lot_origin="MERGER",
+                                acquired_date=p_lot.acquired_date,
+                                holding_period_start_date=p_lot.holding_period_start_date,
+                                original_qty=t_qty,
+                                remaining_qty=t_qty,
+                                unit_cost_native=(p_cost_native_total / t_qty).quantize(
+                                    _COST_QUANT
+                                ),
+                                unit_cost_base=(p_cost_base_total / t_qty).quantize(_COST_QUANT),
+                                fmv_2018_01_31_base=None,
+                                sec_112a_eligible=p_lot.sec_112a_eligible,
+                                sec_112a_provenance=p_lot.sec_112a_provenance,
+                                tax_rule_version=tax_rule_version,
+                                jurisdiction="IN",
+                                is_closed=False,
+                                computed_at=now_utc,
+                            )
+                            self._db.add(t_lot)
+                            created_lots.append(t_lot)
+                            queues.setdefault(
+                                (acct.id, folio_key, ca.target_instrument_id), []
+                            ).append(t_lot)
+                    if ca.cash_per_unit is not None and ca.cash_per_unit > _ZERO:
+                        ca_review_flags.append(
+                            {
+                                "corporate_action_id": str(ca.id),
+                                "ca_app_id": str(txn.corporate_action_application_id),
+                                "flag": "MERGER_CASH_BOOT_REVIEW",
+                            }
+                        )
+                    continue
+
+                if ca.action_type == "RIGHTS_ISSUE" and txn.txn_type == "BUY":
+                    for entry in asset_entries:
+                        if entry.direction != "DEBIT" or entry.instrument_id is None:
+                            continue
+                        qty = Decimal(entry.quantity).quantize(_QTY_QUANT)
+                        unit_cost_native = (Decimal(entry.amount) / qty).quantize(_COST_QUANT)
+                        unit_cost_base = (Decimal(entry.base_amount) / qty).quantize(_COST_QUANT)
+                        lot = TaxLot(
+                            id=uuid4(),
+                            user_id=user_id,
+                            portfolio_id=portfolio.id,
+                            account_id=acct.id,
+                            folio_key=folio_key,
+                            instrument_id=entry.instrument_id,
+                            opening_txn_id=txn.id,
+                            source_ca_app_id=txn.corporate_action_application_id,
+                            rebuild_run_id=run_row.id,
+                            lot_origin="RIGHTS",
+                            acquired_date=txn.trade_date,
+                            holding_period_start_date=txn.trade_date,
+                            original_qty=qty,
+                            remaining_qty=qty,
+                            unit_cost_native=unit_cost_native,
+                            unit_cost_base=unit_cost_base,
+                            fmv_2018_01_31_base=None,
+                            sec_112a_eligible=False,
+                            sec_112a_provenance=None,
+                            tax_rule_version=tax_rule_version,
+                            jurisdiction="IN",
+                            is_closed=False,
+                            computed_at=now_utc,
+                        )
+                        self._db.add(lot)
+                        created_lots.append(lot)
+                        queues.setdefault(
+                            (acct.id, folio_key, entry.instrument_id), []
+                        ).append(lot)
+                    continue
+
+                if ca.action_type in {"DIVIDEND", "DIVIDEND_REINVEST"} and txn.txn_type in {
+                    "DIVIDEND",
+                    "REINVESTMENT",
+                }:
+                    pass  # Handled by ordinary DIVIDEND/REINVESTMENT path below with source_ca_app_id
+                else:
+                    raise InvalidFinancialValueError(
+                        f"Unsupported corporate-action tax treatment: action_type={ca.action_type!r}, "
+                        f"txn_type={txn.txn_type!r}, txn_subtype={txn.txn_subtype!r}."
+                    )
 
             # 1. TRANSFER_OUT: either explicit EXTERNAL_TRANSFER_OUT or correlated internal transfer.
             if txn.txn_type == "TRANSFER_OUT":
@@ -573,7 +910,7 @@ class TaxLotReplayService:
                         folio_key=folio_key,
                         instrument_id=entry.instrument_id,
                         opening_txn_id=txn.id,
-                        source_ca_app_id=None,
+                        source_ca_app_id=txn.corporate_action_application_id,
                         rebuild_run_id=run_row.id,
                         lot_origin=lot_origin,
                         acquired_date=txn.trade_date,
@@ -742,6 +1079,8 @@ class TaxLotReplayService:
             notes_payload["sec_112a_provenance"] = sec_112a_provenance
         if external_transfers_out:
             notes_payload["external_transfers_out"] = external_transfers_out
+        if ca_review_flags:
+            notes_payload["ca_review_flags"] = ca_review_flags
         run_row.notes = json.dumps(notes_payload) if notes_payload else None
 
         await append_audit_event(
@@ -759,6 +1098,7 @@ class TaxLotReplayService:
                 "disposal_count": len(created_disposals),
                 "sec_112a_provenance": sec_112a_provenance,
                 "external_transfers_out": external_transfers_out,
+                "ca_review_flags": ca_review_flags,
             },
         )
         await self._db.flush()
@@ -774,4 +1114,5 @@ class TaxLotReplayService:
             open_lot_count=open_count,
             computed_at=now_utc,
             sec_112a_provenance=sec_112a_provenance,
+            ca_review_flags=ca_review_flags,
         )
