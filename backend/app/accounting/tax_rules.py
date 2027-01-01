@@ -16,7 +16,10 @@ from typing import Literal
 from app.accounting.errors import InvalidFinancialValueError
 
 TAX_DISCLAIMER = "ESTIMATED — NOT TAX-RETURN-READY (CONSULT A QUALIFIED CA)"
-SUPPORTED_TAX_RULE_VERSIONS = frozenset({"in_2025_v1"})
+TAX_RULE_VALIDITY_WINDOWS: dict[str, tuple[date, date]] = {
+    "in_2025_v1": (date(1900, 1, 1), date(2027, 3, 31)),
+}
+SUPPORTED_TAX_RULE_VERSIONS = frozenset(TAX_RULE_VALIDITY_WINDOWS.keys())
 
 TaxAssetClass = Literal[
     "listed_in_equity",
@@ -84,6 +87,19 @@ def classify_indian_capital_gain(
         )
 
     holding_days = (disposed_date - holding_period_start_date).days
+
+    valid_from, valid_to = TAX_RULE_VALIDITY_WINDOWS[tax_rule_version]
+    if disposed_date < valid_from or disposed_date > valid_to:
+        return TaxClassificationResult(
+            term_classification="UNKNOWN",
+            holding_days=holding_days,
+            threshold_months=None,
+            rule_note=(
+                f"disposed_date {disposed_date.isoformat()} is outside {tax_rule_version} "
+                f"validity window ({valid_from.isoformat()}..{valid_to.isoformat()}); "
+                "manual CA review required."
+            ),
+        )
 
     if asset_class == "unknown":
         return TaxClassificationResult(
@@ -213,10 +229,12 @@ def compute_sec_112a_unit_cost_base(
     actual_unit_cost_base: Decimal,
     sale_unit_price_base: Decimal,
     fmv_2018_01_31_unit_base: Decimal | None,
+    sec_112a_eligible: bool = False,
 ) -> tuple[Decimal, bool]:
-    """Apply Sec 112A grandfathering only to eligible pre-2018-02-01 equity/MF/ETF disposals."""
+    """Apply Sec 112A grandfathering only when statutory/STT eligibility is explicitly confirmed."""
     if (
-        asset_class in _SEC_112A_ELIGIBLE_CLASSES
+        sec_112a_eligible
+        and asset_class in _SEC_112A_ELIGIBLE_CLASSES
         and acquired_date < _SEC_112A_GRANDFATHER_ACQ_CUTOFF
         and disposed_date >= _SEC_112A_GRANDFATHER_DISP_START
         and fmv_2018_01_31_unit_base is not None

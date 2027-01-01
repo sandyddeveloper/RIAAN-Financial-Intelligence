@@ -1,4 +1,4 @@
-"""Derived FIFO tax-lot, disposal, and rebuild-audit ORM models (Phase A1.1)."""
+"""Derived FIFO tax-lot, disposal, and rebuild-audit ORM models (Phase A1.1 Rev 1)."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -31,6 +32,9 @@ class TaxLotRebuildRun(Base, UtcTimestampMixin):
 
     __tablename__ = "tax_lot_rebuild_runs"
     __table_args__ = (
+        UniqueConstraint(
+            "id", "user_id", "portfolio_id", name="uq_tax_lot_rebuild_runs_id_owner"
+        ),
         ForeignKeyConstraint(
             ["portfolio_id", "user_id"],
             ["portfolios.id", "portfolios.user_id"],
@@ -68,6 +72,7 @@ class TaxLot(Base, UtcTimestampMixin):
 
     __tablename__ = "tax_lots"
     __table_args__ = (
+        UniqueConstraint("id", "user_id", "portfolio_id", name="uq_tax_lots_id_owner"),
         ForeignKeyConstraint(
             ["portfolio_id", "user_id"],
             ["portfolios.id", "portfolios.user_id"],
@@ -85,6 +90,26 @@ class TaxLot(Base, UtcTimestampMixin):
             ["transactions.id", "transactions.user_id", "transactions.portfolio_id"],
             ondelete="RESTRICT",
             name="fk_tax_lots_opening_txn_owner",
+        ),
+        ForeignKeyConstraint(
+            ["source_ca_app_id", "user_id", "portfolio_id"],
+            [
+                "corporate_action_applications.id",
+                "corporate_action_applications.user_id",
+                "corporate_action_applications.portfolio_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_tax_lots_ca_app_owner",
+        ),
+        ForeignKeyConstraint(
+            ["rebuild_run_id", "user_id", "portfolio_id"],
+            [
+                "tax_lot_rebuild_runs.id",
+                "tax_lot_rebuild_runs.user_id",
+                "tax_lot_rebuild_runs.portfolio_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_tax_lots_rebuild_run_owner",
         ),
         CheckConstraint(
             "lot_origin IN ("
@@ -104,7 +129,7 @@ class TaxLot(Base, UtcTimestampMixin):
             name="ck_tax_lots_non_neg_fmv",
         ),
         CheckConstraint(
-            "opening_txn_id IS NOT NULL OR source_ca_id IS NOT NULL",
+            "opening_txn_id IS NOT NULL OR source_ca_app_id IS NOT NULL",
             name="ck_tax_lots_source_present",
         ),
         Index(
@@ -133,16 +158,8 @@ class TaxLot(Base, UtcTimestampMixin):
         nullable=False,
     )
     opening_txn_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
-    source_ca_id: Mapped[UUID | None] = mapped_column(
-        PG_UUID(as_uuid=True),
-        ForeignKey("corporate_actions.id", ondelete="RESTRICT"),
-        nullable=True,
-    )
-    rebuild_run_id: Mapped[UUID] = mapped_column(
-        PG_UUID(as_uuid=True),
-        ForeignKey("tax_lot_rebuild_runs.id", ondelete="RESTRICT"),
-        nullable=False,
-    )
+    source_ca_app_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    rebuild_run_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
     lot_origin: Mapped[str] = mapped_column(String(24), nullable=False)
     acquired_date: Mapped[date] = mapped_column(Date, nullable=False)
     holding_period_start_date: Mapped[date] = mapped_column(Date, nullable=False)
@@ -171,10 +188,36 @@ class TaxLotDisposal(Base, UtcTimestampMixin):
             name="fk_tax_lot_disposals_portfolio_owner",
         ),
         ForeignKeyConstraint(
+            ["tax_lot_id", "user_id", "portfolio_id"],
+            ["tax_lots.id", "tax_lots.user_id", "tax_lots.portfolio_id"],
+            ondelete="RESTRICT",
+            name="fk_tax_lot_disposals_lot_owner",
+        ),
+        ForeignKeyConstraint(
             ["disposal_txn_id", "user_id", "portfolio_id"],
             ["transactions.id", "transactions.user_id", "transactions.portfolio_id"],
             ondelete="RESTRICT",
             name="fk_tax_lot_disposals_txn_owner",
+        ),
+        ForeignKeyConstraint(
+            ["source_ca_app_id", "user_id", "portfolio_id"],
+            [
+                "corporate_action_applications.id",
+                "corporate_action_applications.user_id",
+                "corporate_action_applications.portfolio_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_tax_lot_disposals_ca_app_owner",
+        ),
+        ForeignKeyConstraint(
+            ["rebuild_run_id", "user_id", "portfolio_id"],
+            [
+                "tax_lot_rebuild_runs.id",
+                "tax_lot_rebuild_runs.user_id",
+                "tax_lot_rebuild_runs.portfolio_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_tax_lot_disposals_rebuild_run_owner",
         ),
         CheckConstraint("disposed_qty > 0", name="ck_tax_lot_disposals_pos_qty"),
         CheckConstraint("cost_basis_base >= 0", name="ck_tax_lot_disposals_non_neg_cost"),
@@ -184,7 +227,7 @@ class TaxLotDisposal(Base, UtcTimestampMixin):
             name="ck_tax_lot_disposals_valid_term",
         ),
         CheckConstraint(
-            "disposal_txn_id IS NOT NULL OR source_ca_id IS NOT NULL",
+            "disposal_txn_id IS NOT NULL OR source_ca_app_id IS NOT NULL",
             name="ck_tax_lot_disposals_source_present",
         ),
         Index(
@@ -203,22 +246,10 @@ class TaxLotDisposal(Base, UtcTimestampMixin):
         nullable=False,
     )
     portfolio_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
-    tax_lot_id: Mapped[UUID] = mapped_column(
-        PG_UUID(as_uuid=True),
-        ForeignKey("tax_lots.id", ondelete="RESTRICT"),
-        nullable=False,
-    )
+    tax_lot_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
     disposal_txn_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
-    source_ca_id: Mapped[UUID | None] = mapped_column(
-        PG_UUID(as_uuid=True),
-        ForeignKey("corporate_actions.id", ondelete="RESTRICT"),
-        nullable=True,
-    )
-    rebuild_run_id: Mapped[UUID] = mapped_column(
-        PG_UUID(as_uuid=True),
-        ForeignKey("tax_lot_rebuild_runs.id", ondelete="RESTRICT"),
-        nullable=False,
-    )
+    source_ca_app_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    rebuild_run_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
     disposed_date: Mapped[date] = mapped_column(Date, nullable=False)
     disposed_qty: Mapped[Decimal] = mapped_column(Numeric(28, 12), nullable=False)
     proceeds_base: Mapped[Decimal] = mapped_column(Numeric(24, 6), nullable=False)

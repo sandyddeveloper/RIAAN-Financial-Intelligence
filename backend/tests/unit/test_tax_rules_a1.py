@@ -139,7 +139,19 @@ def test_effective_date_aware_sec_50aa_gold_etf_and_vda_rules() -> None:
 
 
 def test_sec_112a_grandfathering_eligibility_and_errors() -> None:
-    # Eligible pre-2018-02-01 Indian equity disposed >= 2018-04-01
+    # Unconfirmed eligibility (default False) MUST NOT apply grandfathering
+    cost_unconf, applied_unconf = compute_sec_112a_unit_cost_base(
+        asset_class="listed_in_equity",
+        acquired_date=date(2017, 6, 1),
+        disposed_date=date(2025, 1, 10),
+        actual_unit_cost_base=Decimal("100"),
+        sale_unit_price_base=Decimal("250"),
+        fmv_2018_01_31_unit_base=Decimal("180"),
+    )
+    assert applied_unconf is False
+    assert cost_unconf == Decimal("100")
+
+    # Eligible pre-2018-02-01 Indian equity disposed >= 2018-04-01 with sec_112a_eligible=True
     cost, applied = compute_sec_112a_unit_cost_base(
         asset_class="listed_in_equity",
         acquired_date=date(2017, 6, 1),
@@ -147,6 +159,7 @@ def test_sec_112a_grandfathering_eligibility_and_errors() -> None:
         actual_unit_cost_base=Decimal("100"),
         sale_unit_price_base=Decimal("250"),
         fmv_2018_01_31_unit_base=Decimal("180"),
+        sec_112a_eligible=True,
     )
     assert applied is True
     assert cost == Decimal("180")
@@ -159,11 +172,12 @@ def test_sec_112a_grandfathering_eligibility_and_errors() -> None:
         actual_unit_cost_base=Decimal("100"),
         sale_unit_price_base=Decimal("140"),
         fmv_2018_01_31_unit_base=Decimal("180"),
+        sec_112a_eligible=True,
     )
     assert applied2 is True
     assert cost2 == Decimal("140")
 
-    # Ineligible: global_equity does NOT get Sec 112A grandfathering
+    # Ineligible: global_equity does NOT get Sec 112A grandfathering even if flag is True
     cost3, applied3 = compute_sec_112a_unit_cost_base(
         asset_class="global_equity",
         acquired_date=date(2017, 6, 1),
@@ -171,9 +185,19 @@ def test_sec_112a_grandfathering_eligibility_and_errors() -> None:
         actual_unit_cost_base=Decimal("100"),
         sale_unit_price_base=Decimal("250"),
         fmv_2018_01_31_unit_base=Decimal("180"),
+        sec_112a_eligible=True,
     )
     assert applied3 is False
     assert cost3 == Decimal("100")
+
+    # Disposal date outside in_2025_v1 validity window (e.g., 2027-04-01) -> UNKNOWN
+    r_future = classify_indian_capital_gain(
+        asset_class="listed_in_equity",
+        holding_period_start_date=date(2024, 1, 1),
+        disposed_date=date(2027, 4, 1),
+        tax_rule_version="in_2025_v1",
+    )
+    assert r_future.term_classification == "UNKNOWN"
 
     with pytest.raises(InvalidFinancialValueError):
         classify_indian_capital_gain(

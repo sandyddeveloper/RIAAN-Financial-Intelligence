@@ -1,4 +1,4 @@
-"""Add FIFO tax_lots, tax_lot_disposals, and tax_lot_rebuild_runs tables (Phase A1.1).
+"""Add FIFO tax_lots, tax_lot_disposals, and tax_lot_rebuild_runs tables (Phase A1.1 Rev 1).
 
 Revision ID: 0006_fifo_tax_lots
 Revises: 0005_recon_verification_meta
@@ -20,6 +20,12 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    op.create_unique_constraint(
+        "uq_ca_apps_id_owner",
+        "corporate_action_applications",
+        ["id", "user_id", "portfolio_id"],
+    )
+
     op.create_table(
         "tax_lot_rebuild_runs",
         sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
@@ -49,6 +55,9 @@ def upgrade() -> None:
             sa.DateTime(timezone=True),
             nullable=False,
             server_default=sa.text("now()"),
+        ),
+        sa.UniqueConstraint(
+            "id", "user_id", "portfolio_id", name="uq_tax_lot_rebuild_runs_id_owner"
         ),
         sa.ForeignKeyConstraint(
             ["portfolio_id", "user_id"],
@@ -90,18 +99,8 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("opening_txn_id", postgresql.UUID(as_uuid=True), nullable=True),
-        sa.Column(
-            "source_ca_id",
-            postgresql.UUID(as_uuid=True),
-            sa.ForeignKey("corporate_actions.id", ondelete="RESTRICT"),
-            nullable=True,
-        ),
-        sa.Column(
-            "rebuild_run_id",
-            postgresql.UUID(as_uuid=True),
-            sa.ForeignKey("tax_lot_rebuild_runs.id", ondelete="RESTRICT"),
-            nullable=False,
-        ),
+        sa.Column("source_ca_app_id", postgresql.UUID(as_uuid=True), nullable=True),
+        sa.Column("rebuild_run_id", postgresql.UUID(as_uuid=True), nullable=False),
         sa.Column("lot_origin", sa.String(length=24), nullable=False),
         sa.Column("acquired_date", sa.Date(), nullable=False),
         sa.Column("holding_period_start_date", sa.Date(), nullable=False),
@@ -126,6 +125,7 @@ def upgrade() -> None:
             nullable=False,
             server_default=sa.text("now()"),
         ),
+        sa.UniqueConstraint("id", "user_id", "portfolio_id", name="uq_tax_lots_id_owner"),
         sa.ForeignKeyConstraint(
             ["portfolio_id", "user_id"],
             ["portfolios.id", "portfolios.user_id"],
@@ -143,6 +143,26 @@ def upgrade() -> None:
             ["transactions.id", "transactions.user_id", "transactions.portfolio_id"],
             ondelete="RESTRICT",
             name="fk_tax_lots_opening_txn_owner",
+        ),
+        sa.ForeignKeyConstraint(
+            ["source_ca_app_id", "user_id", "portfolio_id"],
+            [
+                "corporate_action_applications.id",
+                "corporate_action_applications.user_id",
+                "corporate_action_applications.portfolio_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_tax_lots_ca_app_owner",
+        ),
+        sa.ForeignKeyConstraint(
+            ["rebuild_run_id", "user_id", "portfolio_id"],
+            [
+                "tax_lot_rebuild_runs.id",
+                "tax_lot_rebuild_runs.user_id",
+                "tax_lot_rebuild_runs.portfolio_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_tax_lots_rebuild_run_owner",
         ),
         sa.CheckConstraint(
             "lot_origin IN ("
@@ -162,7 +182,7 @@ def upgrade() -> None:
             name="ck_tax_lots_non_neg_fmv",
         ),
         sa.CheckConstraint(
-            "opening_txn_id IS NOT NULL OR source_ca_id IS NOT NULL",
+            "opening_txn_id IS NOT NULL OR source_ca_app_id IS NOT NULL",
             name="ck_tax_lots_source_present",
         ),
     )
@@ -182,25 +202,10 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("portfolio_id", postgresql.UUID(as_uuid=True), nullable=False),
-        sa.Column(
-            "tax_lot_id",
-            postgresql.UUID(as_uuid=True),
-            sa.ForeignKey("tax_lots.id", ondelete="RESTRICT"),
-            nullable=False,
-        ),
+        sa.Column("tax_lot_id", postgresql.UUID(as_uuid=True), nullable=False),
         sa.Column("disposal_txn_id", postgresql.UUID(as_uuid=True), nullable=True),
-        sa.Column(
-            "source_ca_id",
-            postgresql.UUID(as_uuid=True),
-            sa.ForeignKey("corporate_actions.id", ondelete="RESTRICT"),
-            nullable=True,
-        ),
-        sa.Column(
-            "rebuild_run_id",
-            postgresql.UUID(as_uuid=True),
-            sa.ForeignKey("tax_lot_rebuild_runs.id", ondelete="RESTRICT"),
-            nullable=False,
-        ),
+        sa.Column("source_ca_app_id", postgresql.UUID(as_uuid=True), nullable=True),
+        sa.Column("rebuild_run_id", postgresql.UUID(as_uuid=True), nullable=False),
         sa.Column("disposed_date", sa.Date(), nullable=False),
         sa.Column("disposed_qty", sa.Numeric(28, 12), nullable=False),
         sa.Column("proceeds_base", sa.Numeric(24, 6), nullable=False),
@@ -236,10 +241,36 @@ def upgrade() -> None:
             name="fk_tax_lot_disposals_portfolio_owner",
         ),
         sa.ForeignKeyConstraint(
+            ["tax_lot_id", "user_id", "portfolio_id"],
+            ["tax_lots.id", "tax_lots.user_id", "tax_lots.portfolio_id"],
+            ondelete="RESTRICT",
+            name="fk_tax_lot_disposals_lot_owner",
+        ),
+        sa.ForeignKeyConstraint(
             ["disposal_txn_id", "user_id", "portfolio_id"],
             ["transactions.id", "transactions.user_id", "transactions.portfolio_id"],
             ondelete="RESTRICT",
             name="fk_tax_lot_disposals_txn_owner",
+        ),
+        sa.ForeignKeyConstraint(
+            ["source_ca_app_id", "user_id", "portfolio_id"],
+            [
+                "corporate_action_applications.id",
+                "corporate_action_applications.user_id",
+                "corporate_action_applications.portfolio_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_tax_lot_disposals_ca_app_owner",
+        ),
+        sa.ForeignKeyConstraint(
+            ["rebuild_run_id", "user_id", "portfolio_id"],
+            [
+                "tax_lot_rebuild_runs.id",
+                "tax_lot_rebuild_runs.user_id",
+                "tax_lot_rebuild_runs.portfolio_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_tax_lot_disposals_rebuild_run_owner",
         ),
         sa.CheckConstraint("disposed_qty > 0", name="ck_tax_lot_disposals_pos_qty"),
         sa.CheckConstraint("cost_basis_base >= 0", name="ck_tax_lot_disposals_non_neg_cost"),
@@ -249,7 +280,7 @@ def upgrade() -> None:
             name="ck_tax_lot_disposals_valid_term",
         ),
         sa.CheckConstraint(
-            "disposal_txn_id IS NOT NULL OR source_ca_id IS NOT NULL",
+            "disposal_txn_id IS NOT NULL OR source_ca_app_id IS NOT NULL",
             name="ck_tax_lot_disposals_source_present",
         ),
     )
@@ -267,3 +298,6 @@ def downgrade() -> None:
     op.drop_table("tax_lots")
     op.drop_index("ix_tax_lot_rebuild_runs_portfolio", table_name="tax_lot_rebuild_runs")
     op.drop_table("tax_lot_rebuild_runs")
+    op.drop_constraint(
+        "uq_ca_apps_id_owner", "corporate_action_applications", type_="unique"
+    )

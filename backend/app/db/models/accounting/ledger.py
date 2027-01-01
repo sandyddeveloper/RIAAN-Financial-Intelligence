@@ -501,6 +501,12 @@ class CorporateActionApplication(Base, UtcTimestampMixin):
         UniqueConstraint("corporate_action_id", "account_id", "application_seq", name="ca_acct_seq"),
         UniqueConstraint(
             "id",
+            "user_id",
+            "portfolio_id",
+            name="uq_ca_apps_id_owner",
+        ),
+        UniqueConstraint(
+            "id",
             "corporate_action_id",
             "user_id",
             "portfolio_id",
