@@ -1,4 +1,4 @@
-"""Core Portfolio Accounting ORM models package (19 tables; tax_lots deferred to Task 7)."""
+"""Core Portfolio Accounting & Derived FIFO Tax-Lot ORM models package."""
 
 from app.db.models.accounting.containers import (
     Account,
@@ -20,6 +20,11 @@ from app.db.models.accounting.ledger import (
     Transaction,
     TransactionEntry,
     TransactionFee,
+)
+from app.db.models.accounting.tax_lots import (
+    TaxLot,
+    TaxLotDisposal,
+    TaxLotRebuildRun,
 )
 from app.db.models.accounting.valuation import (
     CashBalance,
@@ -47,6 +52,9 @@ __all__ = [
     "PositionSnapshot",
     "PriceHistory",
     "ReconciliationRecord",
+    "TaxLot",
+    "TaxLotDisposal",
+    "TaxLotRebuildRun",
     "Transaction",
     "TransactionEntry",
     "TransactionFee",

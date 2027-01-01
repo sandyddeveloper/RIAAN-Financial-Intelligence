@@ -101,12 +101,15 @@ def test_schema_contains_approved_foundation_and_core_accounting_tables() -> Non
         "import_records",
         "reconciliation_records",
     }
-    actual = set(Base.metadata.tables.keys())
-    assert actual == expected_foundation | expected_core_accounting
-    # Deferred Task 7 tax-lot tables and forbidden trading/order tables MUST NOT exist.
-    disallowed = {
+    expected_tax_lot_tables = {
+        "tax_lot_rebuild_runs",
         "tax_lots",
         "tax_lot_disposals",
+    }
+    actual = set(Base.metadata.tables.keys())
+    assert actual == expected_foundation | expected_core_accounting | expected_tax_lot_tables
+    # Forbidden trading/order tables MUST NOT exist.
+    disallowed = {
         "orders",
         "broker_orders",
         "trade_executions",

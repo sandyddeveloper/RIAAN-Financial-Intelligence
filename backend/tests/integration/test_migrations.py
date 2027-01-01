@@ -64,6 +64,12 @@ CORE_ACCOUNTING_TABLES = {
     "reconciliation_records",
 }
 
+TAX_LOT_TABLES = {
+    "tax_lot_rebuild_runs",
+    "tax_lots",
+    "tax_lot_disposals",
+}
+
 
 async def test_alembic_upgrade_downgrade_cycle(db_engine: AsyncEngine) -> None:
     _run_alembic("downgrade", "base")
@@ -97,9 +103,7 @@ async def test_alembic_upgrade_downgrade_cycle(db_engine: AsyncEngine) -> None:
                 )
             ).scalars().all()
         )
-        assert tables_head == FOUNDATION_TABLES | CORE_ACCOUNTING_TABLES
-        assert "tax_lots" not in tables_head
-        assert "tax_lot_disposals" not in tables_head
+        assert tables_head == FOUNDATION_TABLES | CORE_ACCOUNTING_TABLES | TAX_LOT_TABLES
         provider_count = (await conn.execute(text("SELECT count(*) FROM data_providers"))).scalar_one()
         assert provider_count == 12
         cat_count = (await conn.execute(text("SELECT count(*) FROM asset_categories"))).scalar_one()
