@@ -368,8 +368,11 @@ async def test_yfinance_per_symbol_permits_and_batch_deadline() -> None:
 
 
 def test_nse_calendar_distinct_from_bse_and_special_sessions() -> None:
-    # NSE uses XNSE, distinct from BSE's XBOM
-    assert resolve_exchange_calendar("NSE")[0] == "XNSE"
+    # NSE uses independent XNSE dataset (cal_obj is None, never XBOM)
+    cal_key, cal_obj, tz_name = resolve_exchange_calendar("NSE")
+    assert cal_key == "XNSE"
+    assert cal_obj is None
+    assert tz_name == "Asia/Kolkata"
     assert resolve_exchange_calendar("NSI")[0] == "XNSE"
     assert resolve_exchange_calendar("BSE")[0] == "XBOM"
 
@@ -387,6 +390,19 @@ def test_nse_calendar_distinct_from_bse_and_special_sessions() -> None:
     assert session_close_utc("NSE", date(2024, 5, 18)) == datetime(
         2024, 5, 18, 7, 0, tzinfo=timezone.utc
     )
+
+    # Official NSE weekday holidays across 2024, 2025, 2026
+    assert is_trading_session("NSE", date(2024, 3, 8)) is False
+    assert is_trading_session("NSE", date(2025, 2, 26)) is False
+    assert is_trading_session("NSE", date(2026, 9, 14)) is False
+    assert is_trading_session("NSE", date(2026, 11, 8)) is True  # 2026 Diwali Muhurat Sunday
+
+    # Uncovered dates outside 2024-01-01..2026-12-31 fail closed
+    for uncovered in (date(2023, 12, 29), date(2027, 1, 4)):
+        with pytest.raises(ProviderDataValidationError):
+            is_trading_session("NSE", uncovered)
+        with pytest.raises(ProviderDataValidationError):
+            session_close_utc("NSE", uncovered)
 
 
 def test_yfinance_unfinished_candle_before_at_after_close_and_early_close() -> None:
