@@ -173,6 +173,7 @@ async def _seed_a24_context(engine: AsyncEngine) -> dict[str, object]:
         caps_prices = {
             "supports_prices": True,
             "supports_fx": False,
+            "supports_historical_backfill": True,
             "supported_asset_groups": ["equity"],
             "supported_intervals": ["1D"],
             "supported_price_types": ["EOD_CLOSE"],

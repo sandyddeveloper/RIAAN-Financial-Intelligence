@@ -1,10 +1,13 @@
 """Market data provider adapter framework (Phase A2.2)."""
 
+from app.accounting.services.market_data_providers.amfi import AmfiNavAdapter
 from app.accounting.services.market_data_providers.base import (
     MarketDataProviderAdapter,
     NormalizedFxQuote,
     NormalizedPriceQuote,
+    PriceBatchResult,
     ProviderHealthReport,
+    ProviderItemError,
     compute_quote_payload_sha256,
     validate_provider_capabilities,
 )
@@ -31,6 +34,7 @@ from app.accounting.services.market_data_providers.http_client import (
     validate_outbound_https_url,
     validate_resolved_ip,
 )
+from app.accounting.services.market_data_providers.mfapi import MfapiNavAdapter
 from app.accounting.services.market_data_providers.provider_service import (
     MarketDataProviderManagementService,
 )
@@ -55,6 +59,7 @@ from app.accounting.services.market_data_providers.sync_service import (
 
 __all__ = [
     "AmbiguousIdentifierError",
+    "AmfiNavAdapter",
     "DispatchPermit",
     "InstrumentSymbolResolver",
     "KeyringSecretCipher",
@@ -62,8 +67,10 @@ __all__ = [
     "MarketDataProviderAdapter",
     "MarketDataProviderManagementService",
     "MarketDataSyncService",
+    "MfapiNavAdapter",
     "NormalizedFxQuote",
     "NormalizedPriceQuote",
+    "PriceBatchResult",
     "ProviderAuthError",
     "ProviderCircuitOpenError",
     "ProviderCredentialDecryptionError",
@@ -71,6 +78,7 @@ __all__ = [
     "ProviderDataValidationError",
     "ProviderError",
     "ProviderHealthReport",
+    "ProviderItemError",
     "ProviderRateLimitError",
     "ProviderResilienceCoordinator",
     "ProviderResourceNotFoundError",

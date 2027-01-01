@@ -143,6 +143,7 @@ async def _seed_a23_context(
             capabilities_json={
                 "supports_prices": True,
                 "supports_fx": True,
+                "supports_historical_backfill": True,
                 "supported_asset_groups": ["equity"],
                 "supported_intervals": ["1D"],
                 "supported_price_types": ["EOD_CLOSE", "SPOT"],

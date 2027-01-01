@@ -9,14 +9,19 @@ from typing import AsyncIterator
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.accounting.services.market_data_providers.amfi import AmfiNavAdapter
 from app.accounting.services.market_data_providers.credentials import KeyringSecretCipher
+from app.accounting.services.market_data_providers.mfapi import MfapiNavAdapter
 from app.accounting.services.market_data_providers.registry import MarketDataAdapterRegistry
+from app.accounting.services.market_data_providers.resilience import (
+    ProviderResilienceCoordinator,
+)
 from app.api.v1 import api_v1_router
 from app.config.settings import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import RiaanSecurityMiddleware
-from app.db.session import dispose_db, init_db
+from app.db.session import dispose_db, get_session_factory, init_db
 
 logger = logging.getLogger("riaan.main")
 
@@ -59,8 +64,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             cfg.redis_enabled,
         )
         app.state.provider_keyring = _build_provider_keyring(cfg)
-        app.state.market_data_adapter_registry = MarketDataAdapterRegistry()
+        registry = MarketDataAdapterRegistry()
         init_db(cfg)
+        registry.register(AmfiNavAdapter())
+        registry.register(
+            MfapiNavAdapter(
+                resilience=ProviderResilienceCoordinator(get_session_factory())
+            )
+        )
+        app.state.market_data_adapter_registry = registry
         try:
             yield
         finally:

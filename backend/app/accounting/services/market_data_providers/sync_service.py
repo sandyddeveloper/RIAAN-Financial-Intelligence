@@ -20,6 +20,8 @@ from app.accounting.services.market_data_providers.base import (
     MarketDataProviderAdapter,
     NormalizedFxQuote,
     NormalizedPriceQuote,
+    PriceBatchResult,
+    ProviderItemError,
     validate_provider_capabilities,
 )
 from app.accounting.services.market_data_providers.credentials import (
@@ -45,6 +47,7 @@ from app.db.models.accounting import MarketDataSyncRun
 from app.db.models.connections import DataProvider
 
 _STALE_RUN_MINUTES = 5
+_IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 
 
 def _compute_sync_request_sha256(
@@ -215,14 +218,32 @@ class MarketDataSyncService:
                 raise InvalidFinancialValueError(
                     f"Provider {prov.code!r} does not support FX rate ingestion."
                 )
-            if requested_count > caps.max_batch_symbols:
-                raise InvalidFinancialValueError(
-                    f"Requested batch size {requested_count} exceeds max_batch_symbols={caps.max_batch_symbols}."
+
+            today_ist = datetime.now(_IST).date()
+            preflight_cap_err: tuple[str, str] | None = None
+            if to_date > today_ist:
+                preflight_cap_err = (
+                    "FUTURE_DATE_UNSUPPORTED",
+                    f"Future to_date {to_date} is not supported (today IST: {today_ist}).",
                 )
-            if (to_date - from_date).days + 1 > caps.max_lookback_days:
-                raise InvalidFinancialValueError(
-                    f"Requested date range exceeds max_lookback_days={caps.max_lookback_days}."
+            elif requested_count > caps.max_batch_symbols:
+                preflight_cap_err = (
+                    "CAPABILITY_LIMIT_EXCEEDED",
+                    f"Requested batch size {requested_count} exceeds max_batch_symbols={caps.max_batch_symbols}.",
                 )
+            elif (to_date - from_date).days + 1 > caps.max_lookback_days:
+                preflight_cap_err = (
+                    "CAPABILITY_LIMIT_EXCEEDED",
+                    f"Requested date range exceeds max_lookback_days={caps.max_lookback_days}.",
+                )
+            elif run_type == "PRICES" and not caps.supports_historical_backfill:
+                age_days = (today_ist - to_date).days
+                if from_date != to_date or not (0 <= age_days <= 3):
+                    preflight_cap_err = (
+                        "UNSUPPORTED_HISTORICAL_BACKFILL",
+                        f"Provider {prov.code!r} only supports latest-snapshot NAV syncs "
+                        f"(from_date == to_date within 0..3 days of {today_ist}).",
+                    )
 
             # Guarded stale-run recovery: only transitions runs whose heartbeat is stale.
             stale_cutoff = now - timedelta(seconds=self._stale_run_seconds)
@@ -333,6 +354,18 @@ class MarketDataSyncService:
                     error_summary=winner.error_summary,
                 )
 
+            if preflight_cap_err is not None:
+                cat, msg = preflight_cap_err
+                await self._mark_run_failed(
+                    run_id=run_id,
+                    failure_category=cat,
+                    error_summary=msg,
+                )
+                err = InvalidFinancialValueError(msg)
+                setattr(err, "sync_run_id", run_id)
+                setattr(err, "failure_category", cat)
+                raise err
+
         # Start heartbeat immediately after RUNNING row is committed so preflight, fetch, and ingestion
         # are all covered by the lease.
         hb_stop = asyncio.Event()
@@ -348,6 +381,7 @@ class MarketDataSyncService:
         )
 
         fetched_prices: list[NormalizedPriceQuote] = []
+        fetched_item_errors: list[ProviderItemError] = []
         fetched_fx: list[NormalizedFxQuote] = []
         try:
             # Resolve credentials & symbols in a short preflight session (closed before network I/O).
@@ -384,8 +418,36 @@ class MarketDataSyncService:
 
             # 2. Outbound provider fetch (strictly outside any DB transaction/lock),
             #    interrupted immediately if heartbeat lease is lost.
-            async def _do_fetch() -> tuple[list[NormalizedPriceQuote], list[NormalizedFxQuote]]:
+            async def _do_fetch() -> tuple[
+                list[NormalizedPriceQuote], list[ProviderItemError], list[NormalizedFxQuote]
+            ]:
                 if run_type == "PRICES":
+                    fetch_batch_fn = getattr(adapter, "fetch_prices_batch", None)
+                    manages_own = bool(getattr(adapter, "manages_own_resilience", False))
+                    if callable(fetch_batch_fn):
+                        if manages_own:
+                            batch_res: PriceBatchResult = await fetch_batch_fn(
+                                provider_id=provider_id,
+                                symbols=symbol_map,
+                                from_date=from_date,
+                                to_date=to_date,
+                                api_key=api_key,
+                                fail_fast=fail_fast,
+                            )
+                        else:
+                            batch_res = await self._resilience.execute_with_retry(
+                                provider_id=provider_id,
+                                operation=lambda: fetch_batch_fn(
+                                    provider_id=provider_id,
+                                    symbols=symbol_map,
+                                    from_date=from_date,
+                                    to_date=to_date,
+                                    api_key=api_key,
+                                    fail_fast=fail_fast,
+                                ),
+                            )
+                        return batch_res.quotes, batch_res.item_errors, []
+
                     prices = await self._resilience.execute_with_retry(
                         provider_id=provider_id,
                         operation=lambda: adapter.fetch_prices(
@@ -396,7 +458,7 @@ class MarketDataSyncService:
                             api_key=api_key,
                         ),
                     )
-                    return prices, []
+                    return prices, [], []
                 fx_list = await self._resilience.execute_with_retry(
                     provider_id=provider_id,
                     operation=lambda: adapter.fetch_fx_rates(
@@ -407,7 +469,7 @@ class MarketDataSyncService:
                         api_key=api_key,
                     ),
                 )
-                return [], fx_list
+                return [], [], fx_list
 
             fetch_task = asyncio.create_task(_do_fetch())
             hb_lost_task = asyncio.create_task(hb_lost.wait())
@@ -437,7 +499,7 @@ class MarketDataSyncService:
                     setattr(err, "sync_run_id", run_id)
                     setattr(err, "failure_category", "HEARTBEAT_LEASE_LOST")
                     raise err
-                fetched_prices, fetched_fx = await fetch_task
+                fetched_prices, fetched_item_errors, fetched_fx = await fetch_task
             except ConflictError as exc:
                 setattr(exc, "sync_run_id", run_id)
                 raise
@@ -527,8 +589,17 @@ class MarketDataSyncService:
             # 3. Savepoint-protected ingestion into PriceHistory / CurrencyExchangeRate.
             ingested_count = 0
             skipped_count = 0
-            error_count = 0
-            last_error: str | None = None
+            error_count = len(fetched_item_errors)
+            last_error: str | None = (
+                sanitize_provider_error_summary(fetched_item_errors[-1].message)
+                if fetched_item_errors
+                else None
+            )
+
+            if fail_fast and fetched_item_errors:
+                raise ProviderDataValidationError(
+                    fetched_item_errors[0].message
+                )
 
             from app.accounting.services.market_data_service import MarketDataService
 
@@ -609,8 +680,18 @@ class MarketDataSyncService:
                     final_req_count = (
                         total_quotes
                         if final_status in ("COMPLETED", "PARTIAL")
-                        else requested_count
+                        else max(requested_count, total_quotes)
                     )
+                    if final_status == "FAILED":
+                        fail_cat = (
+                            fetched_item_errors[0].failure_category
+                            if fetched_item_errors
+                            else "ALL_ITEMS_FAILED"
+                        )
+                    elif error_count > 0:
+                        fail_cat = "PARTIAL_ITEM_ERRORS"
+                    else:
+                        fail_cat = None
                     upd_res = await db.execute(
                         update(MarketDataSyncRun)
                         .where(
@@ -623,7 +704,7 @@ class MarketDataSyncService:
                             ingested_count=ingested_count,
                             skipped_count=skipped_count,
                             error_count=error_count,
-                            failure_category="PARTIAL_ITEM_ERRORS" if error_count > 0 else None,
+                            failure_category=fail_cat,
                             error_summary=last_error,
                             completed_at=done_utc,
                             heartbeat_at=done_utc,
@@ -643,7 +724,7 @@ class MarketDataSyncService:
                         skipped_count=skipped_count,
                         error_count=error_count,
                         idempotent_replay=False,
-                        failure_category="PARTIAL_ITEM_ERRORS" if error_count > 0 else None,
+                        failure_category=fail_cat,
                         error_summary=last_error,
                     )
         except Exception as exc:

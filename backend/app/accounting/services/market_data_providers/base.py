@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Context, Decimal, InvalidOperation
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -216,6 +216,23 @@ class ProviderHealthReport:
     last_success_at: datetime | None
     last_failure_at: datetime | None
     checked_at: datetime
+
+
+@dataclass(frozen=True)
+class ProviderItemError:
+    """Per-instrument non-fatal item error returned by a batch-capable adapter."""
+
+    instrument_id: UUID
+    failure_category: str
+    message: str
+
+
+@dataclass(frozen=True)
+class PriceBatchResult:
+    """Structured batch outcome distinguishing ingested quotes from per-instrument errors."""
+
+    quotes: list[NormalizedPriceQuote]
+    item_errors: list[ProviderItemError] = field(default_factory=list)
 
 
 @runtime_checkable

@@ -194,11 +194,11 @@ class MarketDataRepository:
             if incoming_prio == existing_prio:
                 if row.fetched_at < existing.fetched_at:
                     return existing, "skipped"
+                existing_digest = _canonical_price_row_digest(existing)
+                incoming_digest = _canonical_price_row_digest(row)
+                if incoming_digest == existing_digest:
+                    return existing, "skipped"
                 if row.fetched_at == existing.fetched_at:
-                    existing_digest = _canonical_price_row_digest(existing)
-                    incoming_digest = _canonical_price_row_digest(row)
-                    if incoming_digest == existing_digest:
-                        return existing, "skipped"
                     raise QuoteTieBreakConflictError(
                         "Equal-priority quote conflict at identical fetched_at with differing payload."
                     )
