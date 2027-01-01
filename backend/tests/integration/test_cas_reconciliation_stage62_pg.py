@@ -201,7 +201,7 @@ async def _seed_stage62(engine: AsyncEngine) -> dict[str, object]:
                         account_type="mf_folio",
                         institution_name="CAMS",
                         base_currency="INR",
-                        metadata_json={"folio": "****4/12"},
+                        metadata_json={"folio": "cas_cams:INF209K01157:fa5117a78636"},
                     ),
                     Account(
                         id=acct_demat_id,
@@ -887,10 +887,132 @@ async def test_a62_cas_reconciliation_corporate_actions_reversals_folios_and_imm
                 )
                 assert mixed_resp.status_code == 422
 
+                # Verify ledger & tax-lot immutability across #3..#8
+                async with factory() as s:
+                    assert await _protected_ledger_snapshot(s) == before_snap
+
+                # 8b. Masked folio with X characters remains UNVERIFIED (never MISMATCH)
+                #     and MISSING_FX is propagated when cost-basis FX rate is unavailable.
+                masked_acct_id = uuid4()
+                usd_inst_id = uuid4()
+                masked_imp_id = uuid4()
+                async with factory() as s:
+                    async with s.begin():
+                        s.add(
+                            Account(
+                                id=masked_acct_id,
+                                user_id=owner_id,
+                                portfolio_id=port_id,
+                                label="Masked Folio Account",
+                                account_type="mf_folio",
+                                institution_name="CAMS",
+                                base_currency="INR",
+                                metadata_json={"folio": "99991234"},
+                            )
+                        )
+                        cat_eq_row = (
+                            await s.execute(
+                                select(AssetCategory).where(AssetCategory.code == "IN_EQUITY")
+                            )
+                        ).scalar_one()
+                        s.add(
+                            FinancialInstrument(
+                                id=usd_inst_id,
+                                category_id=cat_eq_row.id,
+                                canonical_symbol="US_TECH_TEST",
+                                name="US Tech ETF",
+                                exchange_code="NASDAQ",
+                                currency="USD",
+                                allows_fractional=True,
+                                quantity_scale=4,
+                                valuation_basis="market_close",
+                                allows_short=False,
+                                is_active=True,
+                            )
+                        )
+                        await s.flush()
+                        s.add(
+                            PositionSnapshot(
+                                user_id=owner_id,
+                                portfolio_id=port_id,
+                                account_id=masked_acct_id,
+                                instrument_id=usd_inst_id,
+                                as_of_date=date(2025, 1, 31),
+                                quantity=Decimal("10"),
+                                cost_basis_native=Decimal("1000"),
+                                cost_basis_base=Decimal("85000"),
+                                native_currency="USD",
+                                base_currency="INR",
+                                freshness_status="FRESH",
+                                valuation_status="COMPLETE",
+                                recomputed_at=datetime(2025, 1, 31, tzinfo=timezone.utc),
+                            )
+                        )
+                        s.add(
+                            ExternalImport(
+                                id=masked_imp_id,
+                                user_id=owner_id,
+                                portfolio_id=port_id,
+                                account_id=masked_acct_id,
+                                source_type="cas_cams",
+                                original_filename="masked_fx.pdf",
+                                file_sha256="b" * 64,
+                                file_size_bytes=100,
+                                parser_version="cas_cams_v1",
+                                status="VALIDATED",
+                                total_rows=1,
+                                valid_rows=1,
+                            )
+                        )
+                        await s.flush()
+                        s.add(
+                            ImportRecord(
+                                import_id=masked_imp_id,
+                                user_id=owner_id,
+                                portfolio_id=port_id,
+                                row_number=1,
+                                record_kind="holding_snapshot",
+                                raw_payload_encrypted="enc",
+                                normalized_json={
+                                    "record_kind": "holding_snapshot",
+                                    "statement_date": "2025-01-31",
+                                    "folio_number": "XXXX1234",
+                                    "closing_units": "10",
+                                    "cost_basis": "85000",
+                                    "currency": "EUR",
+                                    "instrument_id": str(usd_inst_id),
+                                    "external_position_key": "cas_cams:US_TECH_TEST:masked1",
+                                },
+                                status="VALID",
+                            )
+                        )
+
+                async with factory() as s:
+                    before_8b_snap = await _protected_ledger_snapshot(s)
+
+                masked_fx_resp = await client.post(
+                    f"{_PREFIX}/portfolios/{port_id}/imports/{masked_imp_id}/reconcile",
+                    headers=headers,
+                    json={"include_cost_basis": True},
+                )
+                assert masked_fx_resp.status_code == 200
+                mf_data = masked_fx_resp.json()["data"]
+                assert "FOLIO_MISMATCH" not in mf_data["counts_by_scope"]
+                assert "MISSING_IN_EXTERNAL" not in mf_data["counts_by_scope"]
+                cb_rec = next(
+                    r
+                    for r in mf_data["records"]
+                    if r["reconciliation_scope"] == "COST_BASIS"
+                )
+                assert cb_rec["folio_verification_status"] == "UNVERIFIED"
+                assert cb_rec["fx_status"] == "MISSING_FX"
+                assert cb_rec["status"] == "DISCREPANCY_OPEN"
+                assert cb_rec["ledger_value"] is None
+
                 # 9. Verify ledger & tax-lot immutability and audit event PII safety
                 async with factory() as s:
                     after_snap = await _protected_ledger_snapshot(s)
-                    assert after_snap == before_snap
+                    assert after_snap == before_8b_snap
 
                     audits = (
                         await s.execute(

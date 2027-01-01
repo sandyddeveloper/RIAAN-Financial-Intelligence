@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -1109,21 +1110,44 @@ class ReconciliationService:
         )
 
     @staticmethod
+    def _is_masked_folio_ref(folio_ref: str) -> bool:
+        s = folio_ref.strip()
+        if "*" in s:
+            return True
+        return bool(re.search(r"x{2,}", s, re.IGNORECASE))
+
+    @staticmethod
     def _verify_account_folio_match(
         *, acct: Account, folio_ref: str | None, ext_key: str | None
     ) -> str:
-        """Compare CAS folio against Account.metadata_json without guessing."""
+        """Compare CAS folio against Account.metadata_json without guessing.
+
+        Masked folio references (containing ``*`` or ``XX+``) always remain
+        ``UNVERIFIED`` unless matched via the deterministic ``external_position_key``.
+        """
         meta = acct.metadata_json or {}
         internal_folio = meta.get("folio")
         internal_sha = meta.get("folio_sha256")
-        if not folio_ref or (not internal_folio and not internal_sha):
+        if not internal_folio and not internal_sha:
             return "UNVERIFIED"
+
+        if ext_key:
+            ext_norm = ext_key.strip().upper()
+            if internal_folio and str(internal_folio).strip().upper() == ext_norm:
+                return "VERIFIED"
+            if internal_sha:
+                ext_hash = hashlib.sha256(ext_norm.encode("utf-8")).hexdigest()
+                if ext_hash == str(internal_sha).strip().lower():
+                    return "VERIFIED"
+
+        if not folio_ref or ReconciliationService._is_masked_folio_ref(folio_ref):
+            return "UNVERIFIED"
+
         candidate = folio_ref.strip().upper()
         if internal_folio:
             return (
                 "VERIFIED"
                 if str(internal_folio).strip().upper() == candidate
-                or (ext_key and str(internal_folio).strip().upper() == ext_key.strip().upper())
                 else "MISMATCH"
             )
         cand_hash = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
@@ -1325,6 +1349,7 @@ class ReconciliationService:
             ext_val: Decimal | None,
             folio_status: str | None,
             methodology_diff: str | None = None,
+            fx_status: str | None = None,
         ) -> None:
             nonlocal created_count, reused_count, preserved_resolved_count
             run_key = compute_reconciliation_run_key(
@@ -1389,6 +1414,7 @@ class ReconciliationService:
                 unit_or_currency=unit_or_currency,
                 status=status,
                 methodology_difference=methodology_diff,
+                fx_status=fx_status,
                 folio_verification_status=folio_status,
             )
             saved = await self._repo.add_reconciliation_record(rec_model)
@@ -1397,6 +1423,7 @@ class ReconciliationService:
                 _to_output(
                     saved,
                     methodology_difference=methodology_diff,
+                    fx_status=fx_status,
                     folio_verification_status=folio_status,
                 )
             )
@@ -1521,7 +1548,7 @@ class ReconciliationService:
 
             if include_cost_basis and norm.get("cost_basis") is not None:
                 ext_cost = Decimal(str(norm["cost_basis"])).quantize(_TOLERANCE_QUANT)
-                ledger_cost, _ = await self._get_verified_cas_cost_basis(
+                ledger_cost, fx_status = await self._get_verified_cas_cost_basis(
                     user_id=user_id,
                     portfolio=portfolio,
                     account_id=target_acct_id,
@@ -1545,6 +1572,7 @@ class ReconciliationService:
                     ext_val=ext_cost,
                     folio_status=folio_status,
                     methodology_diff=f"CAS_FIFO_VS_{ledger_method}" if ledger_method != "FIFO" else None,
+                    fx_status=fx_status,
                 )
 
         # Reverse check: MISSING_IN_EXTERNAL only for accounts with VERIFIED folio coverage.
