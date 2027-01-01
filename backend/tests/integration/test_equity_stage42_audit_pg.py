@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import socket
+import ssl
 import zipfile
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -497,6 +498,8 @@ async def test_a42_multi_market_cutoffs_tenant_isolation_and_immutability_pg(
         )
         assert r_n.status == "COMPLETED"
         assert r_n.ingested_count == 1
+        async with factory() as s_chk:
+            assert await _snapshot_protected_tables(s_chk, port_a) == baseline
 
     # Sync Yahoo Finance bars for NSE (lower priority than Bhavcopy), BSE, US, and UK
     ts_list = [
@@ -647,6 +650,8 @@ async def test_a42_multi_market_cutoffs_tenant_isolation_and_immutability_pg(
         )
         assert r_y.status == "COMPLETED"
         assert r_y.ingested_count == 4
+        async with factory() as s_chk:
+            assert await _snapshot_protected_tables(s_chk, port_a) == baseline
 
     # Amendment 1: After all successful syncs, all 6 protected snapshots must be 100% unchanged
     async with factory() as s:
@@ -719,25 +724,52 @@ async def test_a42_multi_market_cutoffs_tenant_isolation_and_immutability_pg(
             )
             assert px_uk is not None and px_uk.close_price == exp_px
 
-        # Adjusted-price exclusion: add is_adjusted=True row & confirm valuation ignores it
+        # Adjusted-price exclusion & same-provider EOD_CLOSE > DELAYED precedence:
+        # Add is_adjusted=True EOD row AND a later DELAYED quote on 2025-07-01 for inst_us;
+        # valuation must still select the unadjusted EOD_CLOSE (130.00 USD).
         yf_prov = (
             await s.execute(select(DataProvider).where(DataProvider.code == "yfinance"))
         ).scalar_one()
-        s.add(
-            PriceHistory(
-                instrument_id=inst_us,
-                provider_id=yf_prov.id,
-                price_timestamp=datetime(2025, 7, 1, 20, 0, tzinfo=timezone.utc),
-                price_date=date(2025, 7, 1),
-                interval="1D",
-                price_type="EOD_CLOSE",
-                is_adjusted=True,
-                close_price=Decimal("999.99"),
-                currency="USD",
-                fetched_at=datetime.now(timezone.utc),
-            )
+        s.add_all(
+            [
+                PriceHistory(
+                    instrument_id=inst_us,
+                    provider_id=yf_prov.id,
+                    price_timestamp=datetime(2025, 7, 1, 20, 0, tzinfo=timezone.utc),
+                    price_date=date(2025, 7, 1),
+                    interval="1D",
+                    price_type="EOD_CLOSE",
+                    is_adjusted=True,
+                    close_price=Decimal("999.99"),
+                    currency="USD",
+                    fetched_at=datetime.now(timezone.utc),
+                ),
+                PriceHistory(
+                    instrument_id=inst_us,
+                    provider_id=yf_prov.id,
+                    price_timestamp=datetime(2025, 7, 1, 21, 0, tzinfo=timezone.utc),
+                    price_date=date(2025, 7, 1),
+                    interval="1D",
+                    price_type="DELAYED",
+                    is_adjusted=False,
+                    close_price=Decimal("888.88"),
+                    currency="USD",
+                    fetched_at=datetime.now(timezone.utc),
+                ),
+            ]
         )
         await s.commit()
+
+        best_us = await val_svc._find_best_price(
+            instrument_id=inst_us,
+            valuation_date=date(2025, 7, 1),
+            as_of_ts=datetime(2025, 7, 1, 22, 0, tzinfo=timezone.utc),
+            max_lookback_days=7,
+        )
+        assert best_us is not None
+        assert best_us.price_type == "EOD_CLOSE"
+        assert best_us.is_adjusted is False
+        assert best_us.close_price == Decimal("130.000000")
 
         # 4. Exact Decimal multi-currency valuation on 2025-07-01:
         #    - NSE: 10 * 1,300 INR = 13,000.000000 INR (nse_bhavcopy)
@@ -792,13 +824,21 @@ async def test_a42_multi_market_cutoffs_tenant_isolation_and_immutability_pg(
 
     # 5. Amendment 2: Explicit tenant isolation & cross-owner security audit
     async with factory() as s:
-        # Owner B cannot preview/compute valuation on Owner A's portfolio
+        # Owner B cannot preview or compute valuation on Owner A's portfolio
         with pytest.raises(NotFoundError):
             await PortfolioValuationService(s).preview_holdings_valuation(
                 user_id=uid_b,
                 portfolio_id=port_a,
                 valuation_date=date(2025, 7, 1),
             )
+        with pytest.raises(NotFoundError):
+            await PortfolioValuationService(s).compute_valuation(
+                user_id=uid_b,
+                portfolio_id=port_a,
+                valuation_date=date(2025, 7, 1),
+            )
+        assert await _snapshot_protected_tables(s, port_a) == after_val_snap
+
         mgmt = MarketDataProviderManagementService(s)
         # Owner B cannot see Owner A's sync runs
         runs_b, total_b = await mgmt.list_sync_runs(user_id=uid_b, limit=50, offset=0)
@@ -818,6 +858,18 @@ async def test_a42_multi_market_cutoffs_tenant_isolation_and_immutability_pg(
         assert fred_health_b.user_credential_status == "none"
         with pytest.raises(NotFoundError):
             await mgmt.deactivate_user_credential(user_id=uid_b, provider_code="fred")
+
+        # Owner B rotating their own credential does not overwrite or affect Owner A's credential
+        await mgmt.rotate_user_credential(
+            provider_code="fred",
+            user_id=uid_b,
+            api_key="secret-owner-b-key",
+            keyring=keyring,
+        )
+        await s.commit()
+        health_a = await mgmt.list_providers_health(user_id=uid_a, is_owner=True)
+        fred_health_a = next(h for h in health_a if h.code == "fred")
+        assert fred_health_a.user_credential_status == "valid"
 
     # 6. Provider failure isolation & fail-closed guards (no PriceHistory or ledger mutation)
     async with factory() as s:
@@ -851,8 +903,34 @@ async def test_a42_multi_market_cutoffs_tenant_isolation_and_immutability_pg(
             from_date=date(2025, 7, 1),
             to_date=date(2025, 7, 1),
         )
+    async with factory() as s_chk:
+        assert await _snapshot_protected_tables(s_chk, port_a) == snap_before_failures
 
-    # 6b. Uncovered NSE calendar date (2023-12-29, before 2024-01-01 coverage) fails closed with 0 HTTP calls
+    # 6b. Missing NSE archive on confirmed trading day (2025-07-01) -> ARCHIVE_MISSING_FOR_TRADING_DAY
+    missing_nse = NseBhavcopyAdapter(
+        resilience=coord,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"nsearchives.nseindia.com"}),
+            transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+            dns_resolver=_public_dns,
+        ),
+        now_provider=lambda: datetime(2025, 7, 2, 12, 0, tzinfo=timezone.utc),
+    )
+    with pytest.raises(ProviderTransientError) as exc_nse_404:
+        await sync_svc.sync_prices(
+            user_id=uid_a,
+            adapter=missing_nse,
+            instrument_ids=[inst_nse],
+            preferred_id_types=("nse_symbol",),
+            from_date=date(2025, 7, 1),
+            to_date=date(2025, 7, 1),
+            fail_fast=False,
+        )
+    assert exc_nse_404.value.failure_category == "ARCHIVE_MISSING_FOR_TRADING_DAY"
+    async with factory() as s_chk:
+        assert await _snapshot_protected_tables(s_chk, port_a) == snap_before_failures
+
+    # 6c. Uncovered NSE calendar date (2023-12-29, before 2024-01-01 coverage) fails closed with 0 HTTP calls
     uncovered_calls = 0
 
     def _uncovered_handler(_r: httpx.Request) -> httpx.Response:
@@ -879,8 +957,10 @@ async def test_a42_multi_market_cutoffs_tenant_isolation_and_immutability_pg(
             to_date=date(2023, 12, 29),
         )
     assert uncovered_calls == 0
+    async with factory() as s_chk:
+        assert await _snapshot_protected_tables(s_chk, port_a) == snap_before_failures
 
-    # 6c. Yahoo fatal DNS error fails sync even with fail_fast=False
+    # 6d. Yahoo fatal DNS error fails sync even with fail_fast=False
     dns_yf = YfinanceEquityAdapter(
         resilience=coord,
         http_client=SecureProviderHttpClient(
@@ -900,6 +980,37 @@ async def test_a42_multi_market_cutoffs_tenant_isolation_and_immutability_pg(
             fail_fast=False,
         )
     assert exc_dns.value.failure_category == "DNS_RESOLUTION_FAILED"
+    async with factory() as s_chk:
+        assert await _snapshot_protected_tables(s_chk, port_a) == snap_before_failures
+
+    # 6e. Yahoo fatal TLS error fails sync even with fail_fast=False
+    def _tls_fail(_r: httpx.Request) -> httpx.Response:
+        try:
+            raise ssl.SSLError("CERTIFICATE_VERIFY_FAILED")
+        except ssl.SSLError as ssl_exc:
+            raise httpx.ConnectError("TLS failure") from ssl_exc
+
+    tls_yf = YfinanceEquityAdapter(
+        resilience=coord,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"query1.finance.yahoo.com"}),
+            transport=httpx.MockTransport(_tls_fail),
+            dns_resolver=_public_dns,
+        ),
+    )
+    with pytest.raises(ProviderTransientError) as exc_tls:
+        await sync_svc.sync_prices(
+            user_id=uid_a,
+            adapter=tls_yf,
+            instrument_ids=[inst_us],
+            preferred_id_types=("yahoo_ticker",),
+            from_date=date(2025, 7, 1),
+            to_date=date(2025, 7, 1),
+            fail_fast=False,
+        )
+    assert exc_tls.value.failure_category == "TLS_HANDSHAKE_FAILED"
+    async with factory() as s_chk:
+        assert await _snapshot_protected_tables(s_chk, port_a) == snap_before_failures
 
     async with factory() as s:
         ph_count_after = (
@@ -913,8 +1024,10 @@ async def test_a42_multi_market_cutoffs_tenant_isolation_and_immutability_pg(
 
         for exc_obj, exp_cat in [
             (exc_ssrf.value, "SSRF_BLOCKED"),
+            (exc_nse_404.value, "ARCHIVE_MISSING_FOR_TRADING_DAY"),
             (exc_uncov.value, "INVALID_PROVIDER_PAYLOAD"),
             (exc_dns.value, "DNS_RESOLUTION_FAILED"),
+            (exc_tls.value, "TLS_HANDSHAKE_FAILED"),
         ]:
             run_row = await s.get(MarketDataSyncRun, getattr(exc_obj, "sync_run_id"))
             assert run_row is not None
