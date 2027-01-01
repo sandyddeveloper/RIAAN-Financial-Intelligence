@@ -9,8 +9,12 @@ Design invariants:
   are strictly separated; FX partitions use ``rate_type`` with ``is_adjusted=False``.
 - Arrow v1 schemas match PostgreSQL ``NUMERIC`` precision/scale exactly:
   prices ``decimal128(24, 10)``, volume ``decimal128(28, 6)``, FX ``decimal128(20, 10)``.
+  Values exceeding precision or fractional scale are rejected rather than rounded.
 - ``PriceHistory.checksum_sha256`` (canonical quote digest) is preserved unchanged inside
   Parquet data, separate from ``MarketDataParquetCatalog.file_sha256`` (file digest).
+- Durability: temporary files are flushed and ``os.fsync``ed before rename, and on POSIX
+  the containing directory is ``os.fsync``ed after ``os.replace`` (Windows does not support
+  directory ``fsync`` via ``os.open``).
 """
 
 from __future__ import annotations
@@ -18,6 +22,8 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -30,12 +36,10 @@ import pyarrow.parquet as pq
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.accounting.decimal_ctx import PRICE_QUANT, RATE_QUANT
 from app.accounting.errors import InvalidFinancialValueError
 from app.core.exceptions import ConflictError
 from app.db.models.accounting.market_data_providers import MarketDataParquetCatalog
 
-_VOLUME_QUANT = Decimal("0.000001")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _VALID_PRICE_INTERVALS = frozenset({"1D", "1H", "SPOT", "NAV"})
 _VALID_FX_RATE_TYPES = frozenset({"REFERENCE_EOD", "SPOT", "MANUAL", "INVERSE_DERIVED"})
@@ -135,22 +139,75 @@ def _ensure_utc(dt: datetime, *, field_name: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def _quantize_opt(val: Decimal | None, quant: Decimal) -> Decimal | None:
+def _validate_exact_decimal(
+    val: Decimal | None, *, precision: int, scale: int, field_name: str
+) -> Decimal | None:
+    """Validate that ``val`` fits ``NUMERIC(precision, scale)`` without silent rounding."""
     if val is None:
         return None
     if not val.is_finite():
-        raise InvalidFinancialValueError("Non-finite Decimal cannot be written to Parquet.")
-    return val.quantize(quant)
+        raise InvalidFinancialValueError(
+            f"Non-finite Decimal for {field_name} cannot be written to Parquet."
+        )
+    quant = Decimal(10) ** -scale
+    quantized = val.quantize(quant)
+    if quantized != val:
+        raise InvalidFinancialValueError(
+            f"Decimal value for {field_name} exceeds allowed scale ({scale}) and would lose precision."
+        )
+    if len(quantized.as_tuple().digits) > precision:
+        raise InvalidFinancialValueError(
+            f"Decimal value for {field_name} exceeds allowed precision ({precision}, {scale})."
+        )
+    return quantized
 
 
-def _compute_file_sha256(path: Path) -> tuple[str, int]:
-    """Compute SHA-256 and byte length over an opened file (O_NOFOLLOW on POSIX)."""
+def _fsync_directory(dir_path: Path) -> None:
+    """Best-effort directory fsync on POSIX; no-op on platforms without dir fd fsync."""
+    if os.name != "posix":
+        return
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    dir_fd = os.open(dir_path, flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _open_regular_readonly(path: Path) -> int:
+    """Open ``path`` read-only with ``O_NOFOLLOW`` and verify it is a regular file."""
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
-    fd = os.open(path, flags)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError as exc:
+        raise InvalidFinancialValueError(
+            f"Parquet generation file is missing: {path.name}"
+        ) from exc
+    except OSError as exc:
+        raise InvalidFinancialValueError(
+            f"Cannot safely open Parquet file {path.name}."
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise InvalidFinancialValueError(
+                f"Parquet path is not a regular file: {path.name}"
+            )
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _compute_file_sha256(path: Path) -> tuple[str, int]:
+    """Compute SHA-256 and byte length over an opened regular file."""
+    fd = _open_regular_readonly(path)
     try:
         hasher = hashlib.sha256()
         total = 0
@@ -251,13 +308,16 @@ class ParquetMarketDataStore:
 
         tmp_path = dest_path.parent / f".tmp_{uuid4().hex}.parquet"
         try:
-            pq.write_table(
-                table,
-                tmp_path,
-                compression=self._compression,
-                use_dictionary=True,
-                write_statistics=True,
-            )
+            with open(tmp_path, "wb") as tmp_f:
+                pq.write_table(
+                    table,
+                    tmp_f,
+                    compression=self._compression,
+                    use_dictionary=True,
+                    write_statistics=True,
+                )
+                tmp_f.flush()
+                os.fsync(tmp_f.fileno())
             file_sha256, file_size = _compute_file_sha256(tmp_path)
             if file_size > self._max_file_bytes:
                 raise InvalidFinancialValueError(
@@ -273,6 +333,7 @@ class ParquetMarketDataStore:
             if not tmp_path.resolve().is_relative_to(root):
                 raise InvalidFinancialValueError("Temporary Parquet path escaped root.")
             os.replace(tmp_path, dest_path)
+            _fsync_directory(dest_path.parent)
         except Exception:
             try:
                 tmp_path.unlink(missing_ok=True)
@@ -313,6 +374,7 @@ class ParquetMarketDataStore:
                 f"Price export exceeds max_export_rows ({self._max_export_rows})."
             )
 
+        _zero = Decimal("0")
         sorted_rows = sorted(
             rows,
             key=lambda r: (
@@ -320,6 +382,17 @@ class ParquetMarketDataStore:
                 _ensure_utc(r.price_timestamp, field_name="price_timestamp"),
                 str(r.provider_id),
                 r.row_id,
+                r.interval,
+                r.price_type,
+                r.is_adjusted,
+                r.close_price,
+                r.open_price if r.open_price is not None else _zero,
+                r.high_price if r.high_price is not None else _zero,
+                r.low_price if r.low_price is not None else _zero,
+                r.volume if r.volume is not None else _zero,
+                r.currency.upper(),
+                r.checksum_sha256,
+                _ensure_utc(r.fetched_at, field_name="fetched_at"),
             ),
         )
         for r in sorted_rows:
@@ -343,11 +416,36 @@ class ParquetMarketDataStore:
             "interval": [r.interval for r in sorted_rows],
             "price_type": [r.price_type for r in sorted_rows],
             "is_adjusted": [bool(r.is_adjusted) for r in sorted_rows],
-            "open_price": [_quantize_opt(r.open_price, PRICE_QUANT) for r in sorted_rows],
-            "high_price": [_quantize_opt(r.high_price, PRICE_QUANT) for r in sorted_rows],
-            "low_price": [_quantize_opt(r.low_price, PRICE_QUANT) for r in sorted_rows],
-            "close_price": [_quantize_opt(r.close_price, PRICE_QUANT) for r in sorted_rows],
-            "volume": [_quantize_opt(r.volume, _VOLUME_QUANT) for r in sorted_rows],
+            "open_price": [
+                _validate_exact_decimal(
+                    r.open_price, precision=24, scale=10, field_name="open_price"
+                )
+                for r in sorted_rows
+            ],
+            "high_price": [
+                _validate_exact_decimal(
+                    r.high_price, precision=24, scale=10, field_name="high_price"
+                )
+                for r in sorted_rows
+            ],
+            "low_price": [
+                _validate_exact_decimal(
+                    r.low_price, precision=24, scale=10, field_name="low_price"
+                )
+                for r in sorted_rows
+            ],
+            "close_price": [
+                _validate_exact_decimal(
+                    r.close_price, precision=24, scale=10, field_name="close_price"
+                )
+                for r in sorted_rows
+            ],
+            "volume": [
+                _validate_exact_decimal(
+                    r.volume, precision=28, scale=6, field_name="volume"
+                )
+                for r in sorted_rows
+            ],
             "currency": [r.currency.upper() for r in sorted_rows],
             "checksum_sha256": [r.checksum_sha256 for r in sorted_rows],
             "fetched_at": [
@@ -397,6 +495,11 @@ class ParquetMarketDataStore:
                 _ensure_utc(r.rate_timestamp, field_name="rate_timestamp"),
                 str(r.provider_id),
                 r.row_id,
+                r.base_currency.upper(),
+                r.quote_currency.upper(),
+                r.rate_type,
+                r.rate,
+                _ensure_utc(r.fetched_at, field_name="fetched_at"),
             ),
         )
         for r in sorted_rows:
@@ -420,7 +523,10 @@ class ParquetMarketDataStore:
             ],
             "provider_id": [str(r.provider_id) for r in sorted_rows],
             "rate_type": [r.rate_type for r in sorted_rows],
-            "rate": [_quantize_opt(r.rate, RATE_QUANT) for r in sorted_rows],
+            "rate": [
+                _validate_exact_decimal(r.rate, precision=20, scale=10, field_name="rate")
+                for r in sorted_rows
+            ],
             "fetched_at": [
                 _ensure_utc(r.fetched_at, field_name="fetched_at") for r in sorted_rows
             ],
@@ -446,21 +552,28 @@ class ParquetMarketDataStore:
         expected_sha256: str,
         expected_schema: pa.Schema,
     ) -> pa.Table:
+        """Open, hash, and parse the exact same file descriptor (eliminating TOCTOU)."""
         path = self._resolve_safe_relative_path(relative_path)
-        if not path.is_file():
-            raise InvalidFinancialValueError(
-                f"Parquet generation file is missing: {relative_path}"
-            )
-        actual_sha256, actual_size = _compute_file_sha256(path)
-        if actual_sha256 != expected_sha256:
-            raise InvalidFinancialValueError(
-                f"Parquet checksum mismatch for {relative_path}."
-            )
-        if actual_size > self._max_file_bytes:
-            raise InvalidFinancialValueError(
-                f"Parquet file exceeds max_file_bytes: {relative_path}."
-            )
-        table = pq.read_table(path)
+        fd = _open_regular_readonly(path)
+        with os.fdopen(fd, "rb") as f:
+            hasher = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > self._max_file_bytes:
+                    raise InvalidFinancialValueError(
+                        f"Parquet file exceeds max_file_bytes: {relative_path}."
+                    )
+                hasher.update(chunk)
+            if hasher.hexdigest() != expected_sha256:
+                raise InvalidFinancialValueError(
+                    f"Parquet checksum mismatch for {relative_path}."
+                )
+            f.seek(0)
+            table = pq.read_table(f)
         if not table.schema.equals(expected_schema, check_metadata=False):
             raise InvalidFinancialValueError(
                 f"Parquet schema mismatch for {relative_path}."
@@ -530,16 +643,31 @@ class ParquetMarketDataStore:
             )
         return rows
 
-    def cleanup_orphan_generations(self, *, referenced_relative_paths: set[str]) -> int:
-        """Delete unreferenced ``.parquet`` generation files safely; never touch referenced files."""
+    def cleanup_orphan_generations(
+        self,
+        *,
+        referenced_relative_paths: set[str],
+        stale_tmp_max_age_seconds: int = 3600,
+    ) -> int:
+        """Delete unreferenced ``.parquet`` generations and stale ``.tmp_`` crash leftovers."""
         root = self._root_raw.resolve()
         if not root.exists():
             return 0
+        now_ts = time.time()
         removed = 0
         for p in sorted(root.rglob("*.parquet")):
-            if p.is_symlink() or p.name.startswith(".tmp_"):
+            if p.is_symlink():
                 continue
             rel = p.relative_to(root).as_posix()
+            if p.name.startswith(".tmp_"):
+                try:
+                    age = now_ts - p.stat().st_mtime
+                except OSError:
+                    continue
+                if age >= stale_tmp_max_age_seconds:
+                    self._resolve_safe_relative_path(rel).unlink(missing_ok=True)
+                    removed += 1
+                continue
             if rel in referenced_relative_paths:
                 continue
             self._resolve_safe_relative_path(rel).unlink(missing_ok=True)

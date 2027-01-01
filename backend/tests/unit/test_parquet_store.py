@@ -316,3 +316,127 @@ def test_parquet_path_containment_and_failed_write_cleanup(
         else:
             with pytest.raises(InvalidFinancialValueError, match="Symlink"):
                 store_ok._resolve_safe_relative_path("sym_link/file.parquet")
+
+
+def test_parquet_exact_decimal_rejection_stale_tmp_cleanup_and_tie_breakers() -> None:
+    import time
+
+    inst_id = uuid4()
+    prov_id = uuid4()
+    quote_digest = hashlib.sha256(b"q").hexdigest()
+    now_utc = datetime(2025, 1, 15, 10, 0, 0, tzinfo=timezone.utc)
+
+    def _p(
+        close_px: Decimal,
+        vol: Decimal | None = None,
+    ) -> ParquetPriceRow:
+        return ParquetPriceRow(
+            instrument_id=inst_id,
+            provider_id=prov_id,
+            price_date=date(2025, 1, 15),
+            price_timestamp=now_utc,
+            interval="1D",
+            price_type="EOD_CLOSE",
+            is_adjusted=False,
+            open_price=None,
+            high_price=None,
+            low_price=None,
+            close_price=close_px,
+            volume=vol,
+            currency="INR",
+            checksum_sha256=quote_digest,
+            fetched_at=now_utc,
+        )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        store = ParquetMarketDataStore(tmp_dir)
+
+        # Excess fractional digits, precision overflow, and non-finite Decimals must be rejected
+        for bad_px in (
+            Decimal("100.12345678901"),
+            Decimal("123456789012345.0"),
+            Decimal("NaN"),
+            Decimal("Infinity"),
+        ):
+            with pytest.raises(InvalidFinancialValueError):
+                store.write_price_generation(
+                    instrument_id=inst_id,
+                    provider_id=prov_id,
+                    interval="1D",
+                    is_adjusted=False,
+                    partition_year=2025,
+                    rows=[_p(bad_px)],
+                )
+
+        with pytest.raises(InvalidFinancialValueError, match="scale"):
+            store.write_price_generation(
+                instrument_id=inst_id,
+                provider_id=prov_id,
+                interval="1D",
+                is_adjusted=False,
+                partition_year=2025,
+                rows=[_p(Decimal("100"), vol=Decimal("1.1234567"))],
+            )
+
+        with pytest.raises(InvalidFinancialValueError, match="scale"):
+            store.write_fx_generation(
+                base_currency="USD",
+                quote_currency="INR",
+                provider_id=prov_id,
+                rate_type="REFERENCE_EOD",
+                partition_year=2025,
+                rows=[
+                    ParquetFxRow(
+                        base_currency="USD",
+                        quote_currency="INR",
+                        rate_date=date(2025, 1, 15),
+                        rate_timestamp=now_utc,
+                        provider_id=prov_id,
+                        rate_type="REFERENCE_EOD",
+                        rate=Decimal("85.12345678901"),
+                        fetched_at=now_utc,
+                    )
+                ],
+            )
+
+        # Deterministic tie-breaker when timestamps and default row_id=0 match
+        r_low = _p(Decimal("100.00"))
+        r_high = _p(Decimal("200.00"))
+        art_fwd = store.write_price_generation(
+            instrument_id=inst_id,
+            provider_id=prov_id,
+            interval="1D",
+            is_adjusted=False,
+            partition_year=2025,
+            rows=[r_low, r_high],
+        )
+        art_rev = store.write_price_generation(
+            instrument_id=inst_id,
+            provider_id=prov_id,
+            interval="1D",
+            is_adjusted=False,
+            partition_year=2025,
+            rows=[r_high, r_low],
+        )
+        assert art_fwd.file_sha256 == art_rev.file_sha256
+        read_fwd = store.read_price_generation(
+            relative_path=art_fwd.relative_path, expected_sha256=art_fwd.file_sha256
+        )
+        assert [r.close_price for r in read_fwd] == [Decimal("100.00"), Decimal("200.00")]
+
+        # Stale .tmp_ crash leftover is reclaimed; active .tmp_ is preserved
+        tmp_old = Path(tmp_dir) / "prices" / ".tmp_crash.parquet"
+        tmp_new = Path(tmp_dir) / "prices" / ".tmp_active.parquet"
+        tmp_old.parent.mkdir(parents=True, exist_ok=True)
+        tmp_old.write_bytes(b"partial")
+        tmp_new.write_bytes(b"active")
+        old_time = time.time() - 7200
+        os.utime(tmp_old, (old_time, old_time))
+
+        removed = store.cleanup_orphan_generations(
+            referenced_relative_paths={art_fwd.relative_path, art_rev.relative_path},
+            stale_tmp_max_age_seconds=3600,
+        )
+        assert removed == 1
+        assert not tmp_old.exists()
+        assert tmp_new.exists()
