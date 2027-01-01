@@ -66,3 +66,19 @@ def test_json_formatter_redacts_message_and_extra() -> None:
     assert "ABCDE1234F" not in parsed["msg"]
     assert "secretpw" not in parsed["msg"]
     assert parsed["fields"]["api_key"] == REDACTED
+
+
+def test_redact_text_preserves_canonical_uuids_while_redacting_card_and_aadhaar() -> None:
+    card_like_uuid = "cea2b281-dd72-4580-8676-4993ad196e79"
+    aadhaar_like_uuid = "64ea3980-4309-4580-9543-5c3c680e6bf1"
+
+    assert redact_text(card_like_uuid) == card_like_uuid
+    assert redact_text(aadhaar_like_uuid) == aadhaar_like_uuid
+    assert redact_data(
+        {"instrument_id": card_like_uuid, "account_id": aadhaar_like_uuid}
+    ) == {"instrument_id": card_like_uuid, "account_id": aadhaar_like_uuid}
+
+    assert redact_text("1532-0151-1283-0366") == "[REDACTED_CARD]"
+    assert redact_text("card=1532015112830366") == "card=[REDACTED_CARD]"
+    assert redact_text("2345-6789-0123") == "[REDACTED_AADHAAR]"
+    assert redact_text("aadhaar=234567890123") == "aadhaar=[REDACTED_AADHAAR]"
