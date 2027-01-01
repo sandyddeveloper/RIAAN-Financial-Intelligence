@@ -335,6 +335,7 @@ class TaxLotReplayService:
         created_lots: list[TaxLot] = []
         created_disposals: list[TaxLotDisposal] = []
         sec_112a_provenance: list[dict[str, Any]] = []
+        external_transfers_out: list[dict[str, Any]] = []
 
         for txn in txns:
             if (
@@ -357,9 +358,10 @@ class TaxLotReplayService:
                 and e.quantity > _ZERO
             ]
 
-            # 1. Non-taxable TRANSFER_OUT: require correlation_id; dequeue into correlated buffer.
+            # 1. TRANSFER_OUT: either explicit EXTERNAL_TRANSFER_OUT or correlated internal transfer.
             if txn.txn_type == "TRANSFER_OUT":
-                if txn.correlation_id is None:
+                is_external_out = txn.txn_subtype == "EXTERNAL_TRANSFER_OUT"
+                if not is_external_out and txn.correlation_id is None:
                     raise InvalidFinancialValueError(
                         f"Uncorrelated TRANSFER_OUT transaction {txn.id} rejected: "
                         "matching correlation_id is required to preserve tax-lot continuity."
@@ -386,21 +388,40 @@ class TaxLotReplayService:
                         lot.remaining_qty = (lot.remaining_qty - take).quantize(_QTY_QUANT)
                         if lot.remaining_qty == _ZERO:
                             lot.is_closed = True
-                        transferred = _TransferredLotSlice(
-                            lot_origin=lot.lot_origin,
-                            acquired_date=lot.acquired_date,
-                            holding_period_start_date=lot.holding_period_start_date,
-                            qty=take,
-                            unit_cost_native=lot.unit_cost_native,
-                            unit_cost_base=lot.unit_cost_base,
-                            fmv_2018_01_31_base=lot.fmv_2018_01_31_base,
-                            sec_112a_eligible=lot.sec_112a_eligible,
-                            sec_112a_provenance=lot.sec_112a_provenance,
-                            opening_txn_id=lot.opening_txn_id,
-                        )
-                        pending_transfers.setdefault(
-                            (txn.correlation_id, entry.instrument_id), []
-                        ).append(transferred)
+                        if is_external_out:
+                            external_transfers_out.append(
+                                {
+                                    "txn_id": str(txn.id),
+                                    "tax_lot_id": str(lot.id),
+                                    "account_id": str(acct.id),
+                                    "instrument_id": str(entry.instrument_id),
+                                    "qty": str(take),
+                                    "acquired_date": lot.acquired_date.isoformat(),
+                                    "holding_period_start_date": (
+                                        lot.holding_period_start_date.isoformat()
+                                    ),
+                                    "unit_cost_native": str(lot.unit_cost_native),
+                                    "unit_cost_base": str(lot.unit_cost_base),
+                                    "sec_112a_eligible": lot.sec_112a_eligible,
+                                }
+                            )
+                        else:
+                            assert txn.correlation_id is not None
+                            transferred = _TransferredLotSlice(
+                                lot_origin=lot.lot_origin,
+                                acquired_date=lot.acquired_date,
+                                holding_period_start_date=lot.holding_period_start_date,
+                                qty=take,
+                                unit_cost_native=lot.unit_cost_native,
+                                unit_cost_base=lot.unit_cost_base,
+                                fmv_2018_01_31_base=lot.fmv_2018_01_31_base,
+                                sec_112a_eligible=lot.sec_112a_eligible,
+                                sec_112a_provenance=lot.sec_112a_provenance,
+                                opening_txn_id=lot.opening_txn_id,
+                            )
+                            pending_transfers.setdefault(
+                                (txn.correlation_id, entry.instrument_id), []
+                            ).append(transferred)
                         rem = (rem - take).quantize(_QTY_QUANT)
                         if rem == _ZERO:
                             break
@@ -689,14 +710,27 @@ class TaxLotReplayService:
                         self._db.add(disp)
                         created_disposals.append(disp)
 
+        # Ensure no correlated internal TRANSFER_OUT slices remain unmatched at end of replay.
+        unmatched = [
+            (str(corr_id), str(inst_id), str(slc.qty))
+            for (corr_id, inst_id), buf in pending_transfers.items()
+            for slc in buf
+            if slc.qty > _ZERO
+        ]
+        if unmatched:
+            raise InvalidFinancialValueError(
+                f"Unmatched correlated TRANSFER_OUT slices remain at end of replay: {unmatched}."
+            )
+
         run_row.status = "COMPLETED"
         run_row.lot_count = len(created_lots)
         run_row.disposal_count = len(created_disposals)
-        run_row.notes = (
-            json.dumps({"sec_112a_provenance": sec_112a_provenance})
-            if sec_112a_provenance
-            else None
-        )
+        notes_payload: dict[str, Any] = {}
+        if sec_112a_provenance:
+            notes_payload["sec_112a_provenance"] = sec_112a_provenance
+        if external_transfers_out:
+            notes_payload["external_transfers_out"] = external_transfers_out
+        run_row.notes = json.dumps(notes_payload) if notes_payload else None
 
         await append_audit_event(
             self._db,
@@ -712,6 +746,7 @@ class TaxLotReplayService:
                 "lot_count": len(created_lots),
                 "disposal_count": len(created_disposals),
                 "sec_112a_provenance": sec_112a_provenance,
+                "external_transfers_out": external_transfers_out,
             },
         )
         await self._db.flush()

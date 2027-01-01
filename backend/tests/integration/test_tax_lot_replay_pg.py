@@ -1144,3 +1144,83 @@ async def test_a12_rev2_transfer_buffer_edge_cases_pg(
             await s.execute(select(TaxLot).where(TaxLot.rebuild_run_id == res.rebuild_run_id))
         ).scalars().all()
         assert len(lots_after) == 5
+
+        # Correlated but unmatched TRANSFER_OUT (correlation_id set, no TRANSFER_IN) -> rejected & rolled back
+        with pytest.raises(InvalidFinancialValueError):
+            async with s.begin_nested():
+                await poster.post_transaction(
+                    PostTransactionCommand(
+                        user_id=uid,
+                        portfolio_id=pid,
+                        account_id=a1_id,
+                        txn_type=TxnType.TRANSFER_OUT,
+                        trade_date=date(2024, 4, 3),
+                        settlement_date=date(2024, 4, 3),
+                        settlement_status=SettlementStatus.CONFIRMED,
+                        effective_at=datetime(2024, 4, 3, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("200"),
+                        net_amount=Decimal("200"),
+                        source_type=SourceType.MANUAL,
+                        idempotency_key="r2-tout-unmatched-corr",
+                        correlation_id=uuid4(),
+                        legs=(
+                            JournalLegInput("COST_BASIS_CLEARING", "DEBIT", Decimal("200"), "INR"),
+                            JournalLegInput(
+                                "ASSET_POSITION",
+                                "CREDIT",
+                                Decimal("200"),
+                                "INR",
+                                instrument_id=inst_id,
+                                quantity=Decimal("1"),
+                                unit_price=Decimal("200"),
+                            ),
+                        ),
+                    )
+                )
+                await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+                    user_id=uid, portfolio_id=pid
+                )
+
+        # Explicit EXTERNAL_TRANSFER_OUT -> succeeds, creates 0 disposals, preserves tax-lot history
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=a1_id,
+                txn_type=TxnType.TRANSFER_OUT,
+                txn_subtype="EXTERNAL_TRANSFER_OUT",
+                trade_date=date(2024, 4, 4),
+                settlement_date=date(2024, 4, 4),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2024, 4, 4, 10, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("200"),
+                net_amount=Decimal("200"),
+                source_type=SourceType.MANUAL,
+                idempotency_key="r2-tout-external",
+                legs=(
+                    JournalLegInput("COST_BASIS_CLEARING", "DEBIT", Decimal("200"), "INR"),
+                    JournalLegInput(
+                        "ASSET_POSITION",
+                        "CREDIT",
+                        Decimal("200"),
+                        "INR",
+                        instrument_id=inst_id,
+                        quantity=Decimal("1"),
+                        unit_price=Decimal("200"),
+                    ),
+                ),
+            )
+        )
+        res_ext = await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+            user_id=uid, portfolio_id=pid
+        )
+        assert res_ext.disposal_count == 0
+        run_ext = await s.get(TaxLotRebuildRun, res_ext.rebuild_run_id)
+        assert run_ext is not None and run_ext.notes is not None
+        ext_hist = json.loads(run_ext.notes)["external_transfers_out"]
+        assert len(ext_hist) == 1
+        assert ext_hist[0]["qty"] == "1.000000000000"
+        assert ext_hist[0]["acquired_date"] == "2023-06-10"
+        assert ext_hist[0]["unit_cost_base"] == "200.0000000000"
