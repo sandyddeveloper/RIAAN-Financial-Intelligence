@@ -998,106 +998,149 @@ async def test_a12_rev2_transfer_buffer_edge_cases_pg(
         assert dest_lots[2].acquired_date == date(2023, 6, 10)
         assert dest_lots[2].original_qty == Decimal("1.000000000000")
 
-        # Mismatched correlation_id on TRANSFER_IN -> rejected
-        async with s.begin_nested():
-            await poster.post_transaction(
-                PostTransactionCommand(
-                    user_id=uid,
-                    portfolio_id=pid,
-                    account_id=a2_id,
-                    txn_type=TxnType.TRANSFER_IN,
-                    trade_date=date(2024, 3, 1),
-                    settlement_date=date(2024, 3, 1),
-                    settlement_status=SettlementStatus.CONFIRMED,
-                    effective_at=datetime(2024, 3, 1, 10, 0, tzinfo=timezone.utc),
-                    currency="INR",
-                    gross_amount=Decimal("200"),
-                    net_amount=Decimal("200"),
-                    source_type=SourceType.MANUAL,
-                    idempotency_key="r2-tin-mismatch",
-                    correlation_id=uuid4(),
-                    legs=(
-                        JournalLegInput(
-                            "ASSET_POSITION",
-                            "DEBIT",
-                            Decimal("200"),
-                            "INR",
-                            instrument_id=inst_id,
-                            quantity=Decimal("1"),
-                            unit_price=Decimal("200"),
+        # Mismatched correlation_id on TRANSFER_IN -> rejected & rolled back
+        with pytest.raises(InvalidFinancialValueError):
+            async with s.begin_nested():
+                await poster.post_transaction(
+                    PostTransactionCommand(
+                        user_id=uid,
+                        portfolio_id=pid,
+                        account_id=a2_id,
+                        txn_type=TxnType.TRANSFER_IN,
+                        trade_date=date(2024, 3, 1),
+                        settlement_date=date(2024, 3, 1),
+                        settlement_status=SettlementStatus.CONFIRMED,
+                        effective_at=datetime(2024, 3, 1, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("200"),
+                        net_amount=Decimal("200"),
+                        source_type=SourceType.MANUAL,
+                        idempotency_key="r2-tin-mismatch",
+                        correlation_id=uuid4(),
+                        legs=(
+                            JournalLegInput(
+                                "ASSET_POSITION",
+                                "DEBIT",
+                                Decimal("200"),
+                                "INR",
+                                instrument_id=inst_id,
+                                quantity=Decimal("1"),
+                                unit_price=Decimal("200"),
+                            ),
+                            JournalLegInput("COST_BASIS_CLEARING", "CREDIT", Decimal("200"), "INR"),
                         ),
-                        JournalLegInput("COST_BASIS_CLEARING", "CREDIT", Decimal("200"), "INR"),
-                    ),
+                    )
                 )
-            )
-            with pytest.raises(InvalidFinancialValueError):
                 await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
                     user_id=uid, portfolio_id=pid
                 )
 
-        # Uncorrelated transfer pair (correlation_id=None on both OUT and IN) -> rejected
-        async with s.begin_nested():
-            await poster.post_transaction(
-                PostTransactionCommand(
-                    user_id=uid,
-                    portfolio_id=pid,
-                    account_id=a1_id,
-                    txn_type=TxnType.TRANSFER_OUT,
-                    trade_date=date(2024, 4, 1),
-                    settlement_date=date(2024, 4, 1),
-                    settlement_status=SettlementStatus.CONFIRMED,
-                    effective_at=datetime(2024, 4, 1, 10, 0, tzinfo=timezone.utc),
-                    currency="INR",
-                    gross_amount=Decimal("200"),
-                    net_amount=Decimal("200"),
-                    source_type=SourceType.MANUAL,
-                    idempotency_key="r2-tout-none",
-                    correlation_id=None,
-                    legs=(
-                        JournalLegInput("COST_BASIS_CLEARING", "DEBIT", Decimal("200"), "INR"),
-                        JournalLegInput(
-                            "ASSET_POSITION",
-                            "CREDIT",
-                            Decimal("200"),
-                            "INR",
-                            instrument_id=inst_id,
-                            quantity=Decimal("1"),
-                            unit_price=Decimal("200"),
+        # Uncorrelated transfer pair (correlation_id=None on both OUT and IN) -> rejected & rolled back
+        with pytest.raises(InvalidFinancialValueError):
+            async with s.begin_nested():
+                await poster.post_transaction(
+                    PostTransactionCommand(
+                        user_id=uid,
+                        portfolio_id=pid,
+                        account_id=a1_id,
+                        txn_type=TxnType.TRANSFER_OUT,
+                        trade_date=date(2024, 4, 1),
+                        settlement_date=date(2024, 4, 1),
+                        settlement_status=SettlementStatus.CONFIRMED,
+                        effective_at=datetime(2024, 4, 1, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("200"),
+                        net_amount=Decimal("200"),
+                        source_type=SourceType.MANUAL,
+                        idempotency_key="r2-tout-none",
+                        correlation_id=None,
+                        legs=(
+                            JournalLegInput("COST_BASIS_CLEARING", "DEBIT", Decimal("200"), "INR"),
+                            JournalLegInput(
+                                "ASSET_POSITION",
+                                "CREDIT",
+                                Decimal("200"),
+                                "INR",
+                                instrument_id=inst_id,
+                                quantity=Decimal("1"),
+                                unit_price=Decimal("200"),
+                            ),
                         ),
-                    ),
+                    )
                 )
-            )
-            await poster.post_transaction(
-                PostTransactionCommand(
-                    user_id=uid,
-                    portfolio_id=pid,
-                    account_id=a2_id,
-                    txn_type=TxnType.TRANSFER_IN,
-                    trade_date=date(2024, 4, 1),
-                    settlement_date=date(2024, 4, 1),
-                    settlement_status=SettlementStatus.CONFIRMED,
-                    effective_at=datetime(2024, 4, 1, 11, 0, tzinfo=timezone.utc),
-                    currency="INR",
-                    gross_amount=Decimal("200"),
-                    net_amount=Decimal("200"),
-                    source_type=SourceType.MANUAL,
-                    idempotency_key="r2-tin-none",
-                    correlation_id=None,
-                    legs=(
-                        JournalLegInput(
-                            "ASSET_POSITION",
-                            "DEBIT",
-                            Decimal("200"),
-                            "INR",
-                            instrument_id=inst_id,
-                            quantity=Decimal("1"),
-                            unit_price=Decimal("200"),
+                await poster.post_transaction(
+                    PostTransactionCommand(
+                        user_id=uid,
+                        portfolio_id=pid,
+                        account_id=a2_id,
+                        txn_type=TxnType.TRANSFER_IN,
+                        trade_date=date(2024, 4, 1),
+                        settlement_date=date(2024, 4, 1),
+                        settlement_status=SettlementStatus.CONFIRMED,
+                        effective_at=datetime(2024, 4, 1, 11, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("200"),
+                        net_amount=Decimal("200"),
+                        source_type=SourceType.MANUAL,
+                        idempotency_key="r2-tin-none",
+                        correlation_id=None,
+                        legs=(
+                            JournalLegInput(
+                                "ASSET_POSITION",
+                                "DEBIT",
+                                Decimal("200"),
+                                "INR",
+                                instrument_id=inst_id,
+                                quantity=Decimal("1"),
+                                unit_price=Decimal("200"),
+                            ),
+                            JournalLegInput("COST_BASIS_CLEARING", "CREDIT", Decimal("200"), "INR"),
                         ),
-                        JournalLegInput("COST_BASIS_CLEARING", "CREDIT", Decimal("200"), "INR"),
-                    ),
+                    )
                 )
-            )
-            with pytest.raises(InvalidFinancialValueError):
                 await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
                     user_id=uid, portfolio_id=pid
                 )
+
+        # Standalone uncorrelated TRANSFER_OUT (correlation_id=None, no TRANSFER_IN) -> rejected & rolled back
+        with pytest.raises(InvalidFinancialValueError):
+            async with s.begin_nested():
+                await poster.post_transaction(
+                    PostTransactionCommand(
+                        user_id=uid,
+                        portfolio_id=pid,
+                        account_id=a1_id,
+                        txn_type=TxnType.TRANSFER_OUT,
+                        trade_date=date(2024, 4, 2),
+                        settlement_date=date(2024, 4, 2),
+                        settlement_status=SettlementStatus.CONFIRMED,
+                        effective_at=datetime(2024, 4, 2, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("200"),
+                        net_amount=Decimal("200"),
+                        source_type=SourceType.MANUAL,
+                        idempotency_key="r2-tout-standalone-none",
+                        correlation_id=None,
+                        legs=(
+                            JournalLegInput("COST_BASIS_CLEARING", "DEBIT", Decimal("200"), "INR"),
+                            JournalLegInput(
+                                "ASSET_POSITION",
+                                "CREDIT",
+                                Decimal("200"),
+                                "INR",
+                                instrument_id=inst_id,
+                                quantity=Decimal("1"),
+                                unit_price=Decimal("200"),
+                            ),
+                        ),
+                    )
+                )
+                await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+                    user_id=uid, portfolio_id=pid
+                )
+
+        # Verify previous valid projection remains intact after rolled-back rebuilds
+        lots_after = (
+            await s.execute(select(TaxLot).where(TaxLot.rebuild_run_id == res.rebuild_run_id))
+        ).scalars().all()
+        assert len(lots_after) == 5

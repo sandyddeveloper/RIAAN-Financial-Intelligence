@@ -332,7 +332,6 @@ class TaxLotReplayService:
 
         queues: dict[tuple[UUID, str, UUID], list[TaxLot]] = {}
         pending_transfers: dict[tuple[UUID, UUID], list[_TransferredLotSlice]] = {}
-        uncorrelated_transfer_out_instruments: set[UUID] = set()
         created_lots: list[TaxLot] = []
         created_disposals: list[TaxLotDisposal] = []
         sec_112a_provenance: list[dict[str, Any]] = []
@@ -358,8 +357,13 @@ class TaxLotReplayService:
                 and e.quantity > _ZERO
             ]
 
-            # 1. Non-taxable TRANSFER_OUT: dequeue source FIFO lots into single correlated buffer.
+            # 1. Non-taxable TRANSFER_OUT: require correlation_id; dequeue into correlated buffer.
             if txn.txn_type == "TRANSFER_OUT":
+                if txn.correlation_id is None:
+                    raise InvalidFinancialValueError(
+                        f"Uncorrelated TRANSFER_OUT transaction {txn.id} rejected: "
+                        "matching correlation_id is required to preserve tax-lot continuity."
+                    )
                 for entry in asset_entries:
                     if entry.direction != "CREDIT" or entry.instrument_id is None:
                         continue
@@ -375,8 +379,6 @@ class TaxLotReplayService:
                             f"requested={qty_needed}, available={available}."
                         )
                     rem = qty_needed
-                    if txn.correlation_id is None:
-                        uncorrelated_transfer_out_instruments.add(entry.instrument_id)
                     for lot in pool:
                         if lot.is_closed or lot.remaining_qty <= _ZERO:
                             continue
@@ -384,22 +386,21 @@ class TaxLotReplayService:
                         lot.remaining_qty = (lot.remaining_qty - take).quantize(_QTY_QUANT)
                         if lot.remaining_qty == _ZERO:
                             lot.is_closed = True
-                        if txn.correlation_id is not None:
-                            transferred = _TransferredLotSlice(
-                                lot_origin=lot.lot_origin,
-                                acquired_date=lot.acquired_date,
-                                holding_period_start_date=lot.holding_period_start_date,
-                                qty=take,
-                                unit_cost_native=lot.unit_cost_native,
-                                unit_cost_base=lot.unit_cost_base,
-                                fmv_2018_01_31_base=lot.fmv_2018_01_31_base,
-                                sec_112a_eligible=lot.sec_112a_eligible,
-                                sec_112a_provenance=lot.sec_112a_provenance,
-                                opening_txn_id=lot.opening_txn_id,
-                            )
-                            pending_transfers.setdefault(
-                                (txn.correlation_id, entry.instrument_id), []
-                            ).append(transferred)
+                        transferred = _TransferredLotSlice(
+                            lot_origin=lot.lot_origin,
+                            acquired_date=lot.acquired_date,
+                            holding_period_start_date=lot.holding_period_start_date,
+                            qty=take,
+                            unit_cost_native=lot.unit_cost_native,
+                            unit_cost_base=lot.unit_cost_base,
+                            fmv_2018_01_31_base=lot.fmv_2018_01_31_base,
+                            sec_112a_eligible=lot.sec_112a_eligible,
+                            sec_112a_provenance=lot.sec_112a_provenance,
+                            opening_txn_id=lot.opening_txn_id,
+                        )
+                        pending_transfers.setdefault(
+                            (txn.correlation_id, entry.instrument_id), []
+                        ).append(transferred)
                         rem = (rem - take).quantize(_QTY_QUANT)
                         if rem == _ZERO:
                             break
@@ -473,11 +474,6 @@ class TaxLotReplayService:
                             ).append(lot)
                             rem_in = (rem_in - take).quantize(_QTY_QUANT)
                     else:
-                        if entry.instrument_id in uncorrelated_transfer_out_instruments:
-                            raise InvalidFinancialValueError(
-                                f"Ambiguous uncorrelated internal transfer for "
-                                f"instrument={entry.instrument_id}: matching correlation_id required."
-                            )
                         # External transfer-in with no prior uncorrelated TRANSFER_OUT in portfolio.
                         ev = evidence_by_txn.get(txn.id)
                         unit_cost_native = (Decimal(entry.amount) / qty_in).quantize(_COST_QUANT)
