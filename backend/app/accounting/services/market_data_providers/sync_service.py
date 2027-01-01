@@ -333,9 +333,15 @@ class MarketDataSyncService:
         # Start heartbeat immediately after RUNNING row is committed so preflight, fetch, and ingestion
         # are all covered by the lease.
         hb_stop = asyncio.Event()
+        hb_lost = asyncio.Event()
         hb_error: list[BaseException] = []
         hb_task = asyncio.create_task(
-            self._heartbeat_loop(run_id=run_id, stop_event=hb_stop, hb_error=hb_error)
+            self._heartbeat_loop(
+                run_id=run_id,
+                stop_event=hb_stop,
+                hb_lost=hb_lost,
+                hb_error=hb_error,
+            )
         )
 
         fetched_prices: list[NormalizedPriceQuote] = []
@@ -372,10 +378,11 @@ class MarketDataSyncService:
             if hb_error:
                 raise ConflictError(f"Heartbeat lease lost during preflight: {hb_error[0]}")
 
-            # 2. Outbound provider fetch (strictly outside any DB transaction/lock).
-            try:
+            # 2. Outbound provider fetch (strictly outside any DB transaction/lock),
+            #    interrupted immediately if heartbeat lease is lost.
+            async def _do_fetch() -> tuple[list[NormalizedPriceQuote], list[NormalizedFxQuote]]:
                 if run_type == "PRICES":
-                    fetched_prices = await self._resilience.execute_with_retry(
+                    prices = await self._resilience.execute_with_retry(
                         provider_id=provider_id,
                         operation=lambda: adapter.fetch_prices(
                             provider_id=provider_id,
@@ -385,17 +392,44 @@ class MarketDataSyncService:
                             api_key=api_key,
                         ),
                     )
-                else:
-                    fetched_fx = await self._resilience.execute_with_retry(
+                    return prices, []
+                fx_list = await self._resilience.execute_with_retry(
+                    provider_id=provider_id,
+                    operation=lambda: adapter.fetch_fx_rates(
                         provider_id=provider_id,
-                        operation=lambda: adapter.fetch_fx_rates(
-                            provider_id=provider_id,
-                            pairs=unique_pairs,
-                            from_date=from_date,
-                            to_date=to_date,
-                            api_key=api_key,
-                        ),
+                        pairs=unique_pairs,
+                        from_date=from_date,
+                        to_date=to_date,
+                        api_key=api_key,
+                    ),
+                )
+                return [], fx_list
+
+            fetch_task = asyncio.create_task(_do_fetch())
+            hb_lost_task = asyncio.create_task(hb_lost.wait())
+            try:
+                done, _pending = await asyncio.wait(
+                    {fetch_task, hb_lost_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if hb_lost_task in done and not fetch_task.done():
+                    fetch_task.cancel()
+                    try:
+                        await fetch_task
+                    except asyncio.CancelledError:
+                        pass
+                    err_msg = str(hb_error[0]) if hb_error else "heartbeat lost"
+                    await self._mark_run_failed(
+                        run_id=run_id,
+                        failure_category="HEARTBEAT_LEASE_LOST",
+                        error_summary=f"Heartbeat lease lost during provider fetch: {err_msg}",
                     )
+                    raise ConflictError(
+                        f"Heartbeat lease lost during provider fetch: {err_msg}"
+                    )
+                fetched_prices, fetched_fx = await fetch_task
+            except ConflictError:
+                raise
             except ProviderError as exc:
                 await self._mark_run_failed(
                     run_id=run_id,
@@ -410,9 +444,18 @@ class MarketDataSyncService:
                     error_summary=f"{type(exc).__name__}: {exc}",
                 )
                 raise
+            finally:
+                if not hb_lost_task.done():
+                    hb_lost_task.cancel()
+                    try:
+                        await hb_lost_task
+                    except asyncio.CancelledError:
+                        pass
 
-            if hb_error:
-                raise ConflictError(f"Heartbeat lease lost during provider fetch: {hb_error[0]}")
+            if hb_error or hb_lost.is_set():
+                raise ConflictError(
+                    f"Heartbeat lease lost during provider fetch: {hb_error[0] if hb_error else 'lease lost'}"
+                )
 
             # 2b. Validate response scope (instruments/pairs, UTC timestamp-date agreement,
             #     date range) & duplicate quote identities before touching the database.
@@ -611,6 +654,7 @@ class MarketDataSyncService:
         *,
         run_id: UUID,
         stop_event: asyncio.Event,
+        hb_lost: asyncio.Event,
         hb_error: list[BaseException],
     ) -> None:
         while not stop_event.is_set():
@@ -636,9 +680,11 @@ class MarketDataSyncService:
                             hb_error.append(
                                 ConflictError(f"Sync run {run_id} lost RUNNING state during heartbeat.")
                             )
+                            hb_lost.set()
                             break
             except Exception as exc:
                 hb_error.append(exc)
+                hb_lost.set()
                 break
 
     async def _mark_run_failed(

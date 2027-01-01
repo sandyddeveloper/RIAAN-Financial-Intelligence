@@ -1121,8 +1121,9 @@ async def test_a23_rev2_timestamp_date_mismatch_preflight_heartbeat_and_quote_co
     # 4. Heartbeat DB failure is observable and fails closed
     monkeypatch.setattr(InstrumentSymbolResolver, "resolve_external_symbols", orig_resolve)
 
-    async def _failing_hb(self, *, run_id, stop_event, hb_error):
+    async def _failing_hb(self, *, run_id, stop_event, hb_lost, hb_error):
         hb_error.append(RuntimeError("simulated heartbeat DB failure"))
+        hb_lost.set()
 
     monkeypatch.setattr(MarketDataSyncService, "_heartbeat_loop", _failing_hb)
     with pytest.raises(ConflictError, match="Heartbeat lease lost"):
@@ -1133,3 +1134,135 @@ async def test_a23_rev2_timestamp_date_mismatch_preflight_heartbeat_and_quote_co
             from_date=date(2025, 4, 2),
             to_date=date(2025, 4, 2),
         )
+
+
+async def test_a23_rev3_mid_fetch_heartbeat_failure_interrupts_and_prevents_ingestion_pg(
+    db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rev 3: Heartbeat failure during delayed fetch cancels fetch immediately & prevents stale recovery/ingestion."""
+    uid, prov_id, prov_code, inst1_id, _ = await _seed_a23_context(db_engine)
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+    keyring = KeyringSecretCipher({1: Fernet.generate_key().decode("utf-8")}, primary_version=1)
+    svc = MarketDataSyncService(
+        factory,
+        keyring=keyring,
+        stale_run_seconds=0.12,
+        heartbeat_interval_seconds=0.04,
+    )
+
+    async with factory() as s:
+        s.add(
+            InstrumentIdentifier(
+                instrument_id=inst1_id,
+                id_type="nse_symbol",
+                id_value=f"TCSR3_{inst1_id.hex[:6]}",
+                effective_from=date(2020, 1, 1),
+            )
+        )
+        await s.commit()
+
+    ts = datetime(2025, 6, 1, 10, 0, tzinfo=timezone.utc)
+    fetched = datetime(2025, 6, 1, 10, 5, tzinfo=timezone.utc)
+    fetch_completed = False
+
+    class _SlowAbortableAdapter(_FakeAdapter):
+        async def fetch_prices(self, **kwargs):  # type: ignore[override]
+            nonlocal fetch_completed
+            await asyncio.sleep(0.40)  # would exceed stale_run_seconds if not cancelled
+            fetch_completed = True
+            return await super().fetch_prices(**kwargs)
+
+    slow_adapter = _SlowAbortableAdapter(
+        provider_code=prov_code,
+        prices=[
+            NormalizedPriceQuote(
+                instrument_id=inst1_id,
+                provider_id=prov_id,
+                price_date=date(2025, 6, 1),
+                price_timestamp=ts,
+                interval="1D",
+                price_type="EOD_CLOSE",
+                is_adjusted=False,
+                close_price=Decimal("999"),
+                currency="INR",
+                fetched_at=fetched,
+            )
+        ],
+    )
+    fast_fx = _FakeAdapter(
+        provider_code=prov_code,
+        fx=[
+            NormalizedFxQuote(
+                base_currency="USD",
+                quote_currency="INR",
+                rate=Decimal("85.00"),
+                rate_date=date(2025, 6, 1),
+                rate_timestamp=ts,
+                rate_type="REFERENCE_EOD",
+                provider_id=prov_id,
+                fetched_at=fetched,
+            )
+        ],
+    )
+
+    orig_hb = MarketDataSyncService._heartbeat_loop
+    hb_calls = 0
+
+    async def _fail_on_first_run_hb(self, *, run_id, stop_event, hb_lost, hb_error):
+        nonlocal hb_calls
+        hb_calls += 1
+        if hb_calls == 1:
+            await asyncio.sleep(0.04)
+            hb_error.append(RuntimeError("mid-fetch DB outage"))
+            hb_lost.set()
+            return
+        await orig_hb(
+            self, run_id=run_id, stop_event=stop_event, hb_lost=hb_lost, hb_error=hb_error
+        )
+
+    monkeypatch.setattr(MarketDataSyncService, "_heartbeat_loop", _fail_on_first_run_hb)
+
+    async def _run_aborted_price_sync():
+        with pytest.raises(ConflictError, match="Heartbeat lease lost"):
+            await svc.sync_prices(
+                user_id=uid,
+                adapter=slow_adapter,
+                instrument_ids=[inst1_id],
+                preferred_id_types=("nse_symbol",),
+                from_date=date(2025, 6, 1),
+                to_date=date(2025, 6, 1),
+                idempotency_key="a23-r3-aborted",
+            )
+
+    async def _run_concurrent_fx_sync():
+        await asyncio.sleep(0.15)  # past stale_run_seconds
+        return await svc.sync_fx_rates(
+            user_id=uid,
+            adapter=fast_fx,
+            fx_pairs=[("USD", "INR")],
+            from_date=date(2025, 6, 1),
+            to_date=date(2025, 6, 1),
+            idempotency_key="a23-r3-fx",
+        )
+
+    _, fx_res = await asyncio.gather(_run_aborted_price_sync(), _run_concurrent_fx_sync())
+    assert fetch_completed is False
+    assert fx_res.status == "COMPLETED"
+
+    async with factory() as s:
+        aborted_run = (
+            await s.execute(
+                select(MarketDataSyncRun).where(
+                    MarketDataSyncRun.provider_id == prov_id,
+                    MarketDataSyncRun.idempotency_key == "a23-r3-aborted",
+                )
+            )
+        ).scalar_one()
+        assert aborted_run.status == "FAILED"
+        assert aborted_run.failure_category == "HEARTBEAT_LEASE_LOST"
+
+        # Zero quotes ingested from the aborted fetch
+        assert (
+            await s.execute(select(PriceHistory).where(PriceHistory.provider_id == prov_id))
+        ).scalars().all() == []
