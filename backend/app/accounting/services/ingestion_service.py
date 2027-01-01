@@ -18,6 +18,7 @@ from app.accounting.schemas.ingestion import (
     BrokerConnectionOutput,
     DataProviderOutput,
     ExternalImportStageOutput,
+    ImportRecordOutput,
 )
 from app.accounting.services.import_dedup import classify_batch_duplicates
 from app.accounting.services.import_guards import sanitize_filename, validate_import_payload
@@ -435,6 +436,76 @@ class ImportFoundationService:
         if row is None:
             raise NotFoundError("ExternalImport not found.")
         return _to_stage_output(row)
+
+    async def list_imports(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ExternalImportStageOutput]:
+        portfolio = await self._port_repo.get_by_id(
+            user_id=user_id, portfolio_id=portfolio_id
+        )
+        if portfolio is None:
+            raise NotFoundError("Portfolio not found.")
+        rows = await self._repo.list_imports(
+            user_id=user_id,
+            portfolio_id=portfolio.id,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+        return [_to_stage_output(r) for r in rows]
+
+    async def list_import_records(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        import_id: UUID,
+        status: str | None = None,
+        record_kind: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[ImportRecordOutput]:
+        portfolio = await self._port_repo.get_by_id(
+            user_id=user_id, portfolio_id=portfolio_id
+        )
+        if portfolio is None:
+            raise NotFoundError("Portfolio not found.")
+        imp = await self._repo.get_import_by_id(
+            user_id=user_id, portfolio_id=portfolio.id, import_id=import_id
+        )
+        if imp is None:
+            raise NotFoundError("ExternalImport not found.")
+        rows = await self._repo.list_import_records(
+            user_id=user_id,
+            portfolio_id=portfolio.id,
+            import_id=imp.id,
+            status=status,
+            record_kind=record_kind,
+            limit=limit,
+            offset=offset,
+        )
+        return [
+            ImportRecordOutput(
+                id=r.id,
+                import_id=r.import_id,
+                portfolio_id=r.portfolio_id,
+                row_number=r.row_number,
+                record_kind=r.record_kind,
+                status=r.status,
+                candidate_dedup_hash=r.candidate_dedup_hash,
+                posted_txn_id=r.posted_txn_id,
+                normalized_json=r.normalized_json,
+                validation_errors_json=r.validation_errors_json,
+                created_at=r.created_at,
+            )
+            for r in rows
+        ]
 
     async def cleanup_orphan_vault_files(self, *, user_id: UUID) -> int:
         await self._repo.acquire_vault_exclusive_lock(user_id=user_id)

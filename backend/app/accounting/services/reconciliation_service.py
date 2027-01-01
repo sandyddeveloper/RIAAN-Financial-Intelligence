@@ -864,3 +864,30 @@ class ReconciliationService:
         )
         await self._db.flush()
         return _to_output(rec)
+
+    async def list_records(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        status: str | None = None,
+        reconciliation_scope: str | None = None,
+        run_id: UUID | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[ReconciliationOutput]:
+        portfolio = await self._port_repo.get_by_id(
+            user_id=user_id, portfolio_id=portfolio_id
+        )
+        if portfolio is None:
+            raise NotFoundError("Portfolio not found.")
+        rows = await self._repo.list_reconciliation_records(
+            user_id=user_id,
+            portfolio_id=portfolio.id,
+            status=status,
+            reconciliation_scope=reconciliation_scope,
+            run_id=run_id,
+            limit=limit,
+            offset=offset,
+        )
+        return [_to_output(r) for r in rows]

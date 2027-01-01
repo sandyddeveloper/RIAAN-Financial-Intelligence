@@ -206,6 +206,84 @@ class IngestionRepository:
         await self._db.flush()
         return record
 
+    async def list_imports(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ExternalImport]:
+        stmt = select(ExternalImport).where(
+            ExternalImport.user_id == user_id,
+            ExternalImport.portfolio_id == portfolio_id,
+        )
+        if status is not None:
+            stmt = stmt.where(ExternalImport.status == status)
+        stmt = (
+            stmt.order_by(ExternalImport.created_at.desc(), ExternalImport.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list((await self._db.execute(stmt)).scalars().all())
+
+    async def list_import_records(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        import_id: UUID,
+        status: str | None = None,
+        record_kind: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[ImportRecord]:
+        stmt = select(ImportRecord).where(
+            ImportRecord.user_id == user_id,
+            ImportRecord.portfolio_id == portfolio_id,
+            ImportRecord.import_id == import_id,
+        )
+        if status is not None:
+            stmt = stmt.where(ImportRecord.status == status)
+        if record_kind is not None:
+            stmt = stmt.where(ImportRecord.record_kind == record_kind)
+        stmt = stmt.order_by(ImportRecord.row_number.asc()).limit(limit).offset(offset)
+        return list((await self._db.execute(stmt)).scalars().all())
+
+    async def list_reconciliation_records(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        status: str | None = None,
+        reconciliation_scope: str | None = None,
+        run_id: UUID | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[ReconciliationRecord]:
+        stmt = select(ReconciliationRecord).where(
+            ReconciliationRecord.user_id == user_id,
+            ReconciliationRecord.portfolio_id == portfolio_id,
+        )
+        if status is not None:
+            stmt = stmt.where(ReconciliationRecord.status == status)
+        if reconciliation_scope is not None:
+            stmt = stmt.where(
+                ReconciliationRecord.reconciliation_scope == reconciliation_scope
+            )
+        if run_id is not None:
+            stmt = stmt.where(ReconciliationRecord.run_id == run_id)
+        stmt = (
+            stmt.order_by(
+                ReconciliationRecord.as_of_date.desc(),
+                ReconciliationRecord.id.desc(),
+            )
+            .limit(limit)
+            .offset(offset)
+        )
+        return list((await self._db.execute(stmt)).scalars().all())
+
     async def add_import_records(self, rows: list[ImportRecord]) -> None:
         self._db.add_all(rows)
         await self._db.flush()
