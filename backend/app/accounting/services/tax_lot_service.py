@@ -331,7 +331,8 @@ class TaxLotReplayService:
                 categories = {c.id: c for c in cat_rows}
 
         queues: dict[tuple[UUID, str, UUID], list[TaxLot]] = {}
-        pending_transfers: dict[tuple[UUID | None, UUID], list[_TransferredLotSlice]] = {}
+        pending_transfers: dict[tuple[UUID, UUID], list[_TransferredLotSlice]] = {}
+        uncorrelated_transfer_out_instruments: set[UUID] = set()
         created_lots: list[TaxLot] = []
         created_disposals: list[TaxLotDisposal] = []
         sec_112a_provenance: list[dict[str, Any]] = []
@@ -357,7 +358,7 @@ class TaxLotReplayService:
                 and e.quantity > _ZERO
             ]
 
-            # 1. Non-taxable TRANSFER_OUT: dequeue source FIFO lots into pending_transfers.
+            # 1. Non-taxable TRANSFER_OUT: dequeue source FIFO lots into single correlated buffer.
             if txn.txn_type == "TRANSFER_OUT":
                 for entry in asset_entries:
                     if entry.direction != "CREDIT" or entry.instrument_id is None:
@@ -374,8 +375,8 @@ class TaxLotReplayService:
                             f"requested={qty_needed}, available={available}."
                         )
                     rem = qty_needed
-                    buf_key = (txn.correlation_id, entry.instrument_id)
-                    fallback_key = (None, entry.instrument_id)
+                    if txn.correlation_id is None:
+                        uncorrelated_transfer_out_instruments.add(entry.instrument_id)
                     for lot in pool:
                         if lot.is_closed or lot.remaining_qty <= _ZERO:
                             continue
@@ -383,88 +384,101 @@ class TaxLotReplayService:
                         lot.remaining_qty = (lot.remaining_qty - take).quantize(_QTY_QUANT)
                         if lot.remaining_qty == _ZERO:
                             lot.is_closed = True
-                        transferred = _TransferredLotSlice(
-                            lot_origin=lot.lot_origin,
-                            acquired_date=lot.acquired_date,
-                            holding_period_start_date=lot.holding_period_start_date,
-                            qty=take,
-                            unit_cost_native=lot.unit_cost_native,
-                            unit_cost_base=lot.unit_cost_base,
-                            fmv_2018_01_31_base=lot.fmv_2018_01_31_base,
-                            sec_112a_eligible=lot.sec_112a_eligible,
-                            sec_112a_provenance=lot.sec_112a_provenance,
-                            opening_txn_id=lot.opening_txn_id,
-                        )
-                        pending_transfers.setdefault(buf_key, []).append(transferred)
                         if txn.correlation_id is not None:
-                            pending_transfers.setdefault(fallback_key, []).append(transferred)
+                            transferred = _TransferredLotSlice(
+                                lot_origin=lot.lot_origin,
+                                acquired_date=lot.acquired_date,
+                                holding_period_start_date=lot.holding_period_start_date,
+                                qty=take,
+                                unit_cost_native=lot.unit_cost_native,
+                                unit_cost_base=lot.unit_cost_base,
+                                fmv_2018_01_31_base=lot.fmv_2018_01_31_base,
+                                sec_112a_eligible=lot.sec_112a_eligible,
+                                sec_112a_provenance=lot.sec_112a_provenance,
+                                opening_txn_id=lot.opening_txn_id,
+                            )
+                            pending_transfers.setdefault(
+                                (txn.correlation_id, entry.instrument_id), []
+                            ).append(transferred)
                         rem = (rem - take).quantize(_QTY_QUANT)
                         if rem == _ZERO:
                             break
                 continue
 
-            # 2. TRANSFER_IN: preserve carried basis/holding-period from matching TRANSFER_OUT.
+            # 2. TRANSFER_IN: require exact correlation_id match when paired; reject ambiguous pairs.
             if txn.txn_type == "TRANSFER_IN":
                 for entry in asset_entries:
                     if entry.direction != "DEBIT" or entry.instrument_id is None:
                         continue
                     qty_in = Decimal(entry.quantity).quantize(_QTY_QUANT)
-                    buf = pending_transfers.get((txn.correlation_id, entry.instrument_id))
-                    if not buf:
-                        buf = pending_transfers.get((None, entry.instrument_id), [])
 
-                    rem_in = qty_in
-                    while buf and rem_in > _ZERO:
-                        slc = buf.pop(0)
-                        take = min(slc.qty, rem_in)
-                        if slc.qty > take:
-                            buf.insert(
-                                0,
-                                _TransferredLotSlice(
-                                    lot_origin=slc.lot_origin,
-                                    acquired_date=slc.acquired_date,
-                                    holding_period_start_date=slc.holding_period_start_date,
-                                    qty=(slc.qty - take).quantize(_QTY_QUANT),
-                                    unit_cost_native=slc.unit_cost_native,
-                                    unit_cost_base=slc.unit_cost_base,
-                                    fmv_2018_01_31_base=slc.fmv_2018_01_31_base,
-                                    sec_112a_eligible=slc.sec_112a_eligible,
-                                    sec_112a_provenance=slc.sec_112a_provenance,
-                                    opening_txn_id=slc.opening_txn_id,
-                                ),
+                    if txn.correlation_id is not None:
+                        buf = pending_transfers.get((txn.correlation_id, entry.instrument_id))
+                        buf_available = sum((slc.qty for slc in buf), _ZERO) if buf else _ZERO
+                        if not buf or buf_available < qty_in:
+                            raise InvalidFinancialValueError(
+                                f"Unmatched or insufficient correlated transfer buffer for "
+                                f"correlation_id={txn.correlation_id} instrument={entry.instrument_id}: "
+                                f"requested={qty_in}, available={buf_available}."
                             )
-                        lot = TaxLot(
-                            id=uuid4(),
-                            user_id=user_id,
-                            portfolio_id=portfolio.id,
-                            account_id=acct.id,
-                            folio_key=folio_key,
-                            instrument_id=entry.instrument_id,
-                            opening_txn_id=txn.id,
-                            source_ca_app_id=None,
-                            rebuild_run_id=run_row.id,
-                            lot_origin="TRANSFER_IN",
-                            acquired_date=slc.acquired_date,
-                            holding_period_start_date=slc.holding_period_start_date,
-                            original_qty=take,
-                            remaining_qty=take,
-                            unit_cost_native=slc.unit_cost_native,
-                            unit_cost_base=slc.unit_cost_base,
-                            fmv_2018_01_31_base=slc.fmv_2018_01_31_base,
-                            sec_112a_eligible=slc.sec_112a_eligible,
-                            sec_112a_provenance=slc.sec_112a_provenance,
-                            tax_rule_version=tax_rule_version,
-                            jurisdiction="IN",
-                            is_closed=False,
-                            computed_at=now_utc,
-                        )
-                        self._db.add(lot)
-                        created_lots.append(lot)
-                        queues.setdefault((acct.id, folio_key, entry.instrument_id), []).append(lot)
-                        rem_in = (rem_in - take).quantize(_QTY_QUANT)
-
-                    if rem_in > _ZERO:
-                        # External transfer-in with no matching TRANSFER_OUT inside portfolio.
+                        rem_in = qty_in
+                        while buf and rem_in > _ZERO:
+                            slc = buf.pop(0)
+                            take = min(slc.qty, rem_in)
+                            if slc.qty > take:
+                                buf.insert(
+                                    0,
+                                    _TransferredLotSlice(
+                                        lot_origin=slc.lot_origin,
+                                        acquired_date=slc.acquired_date,
+                                        holding_period_start_date=slc.holding_period_start_date,
+                                        qty=(slc.qty - take).quantize(_QTY_QUANT),
+                                        unit_cost_native=slc.unit_cost_native,
+                                        unit_cost_base=slc.unit_cost_base,
+                                        fmv_2018_01_31_base=slc.fmv_2018_01_31_base,
+                                        sec_112a_eligible=slc.sec_112a_eligible,
+                                        sec_112a_provenance=slc.sec_112a_provenance,
+                                        opening_txn_id=slc.opening_txn_id,
+                                    ),
+                                )
+                            lot = TaxLot(
+                                id=uuid4(),
+                                user_id=user_id,
+                                portfolio_id=portfolio.id,
+                                account_id=acct.id,
+                                folio_key=folio_key,
+                                instrument_id=entry.instrument_id,
+                                opening_txn_id=txn.id,
+                                source_ca_app_id=None,
+                                rebuild_run_id=run_row.id,
+                                lot_origin="TRANSFER_IN",
+                                acquired_date=slc.acquired_date,
+                                holding_period_start_date=slc.holding_period_start_date,
+                                original_qty=take,
+                                remaining_qty=take,
+                                unit_cost_native=slc.unit_cost_native,
+                                unit_cost_base=slc.unit_cost_base,
+                                fmv_2018_01_31_base=slc.fmv_2018_01_31_base,
+                                sec_112a_eligible=slc.sec_112a_eligible,
+                                sec_112a_provenance=slc.sec_112a_provenance,
+                                tax_rule_version=tax_rule_version,
+                                jurisdiction="IN",
+                                is_closed=False,
+                                computed_at=now_utc,
+                            )
+                            self._db.add(lot)
+                            created_lots.append(lot)
+                            queues.setdefault(
+                                (acct.id, folio_key, entry.instrument_id), []
+                            ).append(lot)
+                            rem_in = (rem_in - take).quantize(_QTY_QUANT)
+                    else:
+                        if entry.instrument_id in uncorrelated_transfer_out_instruments:
+                            raise InvalidFinancialValueError(
+                                f"Ambiguous uncorrelated internal transfer for "
+                                f"instrument={entry.instrument_id}: matching correlation_id required."
+                            )
+                        # External transfer-in with no prior uncorrelated TRANSFER_OUT in portfolio.
                         ev = evidence_by_txn.get(txn.id)
                         unit_cost_native = (Decimal(entry.amount) / qty_in).quantize(_COST_QUANT)
                         unit_cost_base = (Decimal(entry.base_amount) / qty_in).quantize(
@@ -483,8 +497,8 @@ class TaxLotReplayService:
                             lot_origin="TRANSFER_IN",
                             acquired_date=txn.trade_date,
                             holding_period_start_date=txn.trade_date,
-                            original_qty=rem_in,
-                            remaining_qty=rem_in,
+                            original_qty=qty_in,
+                            remaining_qty=qty_in,
                             unit_cost_native=unit_cost_native,
                             unit_cost_base=unit_cost_base,
                             fmv_2018_01_31_base=ev.fmv_2018_01_31_base if ev else None,

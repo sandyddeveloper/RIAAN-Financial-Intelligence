@@ -8,7 +8,7 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
-from app.accounting.errors import InsufficientPositionError
+from app.accounting.errors import InsufficientPositionError, InvalidFinancialValueError
 from app.accounting.services.commands import (
     FeeInput,
     JournalLegInput,
@@ -830,3 +830,274 @@ async def test_a12_rev1_transfers_fees_ambiguous_mf_and_multi_entry_sell_pg(
         ).scalars().all()
         assert len(multi_disps) == 2
         assert sum(d.proceeds_base for d in multi_disps) == Decimal("900.000000")
+
+
+async def test_a12_rev2_transfer_buffer_edge_cases_pg(
+    db_engine: AsyncEngine,
+) -> None:
+    uid, pid, a1_id, a2_id, inst_id = await _seed_a12_context(db_engine)
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with factory() as s:
+        poster = PostingService(s)
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=a1_id,
+                txn_type=TxnType.DEPOSIT,
+                trade_date=date(2023, 1, 1),
+                settlement_date=date(2023, 1, 1),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2023, 1, 1, 9, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("50000"),
+                net_amount=Decimal("50000"),
+                is_external_cash_flow=True,
+                source_type=SourceType.MANUAL,
+                idempotency_key="r2-dep",
+                legs=(
+                    JournalLegInput("CASH", "DEBIT", Decimal("50000"), "INR"),
+                    JournalLegInput("EXTERNAL_CAPITAL", "CREDIT", Decimal("50000"), "INR"),
+                ),
+            )
+        )
+        # Lot 1: 4 @ 100 on 2023-01-10; Lot 2: 4 @ 200 on 2023-06-10
+        await poster.post_transaction(
+            _buy_cmd(
+                uid,
+                pid,
+                a1_id,
+                inst_id,
+                trade_date=date(2023, 1, 10),
+                qty=Decimal("4"),
+                unit_price=Decimal("100"),
+                idemp="r2-buy-1",
+            )
+        )
+        await poster.post_transaction(
+            _buy_cmd(
+                uid,
+                pid,
+                a1_id,
+                inst_id,
+                trade_date=date(2023, 6, 10),
+                qty=Decimal("4"),
+                unit_price=Decimal("200"),
+                idemp="r2-buy-2",
+            )
+        )
+
+        # Two separate transfer pairs (corr_1: 4 units from Lot 1; corr_2: 3 units from Lot 2)
+        corr_1, corr_2 = uuid4(), uuid4()
+        for idx, (corr, qty, px, d_out) in enumerate(
+            [
+                (corr_1, Decimal("4"), Decimal("100"), date(2024, 1, 10)),
+                (corr_2, Decimal("3"), Decimal("200"), date(2024, 2, 10)),
+            ],
+            start=1,
+        ):
+            amt = qty * px
+            await poster.post_transaction(
+                PostTransactionCommand(
+                    user_id=uid,
+                    portfolio_id=pid,
+                    account_id=a1_id,
+                    txn_type=TxnType.TRANSFER_OUT,
+                    trade_date=d_out,
+                    settlement_date=d_out,
+                    settlement_status=SettlementStatus.CONFIRMED,
+                    effective_at=datetime(
+                        d_out.year, d_out.month, d_out.day, 10, 0, tzinfo=timezone.utc
+                    ),
+                    currency="INR",
+                    gross_amount=amt,
+                    net_amount=amt,
+                    source_type=SourceType.MANUAL,
+                    idempotency_key=f"r2-tout-{idx}",
+                    correlation_id=corr,
+                    legs=(
+                        JournalLegInput("COST_BASIS_CLEARING", "DEBIT", amt, "INR"),
+                        JournalLegInput(
+                            "ASSET_POSITION",
+                            "CREDIT",
+                            amt,
+                            "INR",
+                            instrument_id=inst_id,
+                            quantity=qty,
+                            unit_price=px,
+                        ),
+                    ),
+                )
+            )
+
+        # Receive corr_2 in two partial TRANSFER_INs (2 + 1 = 3), then corr_1 (4)
+        for key, corr, qty, px, d_in in [
+            ("r2-tin-2a", corr_2, Decimal("2"), Decimal("200"), date(2024, 2, 11)),
+            ("r2-tin-2b", corr_2, Decimal("1"), Decimal("200"), date(2024, 2, 12)),
+            ("r2-tin-1", corr_1, Decimal("4"), Decimal("100"), date(2024, 2, 13)),
+        ]:
+            amt = qty * px
+            await poster.post_transaction(
+                PostTransactionCommand(
+                    user_id=uid,
+                    portfolio_id=pid,
+                    account_id=a2_id,
+                    txn_type=TxnType.TRANSFER_IN,
+                    trade_date=d_in,
+                    settlement_date=d_in,
+                    settlement_status=SettlementStatus.CONFIRMED,
+                    effective_at=datetime(
+                        d_in.year, d_in.month, d_in.day, 11, 0, tzinfo=timezone.utc
+                    ),
+                    currency="INR",
+                    gross_amount=amt,
+                    net_amount=amt,
+                    source_type=SourceType.MANUAL,
+                    idempotency_key=key,
+                    correlation_id=corr,
+                    legs=(
+                        JournalLegInput(
+                            "ASSET_POSITION",
+                            "DEBIT",
+                            amt,
+                            "INR",
+                            instrument_id=inst_id,
+                            quantity=qty,
+                            unit_price=px,
+                        ),
+                        JournalLegInput("COST_BASIS_CLEARING", "CREDIT", amt, "INR"),
+                    ),
+                )
+            )
+
+        res = await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+            user_id=uid, portfolio_id=pid
+        )
+        dest_lots = list(
+            (
+                await s.execute(
+                    select(TaxLot)
+                    .where(
+                        TaxLot.rebuild_run_id == res.rebuild_run_id,
+                        TaxLot.account_id == a2_id,
+                    )
+                    .order_by(TaxLot.acquired_date.asc(), TaxLot.original_qty.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(dest_lots) == 3
+        assert sum(lot.original_qty for lot in dest_lots) == Decimal("7.000000000000")
+        # corr_1 lot preserved 2023-01-10 @ 100; corr_2 partial lots preserved 2023-06-10 @ 200
+        assert dest_lots[0].acquired_date == date(2023, 1, 10)
+        assert dest_lots[0].unit_cost_base == Decimal("100.0000000000")
+        assert dest_lots[1].acquired_date == date(2023, 6, 10)
+        assert dest_lots[1].unit_cost_base == Decimal("200.0000000000")
+        assert dest_lots[2].acquired_date == date(2023, 6, 10)
+        assert dest_lots[2].original_qty == Decimal("1.000000000000")
+
+        # Mismatched correlation_id on TRANSFER_IN -> rejected
+        async with s.begin_nested():
+            await poster.post_transaction(
+                PostTransactionCommand(
+                    user_id=uid,
+                    portfolio_id=pid,
+                    account_id=a2_id,
+                    txn_type=TxnType.TRANSFER_IN,
+                    trade_date=date(2024, 3, 1),
+                    settlement_date=date(2024, 3, 1),
+                    settlement_status=SettlementStatus.CONFIRMED,
+                    effective_at=datetime(2024, 3, 1, 10, 0, tzinfo=timezone.utc),
+                    currency="INR",
+                    gross_amount=Decimal("200"),
+                    net_amount=Decimal("200"),
+                    source_type=SourceType.MANUAL,
+                    idempotency_key="r2-tin-mismatch",
+                    correlation_id=uuid4(),
+                    legs=(
+                        JournalLegInput(
+                            "ASSET_POSITION",
+                            "DEBIT",
+                            Decimal("200"),
+                            "INR",
+                            instrument_id=inst_id,
+                            quantity=Decimal("1"),
+                            unit_price=Decimal("200"),
+                        ),
+                        JournalLegInput("COST_BASIS_CLEARING", "CREDIT", Decimal("200"), "INR"),
+                    ),
+                )
+            )
+            with pytest.raises(InvalidFinancialValueError):
+                await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+                    user_id=uid, portfolio_id=pid
+                )
+
+        # Uncorrelated transfer pair (correlation_id=None on both OUT and IN) -> rejected
+        async with s.begin_nested():
+            await poster.post_transaction(
+                PostTransactionCommand(
+                    user_id=uid,
+                    portfolio_id=pid,
+                    account_id=a1_id,
+                    txn_type=TxnType.TRANSFER_OUT,
+                    trade_date=date(2024, 4, 1),
+                    settlement_date=date(2024, 4, 1),
+                    settlement_status=SettlementStatus.CONFIRMED,
+                    effective_at=datetime(2024, 4, 1, 10, 0, tzinfo=timezone.utc),
+                    currency="INR",
+                    gross_amount=Decimal("200"),
+                    net_amount=Decimal("200"),
+                    source_type=SourceType.MANUAL,
+                    idempotency_key="r2-tout-none",
+                    correlation_id=None,
+                    legs=(
+                        JournalLegInput("COST_BASIS_CLEARING", "DEBIT", Decimal("200"), "INR"),
+                        JournalLegInput(
+                            "ASSET_POSITION",
+                            "CREDIT",
+                            Decimal("200"),
+                            "INR",
+                            instrument_id=inst_id,
+                            quantity=Decimal("1"),
+                            unit_price=Decimal("200"),
+                        ),
+                    ),
+                )
+            )
+            await poster.post_transaction(
+                PostTransactionCommand(
+                    user_id=uid,
+                    portfolio_id=pid,
+                    account_id=a2_id,
+                    txn_type=TxnType.TRANSFER_IN,
+                    trade_date=date(2024, 4, 1),
+                    settlement_date=date(2024, 4, 1),
+                    settlement_status=SettlementStatus.CONFIRMED,
+                    effective_at=datetime(2024, 4, 1, 11, 0, tzinfo=timezone.utc),
+                    currency="INR",
+                    gross_amount=Decimal("200"),
+                    net_amount=Decimal("200"),
+                    source_type=SourceType.MANUAL,
+                    idempotency_key="r2-tin-none",
+                    correlation_id=None,
+                    legs=(
+                        JournalLegInput(
+                            "ASSET_POSITION",
+                            "DEBIT",
+                            Decimal("200"),
+                            "INR",
+                            instrument_id=inst_id,
+                            quantity=Decimal("1"),
+                            unit_price=Decimal("200"),
+                        ),
+                        JournalLegInput("COST_BASIS_CLEARING", "CREDIT", Decimal("200"), "INR"),
+                    ),
+                )
+            )
+            with pytest.raises(InvalidFinancialValueError):
+                await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+                    user_id=uid, portfolio_id=pid
+                )
