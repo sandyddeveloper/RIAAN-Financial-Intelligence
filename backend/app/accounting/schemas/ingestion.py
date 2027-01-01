@@ -161,3 +161,24 @@ class ReconciliationRunRecordOutput(BaseModel):
     methodology_difference: str | None = None
     fx_status: str | None = None
     folio_verification_status: str | None = None
+
+
+class ReconcileCasImportRequest(StrictRequestModel):
+    tolerance_policy_version: Literal["v1"] = "v1"
+    include_cost_basis: bool = False
+    folio_account_map: dict[str, UUID] = Field(default_factory=dict, max_length=500)
+
+
+class CasReconciliationRunOutput(BaseModel):
+    run_id: UUID
+    import_id: UUID
+    source_type: str
+    statement_date: date
+    tolerance_policy_version: str
+    mapping_fingerprint: str
+    created_count: int
+    reused_count: int
+    preserved_resolved_count: int
+    counts_by_scope: dict[str, int]
+    counts_by_status: dict[str, int]
+    records: list[ReconciliationRunRecordOutput]

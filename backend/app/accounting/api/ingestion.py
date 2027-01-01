@@ -11,11 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.accounting.errors import InvalidFinancialValueError
 from app.accounting.schemas.ingestion import (
     BrokerConnectionOutput,
+    CasReconciliationRunOutput,
     CommitImportRequest,
     DataProviderOutput,
     ExternalImportStageOutput,
     ImportRecordOutput,
     OrphanCleanupOutput,
+    ReconcileCasImportRequest,
     ReconciliationRunRecordOutput,
     ResolveReconciliationRequest,
     RunReconciliationRequest,
@@ -408,3 +410,40 @@ async def resolve_portfolio_reconciliation_record(
         adjustment_direction=body.adjustment_direction,
     )
     return ok(_to_recon_api_output(out))
+
+
+@router.post(
+    "/portfolios/{portfolio_id}/imports/{import_id}/reconcile",
+    response_model=ApiResponse[CasReconciliationRunOutput],
+)
+async def reconcile_cas_import(
+    portfolio_id: UUID,
+    import_id: UUID,
+    body: ReconcileCasImportRequest,
+    ctx: AuthenticatedContext = Depends(require_owner),
+    db: AsyncSession = Depends(get_db_session, scope="function"),
+) -> ApiResponse[CasReconciliationRunOutput]:
+    res = await ReconciliationService(db).reconcile_cas_import(
+        user_id=ctx.user.id,
+        portfolio_id=portfolio_id,
+        import_id=import_id,
+        tolerance_policy_version=body.tolerance_policy_version,
+        include_cost_basis=body.include_cost_basis,
+        folio_account_map=body.folio_account_map,
+    )
+    return ok(
+        CasReconciliationRunOutput(
+            run_id=res.run_id,
+            import_id=res.import_id,
+            source_type=res.source_type,
+            statement_date=res.statement_date,
+            tolerance_policy_version=res.tolerance_policy_version,
+            mapping_fingerprint=res.mapping_fingerprint,
+            created_count=res.created_count,
+            reused_count=res.reused_count,
+            preserved_resolved_count=res.preserved_resolved_count,
+            counts_by_scope=res.counts_by_scope,
+            counts_by_status=res.counts_by_status,
+            records=[_to_recon_api_output(r) for r in res.records],
+        )
+    )

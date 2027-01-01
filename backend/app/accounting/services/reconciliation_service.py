@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -14,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.accounting.decimal_ctx import quantize_fiat, quantize_qty
-from app.accounting.errors import InvalidFinancialValueError
+from app.accounting.errors import InvalidFinancialValueError, MissingPositionSnapshotError
 from app.accounting.repositories.containers import AccountRepository, PortfolioRepository
 from app.accounting.repositories.ingestion import IngestionRepository
 from app.accounting.services.commands import JournalLegInput, PostTransactionCommand
@@ -31,14 +32,18 @@ from app.accounting.types import (
 from app.core.audit import append_audit_event
 from app.core.exceptions import ConflictError, NotFoundError
 from app.db.models.accounting import (
+    Account,
     AssetCategory,
+    CorporateActionApplication,
     FinancialInstrument,
+    ImportRecord,
     Portfolio,
     PositionSnapshot,
     ReconciliationRecord,
     Transaction,
     TransactionEntry,
 )
+from app.db.models.audit import AuditEvent
 
 _TOLERANCE_QUANT = Decimal("0.000000000001")
 _ZERO_12 = Decimal("0.000000000000")
@@ -106,6 +111,22 @@ class ReconciliationOutput:
     methodology_difference: str | None = None
     fx_status: str | None = None
     folio_verification_status: str | None = None
+
+
+@dataclass(frozen=True)
+class CasReconciliationResult:
+    run_id: UUID
+    import_id: UUID
+    source_type: str
+    statement_date: date
+    tolerance_policy_version: str
+    mapping_fingerprint: str
+    created_count: int
+    reused_count: int
+    preserved_resolved_count: int
+    counts_by_scope: dict[str, int]
+    counts_by_status: dict[str, int]
+    records: list[ReconciliationOutput]
 
 
 def compute_reconciliation_run_key(
@@ -379,6 +400,40 @@ class ReconciliationService:
         total_native = sum((s.cost_basis_native for s in snaps), Decimal("0"))
         return (total_native * resolved.rate_used).quantize(_TOLERANCE_QUANT), None
 
+    def _as_of_posted_txn_filter(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        as_of_date: date,
+    ):
+        """Shared historical filter: non-reversals by trade_date, reversals by effective_at."""
+        end_of_as_of_utc = datetime(
+            as_of_date.year,
+            as_of_date.month,
+            as_of_date.day,
+            23,
+            59,
+            59,
+            999999,
+            tzinfo=timezone.utc,
+        )
+        return and_(
+            Transaction.user_id == user_id,
+            Transaction.portfolio_id == portfolio_id,
+            Transaction.status == "posted",
+            or_(
+                and_(
+                    Transaction.is_reversal.is_(False),
+                    Transaction.trade_date <= as_of_date,
+                ),
+                and_(
+                    Transaction.is_reversal.is_(True),
+                    Transaction.effective_at <= end_of_as_of_utc,
+                ),
+            ),
+        )
+
     async def _get_cash_balance_value(
         self,
         *,
@@ -391,18 +446,6 @@ class ReconciliationService:
     ) -> Decimal | None:
         if not currency:
             return None
-        end_of_as_of_utc = datetime(
-            as_of_date.year,
-            as_of_date.month,
-            as_of_date.day,
-            23,
-            59,
-            59,
-            999999,
-            tzinfo=timezone.utc,
-        )
-        # Apply non-reversal entries by trade_date <= as_of_date, and reversal entries
-        # by their effective_at timestamp so historical pre-reversal balances remain intact.
         stmt = (
             select(
                 func.coalesce(
@@ -417,18 +460,8 @@ class ReconciliationService:
             )
             .join(Transaction, TransactionEntry.transaction_id == Transaction.id)
             .where(
-                Transaction.user_id == user_id,
-                Transaction.portfolio_id == portfolio_id,
-                Transaction.status == "posted",
-                or_(
-                    and_(
-                        Transaction.is_reversal.is_(False),
-                        Transaction.trade_date <= as_of_date,
-                    ),
-                    and_(
-                        Transaction.is_reversal.is_(True),
-                        Transaction.effective_at <= end_of_as_of_utc,
-                    ),
+                self._as_of_posted_txn_filter(
+                    user_id=user_id, portfolio_id=portfolio_id, as_of_date=as_of_date
                 ),
                 TransactionEntry.entry_account_type == "CASH",
                 TransactionEntry.currency == currency.upper(),
@@ -911,3 +944,675 @@ class ReconciliationService:
             offset=offset,
         )
         return [_to_output(r) for r in rows]
+
+    async def _get_reconstructed_account_holdings(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        account_id: UUID,
+        as_of_date: date,
+    ) -> dict[UUID, Decimal]:
+        """Reconstruct per-instrument unit holdings from posted ASSET_POSITION entries.
+
+        Posted corporate actions (SPLIT, BONUS, MERGER, DEMERGER) write balanced
+        ASSET_POSITION TransactionEntry rows via PostingService, so summing these
+        entries captures ordinary trades, transfers, reversals, and corporate actions
+        exactly once.
+        """
+        stmt = (
+            select(
+                TransactionEntry.instrument_id,
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (TransactionEntry.direction == "DEBIT", TransactionEntry.quantity),
+                            else_=-TransactionEntry.quantity,
+                        )
+                    ),
+                    Decimal("0"),
+                ),
+            )
+            .join(Transaction, TransactionEntry.transaction_id == Transaction.id)
+            .where(
+                self._as_of_posted_txn_filter(
+                    user_id=user_id, portfolio_id=portfolio_id, as_of_date=as_of_date
+                ),
+                Transaction.account_id == account_id,
+                TransactionEntry.entry_account_type == "ASSET_POSITION",
+                TransactionEntry.instrument_id.is_not(None),
+            )
+            .group_by(TransactionEntry.instrument_id)
+        )
+        rows = (await self._db.execute(stmt)).all()
+        holdings: dict[UUID, Decimal] = {}
+        for inst_id, raw_qty in rows:
+            if inst_id is None:
+                continue
+            qty = Decimal(raw_qty).quantize(_TOLERANCE_QUANT)
+            if qty != Decimal("0"):
+                holdings[inst_id] = qty
+        return holdings
+
+    async def _get_verified_cas_cost_basis(
+        self,
+        *,
+        user_id: UUID,
+        portfolio: Portfolio,
+        account_id: UUID,
+        instrument_id: UUID,
+        statement_date: date,
+        reconstructed_qty: Decimal,
+        target_currency: str | None,
+    ) -> tuple[Decimal | None, str | None]:
+        """Verify PositionSnapshot freshness/completeness as of statement_date before reading cost basis."""
+        snaps = await self._get_latest_snapshots(
+            user_id=user_id,
+            portfolio_id=portfolio.id,
+            account_id=account_id,
+            instrument_id=instrument_id,
+            as_of_date=statement_date,
+        )
+        if not snaps:
+            if reconstructed_qty > Decimal("0"):
+                raise MissingPositionSnapshotError(
+                    "No PositionSnapshot exists on or before statement_date for cost-basis comparison."
+                )
+            return _ZERO_12, None
+
+        snap = snaps[0]
+        if snap.as_of_date < statement_date:
+            snap_end_utc = datetime(
+                snap.as_of_date.year,
+                snap.as_of_date.month,
+                snap.as_of_date.day,
+                23,
+                59,
+                59,
+                999999,
+                tzinfo=timezone.utc,
+            )
+            stmt_end_utc = datetime(
+                statement_date.year,
+                statement_date.month,
+                statement_date.day,
+                23,
+                59,
+                59,
+                999999,
+                tzinfo=timezone.utc,
+            )
+            txn_activity = (
+                await self._db.execute(
+                    select(Transaction.id)
+                    .join(TransactionEntry, TransactionEntry.transaction_id == Transaction.id)
+                    .where(
+                        Transaction.user_id == user_id,
+                        Transaction.portfolio_id == portfolio.id,
+                        Transaction.account_id == account_id,
+                        Transaction.status == "posted",
+                        TransactionEntry.instrument_id == instrument_id,
+                        or_(
+                            and_(
+                                Transaction.is_reversal.is_(False),
+                                Transaction.trade_date > snap.as_of_date,
+                                Transaction.trade_date <= statement_date,
+                            ),
+                            and_(
+                                Transaction.is_reversal.is_(True),
+                                Transaction.effective_at > snap_end_utc,
+                                Transaction.effective_at <= stmt_end_utc,
+                            ),
+                        ),
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if txn_activity is not None:
+                raise MissingPositionSnapshotError(
+                    "PositionSnapshot is stale relative to posted transactions between snapshot date and statement_date."
+                )
+
+            ca_activity = (
+                await self._db.execute(
+                    select(CorporateActionApplication.id)
+                    .where(
+                        CorporateActionApplication.user_id == user_id,
+                        CorporateActionApplication.portfolio_id == portfolio.id,
+                        CorporateActionApplication.account_id == account_id,
+                        or_(
+                            and_(
+                                CorporateActionApplication.applied_at.is_not(None),
+                                CorporateActionApplication.applied_at > snap_end_utc,
+                                CorporateActionApplication.applied_at <= stmt_end_utc,
+                            ),
+                            CorporateActionApplication.application_status.notin_(
+                                ["APPLIED", "REVERSED", "CANCELLED"]
+                            ),
+                        ),
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if ca_activity is not None:
+                raise MissingPositionSnapshotError(
+                    "PositionSnapshot is stale or incomplete due to corporate-action activity before statement_date."
+                )
+
+        return await self._get_as_of_cost_basis(
+            user_id=user_id,
+            portfolio=portfolio,
+            account_id=account_id,
+            instrument_id=instrument_id,
+            as_of_date=statement_date,
+            target_currency=target_currency,
+        )
+
+    @staticmethod
+    def _verify_account_folio_match(
+        *, acct: Account, folio_ref: str | None, ext_key: str | None
+    ) -> str:
+        """Compare CAS folio against Account.metadata_json without guessing."""
+        meta = acct.metadata_json or {}
+        internal_folio = meta.get("folio")
+        internal_sha = meta.get("folio_sha256")
+        if not folio_ref or (not internal_folio and not internal_sha):
+            return "UNVERIFIED"
+        candidate = folio_ref.strip().upper()
+        if internal_folio:
+            return (
+                "VERIFIED"
+                if str(internal_folio).strip().upper() == candidate
+                or (ext_key and str(internal_folio).strip().upper() == ext_key.strip().upper())
+                else "MISMATCH"
+            )
+        cand_hash = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+        return "VERIFIED" if cand_hash == str(internal_sha).strip().lower() else "MISMATCH"
+
+    async def reconcile_cas_import(
+        self,
+        *,
+        user_id: UUID,
+        portfolio_id: UUID,
+        import_id: UUID,
+        tolerance_policy_version: str = "v1",
+        include_cost_basis: bool = False,
+        folio_account_map: dict[str, UUID] | None = None,
+    ) -> CasReconciliationResult:
+        """Observational CAS-to-Ledger 3-way reconciliation from validated CAS holding snapshots."""
+        if tolerance_policy_version != "v1":
+            raise InvalidFinancialValueError(
+                f"Unsupported tolerance_policy_version {tolerance_policy_version!r}."
+            )
+
+        portfolio = await self._port_repo.get_by_id(
+            user_id=user_id, portfolio_id=portfolio_id
+        )
+        if portfolio is None:
+            raise NotFoundError("Portfolio not found.")
+
+        await self._port_repo.acquire_portfolio_lock(portfolio_id=portfolio.id)
+
+        imp = await self._repo.get_import_by_id(
+            user_id=user_id, portfolio_id=portfolio.id, import_id=import_id
+        )
+        if imp is None:
+            raise NotFoundError("ExternalImport not found.")
+        if imp.source_type not in _CAS_SOURCES:
+            raise InvalidFinancialValueError(
+                f"Import {imp.id} has source_type {imp.source_type!r}; expected a CAS PDF import."
+            )
+        if imp.status not in {"VALIDATED", "COMMITTED"}:
+            raise ConflictError(
+                f"Import {imp.id} in status {imp.status!r} must be VALIDATED or COMMITTED before reconciliation."
+            )
+
+        raw_map = folio_account_map or {}
+        norm_map: dict[str, UUID] = {}
+        mapped_accounts: dict[UUID, Account] = {}
+        for k, acct_uuid in raw_map.items():
+            clean_k = k.strip()
+            if not clean_k:
+                raise InvalidFinancialValueError(
+                    "folio_account_map keys cannot be blank or whitespace."
+                )
+            if clean_k in norm_map and norm_map[clean_k] != acct_uuid:
+                raise InvalidFinancialValueError(
+                    f"Conflicting folio_account_map entries for key {clean_k!r}."
+                )
+            acct_obj = await self._acct_repo.get_by_id(
+                user_id=user_id, portfolio_id=portfolio.id, account_id=acct_uuid
+            )
+            if acct_obj is None:
+                raise NotFoundError(f"Mapped account {acct_uuid} not found in portfolio.")
+            norm_map[clean_k] = acct_uuid
+            mapped_accounts[acct_uuid] = acct_obj
+
+        batch_acct: Account | None = None
+        if imp.account_id is not None:
+            batch_acct = await self._acct_repo.get_by_id(
+                user_id=user_id, portfolio_id=portfolio.id, account_id=imp.account_id
+            )
+            if batch_acct is None:
+                raise NotFoundError("Import account_id not found in portfolio.")
+
+        rec_rows = list(
+            (
+                await self._db.execute(
+                    select(ImportRecord)
+                    .where(
+                        ImportRecord.import_id == imp.id,
+                        ImportRecord.user_id == user_id,
+                        ImportRecord.portfolio_id == portfolio.id,
+                        ImportRecord.record_kind == "holding_snapshot",
+                    )
+                    .order_by(ImportRecord.row_number.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        eligible_snapshots: list[dict[str, object]] = []
+        distinct_dates: set[date] = set()
+        for rec in rec_rows:
+            norm = rec.normalized_json or {}
+            if rec.status != "VALID":
+                err_codes = {
+                    str(e.get("code", "")) for e in (rec.validation_errors_json or [])
+                }
+                if not (
+                    rec.status == "INVALID"
+                    and err_codes <= {"UNRESOLVED_INSTRUMENT", "AMBIGUOUS_INSTRUMENT"}
+                    and norm.get("statement_date")
+                    and norm.get("closing_units") is not None
+                ):
+                    continue
+            stmt_date_str = norm.get("statement_date")
+            if not stmt_date_str:
+                raise InvalidFinancialValueError(
+                    f"Holding snapshot row {rec.row_number} is missing statement_date."
+                )
+            stmt_d = date.fromisoformat(str(stmt_date_str))
+            distinct_dates.add(stmt_d)
+            eligible_snapshots.append({"record": rec, "norm": norm, "statement_date": stmt_d})
+
+        if len(distinct_dates) > 1:
+            raise InvalidFinancialValueError(
+                "CAS import contains multiple statement dates; mixed-date batches cannot be reconciled as a single run."
+            )
+        if not distinct_dates:
+            raise InvalidFinancialValueError(
+                "CAS import contains no eligible holding_snapshot rows with a valid statement_date."
+            )
+
+        statement_date = next(iter(distinct_dates))
+        if imp.statement_to is not None and imp.statement_to != statement_date:
+            raise InvalidFinancialValueError(
+                "CAS ExternalImport.statement_to disagrees with holding_snapshot statement_date."
+            )
+
+        mapping_fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "batch_account_id": str(imp.account_id) if imp.account_id else None,
+                    "folio_account_map": {k: str(v) for k, v in sorted(norm_map.items())},
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+
+        prior_audits = list(
+            (
+                await self._db.execute(
+                    select(AuditEvent).where(
+                        AuditEvent.event_type == "cas_reconciliation_completed",
+                        AuditEvent.resource_type == "external_import",
+                        AuditEvent.resource_id == str(imp.id),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for pa in prior_audits:
+            meta = pa.action_metadata or {}
+            if (
+                meta.get("statement_date") == statement_date.isoformat()
+                and meta.get("tolerance_policy_version") == tolerance_policy_version
+                and meta.get("mapping_fingerprint") != mapping_fingerprint
+            ):
+                raise ConflictError(
+                    "CAS import was previously reconciled for this statement_date with a different folio mapping."
+                )
+
+        # Pre-check collisions across folio_account_map and multi-folio single-account conflicts.
+        distinct_batch_folios: set[str] = set()
+        for entry in eligible_snapshots:
+            norm = entry["norm"]  # type: ignore[assignment]
+            ext_key = norm.get("external_position_key")
+            folio_ref = norm.get("folio_number") or norm.get("depository_account_ref")
+            if folio_ref:
+                distinct_batch_folios.add(str(folio_ref))
+            if (
+                imp.account_id is None
+                and ext_key in norm_map
+                and folio_ref
+                and folio_ref in norm_map
+                and norm_map[str(ext_key)] != norm_map[str(folio_ref)]
+            ):
+                raise InvalidFinancialValueError(
+                    "Conflicting folio_account_map targets for external_position_key and folio reference."
+                )
+
+        run_id = uuid4()
+        outputs: list[ReconciliationOutput] = []
+        created_count = 0
+        reused_count = 0
+        preserved_resolved_count = 0
+        verified_accounts: set[UUID] = set()
+        cas_instruments_by_verified_account: dict[UUID, set[UUID]] = {}
+        holdings_cache: dict[UUID, dict[UUID, Decimal]] = {}
+
+        async def _persist_or_reuse(
+            *,
+            account_id: UUID | None,
+            scope: str,
+            instrument_id: UUID | None,
+            ext_key: str | None,
+            unit_or_currency: str | None,
+            ledger_val: Decimal | None,
+            ext_val: Decimal | None,
+            folio_status: str | None,
+            methodology_diff: str | None = None,
+        ) -> None:
+            nonlocal created_count, reused_count, preserved_resolved_count
+            run_key = compute_reconciliation_run_key(
+                user_id=user_id,
+                portfolio_id=portfolio.id,
+                account_id=account_id,
+                source_side=imp.source_type,
+                import_id=imp.id,
+                statement_date=statement_date,
+                as_of_date=statement_date,
+                reconciliation_scope=scope,
+                instrument_id=instrument_id,
+                external_position_key=ext_key,
+                unit_or_currency=unit_or_currency,
+                tolerance_policy_version=tolerance_policy_version,
+            )
+            existing = await self._repo.get_reconciliation_by_run_key(
+                portfolio_id=portfolio.id, run_key_sha256=run_key
+            )
+            if existing is not None:
+                if existing.status in _RESOLVED_STATUSES:
+                    preserved_resolved_count += 1
+                else:
+                    reused_count += 1
+                outputs.append(_to_output(existing))
+                return
+
+            asset_group = await self._get_asset_group(instrument_id)
+            tol = select_tolerance(
+                source_side=imp.source_type,
+                reconciliation_scope=scope,
+                asset_group=asset_group,
+                unit_or_currency=unit_or_currency,
+                external_value=ext_val,
+                tolerance_policy_version=tolerance_policy_version,
+            )
+            diff, status = classify_reconciliation_status(
+                reconciliation_scope=scope,
+                ledger_value=ledger_val,
+                external_value=ext_val,
+                tolerance=tol,
+            )
+            rec_model = ReconciliationRecord(
+                user_id=user_id,
+                portfolio_id=portfolio.id,
+                account_id=account_id,
+                import_id=imp.id,
+                instrument_id=instrument_id,
+                run_id=run_id,
+                statement_date=statement_date,
+                as_of_date=statement_date,
+                reconciliation_scope=scope,
+                source_side=imp.source_type,
+                tolerance_policy_version=tolerance_policy_version,
+                external_position_key=ext_key,
+                run_key_sha256=run_key,
+                is_legacy_backfill=False,
+                ledger_value=ledger_val,
+                external_value=ext_val,
+                difference=diff,
+                tolerance_used=tol,
+                unit_or_currency=unit_or_currency,
+                status=status,
+                methodology_difference=methodology_diff,
+                folio_verification_status=folio_status,
+            )
+            saved = await self._repo.add_reconciliation_record(rec_model)
+            created_count += 1
+            outputs.append(
+                _to_output(
+                    saved,
+                    methodology_difference=methodology_diff,
+                    folio_verification_status=folio_status,
+                )
+            )
+
+        for entry in eligible_snapshots:
+            norm = entry["norm"]  # type: ignore[assignment]
+            ext_key = str(norm.get("external_position_key") or f"row:{norm.get('row_number')}")
+            folio_ref = norm.get("folio_number") or norm.get("depository_account_ref")
+            inst_id = UUID(str(norm["instrument_id"])) if norm.get("instrument_id") else None
+            closing_units = Decimal(str(norm["closing_units"])).quantize(_TOLERANCE_QUANT)
+            currency = str(norm.get("currency") or "INR").upper()
+
+            target_acct_id: UUID | None = None
+            folio_status = "UNVERIFIED"
+            is_folio_conflict = False
+
+            if imp.account_id is not None and batch_acct is not None:
+                if len(distinct_batch_folios) > 1:
+                    is_folio_conflict = True
+                    folio_status = "UNVERIFIED"
+                else:
+                    match_status = self._verify_account_folio_match(
+                        acct=batch_acct,
+                        folio_ref=str(folio_ref) if folio_ref else None,
+                        ext_key=ext_key,
+                    )
+                    if match_status == "MISMATCH":
+                        is_folio_conflict = True
+                        folio_status = "MISMATCH"
+                    elif match_status == "VERIFIED":
+                        target_acct_id = batch_acct.id
+                        folio_status = "VERIFIED"
+                        verified_accounts.add(batch_acct.id)
+                    else:
+                        target_acct_id = batch_acct.id
+                        folio_status = "UNVERIFIED"
+            else:
+                mapped_id = norm_map.get(ext_key) or (
+                    norm_map.get(str(folio_ref)) if folio_ref else None
+                )
+                if mapped_id is None:
+                    is_folio_conflict = True
+                    folio_status = "UNVERIFIED"
+                else:
+                    mapped_acct = mapped_accounts[mapped_id]
+                    match_status = self._verify_account_folio_match(
+                        acct=mapped_acct,
+                        folio_ref=str(folio_ref) if folio_ref else None,
+                        ext_key=ext_key,
+                    )
+                    if match_status == "MISMATCH":
+                        is_folio_conflict = True
+                        folio_status = "MISMATCH"
+                    else:
+                        target_acct_id = mapped_acct.id
+                        folio_status = "VERIFIED"
+                        verified_accounts.add(mapped_acct.id)
+
+            if is_folio_conflict or target_acct_id is None:
+                await _persist_or_reuse(
+                    account_id=target_acct_id,
+                    scope="FOLIO_MISMATCH",
+                    instrument_id=inst_id,
+                    ext_key=ext_key,
+                    unit_or_currency="UNITS",
+                    ledger_val=None,
+                    ext_val=closing_units,
+                    folio_status=folio_status,
+                )
+                continue
+
+            if inst_id is None:
+                if closing_units > Decimal("0"):
+                    await _persist_or_reuse(
+                        account_id=target_acct_id,
+                        scope="MISSING_IN_LEDGER",
+                        instrument_id=None,
+                        ext_key=ext_key,
+                        unit_or_currency="UNITS",
+                        ledger_val=_ZERO_12,
+                        ext_val=closing_units,
+                        folio_status=folio_status,
+                    )
+                continue
+
+            if folio_status == "VERIFIED":
+                cas_instruments_by_verified_account.setdefault(target_acct_id, set()).add(
+                    inst_id
+                )
+
+            if target_acct_id not in holdings_cache:
+                holdings_cache[target_acct_id] = await self._get_reconstructed_account_holdings(
+                    user_id=user_id,
+                    portfolio_id=portfolio.id,
+                    account_id=target_acct_id,
+                    as_of_date=statement_date,
+                )
+            ledger_qty = holdings_cache[target_acct_id].get(inst_id, _ZERO_12)
+
+            if ledger_qty == Decimal("0") and closing_units > Decimal("0"):
+                await _persist_or_reuse(
+                    account_id=target_acct_id,
+                    scope="MISSING_IN_LEDGER",
+                    instrument_id=inst_id,
+                    ext_key=ext_key,
+                    unit_or_currency="UNITS",
+                    ledger_val=_ZERO_12,
+                    ext_val=closing_units,
+                    folio_status=folio_status,
+                )
+            else:
+                await _persist_or_reuse(
+                    account_id=target_acct_id,
+                    scope="HOLDING_QTY",
+                    instrument_id=inst_id,
+                    ext_key=ext_key,
+                    unit_or_currency="UNITS",
+                    ledger_val=ledger_qty,
+                    ext_val=closing_units,
+                    folio_status=folio_status,
+                )
+
+            if include_cost_basis and norm.get("cost_basis") is not None:
+                ext_cost = Decimal(str(norm["cost_basis"])).quantize(_TOLERANCE_QUANT)
+                ledger_cost, _ = await self._get_verified_cas_cost_basis(
+                    user_id=user_id,
+                    portfolio=portfolio,
+                    account_id=target_acct_id,
+                    instrument_id=inst_id,
+                    statement_date=statement_date,
+                    reconstructed_qty=ledger_qty,
+                    target_currency=currency,
+                )
+                ledger_method = (
+                    "WAC"
+                    if portfolio.cost_basis_method == "weighted_average"
+                    else portfolio.cost_basis_method.upper()
+                )
+                await _persist_or_reuse(
+                    account_id=target_acct_id,
+                    scope="COST_BASIS",
+                    instrument_id=inst_id,
+                    ext_key=ext_key,
+                    unit_or_currency=currency,
+                    ledger_val=ledger_cost,
+                    ext_val=ext_cost,
+                    folio_status=folio_status,
+                    methodology_diff=f"CAS_FIFO_VS_{ledger_method}" if ledger_method != "FIFO" else None,
+                )
+
+        # Reverse check: MISSING_IN_EXTERNAL only for accounts with VERIFIED folio coverage.
+        for acct_id in sorted(verified_accounts, key=str):
+            if acct_id not in holdings_cache:
+                holdings_cache[acct_id] = await self._get_reconstructed_account_holdings(
+                    user_id=user_id,
+                    portfolio_id=portfolio.id,
+                    account_id=acct_id,
+                    as_of_date=statement_date,
+                )
+            covered_insts = cas_instruments_by_verified_account.get(acct_id, set())
+            for inst_id, ledger_qty in sorted(
+                holdings_cache[acct_id].items(), key=lambda kv: str(kv[0])
+            ):
+                if ledger_qty > Decimal("0") and inst_id not in covered_insts:
+                    await _persist_or_reuse(
+                        account_id=acct_id,
+                        scope="MISSING_IN_EXTERNAL",
+                        instrument_id=inst_id,
+                        ext_key=None,
+                        unit_or_currency="UNITS",
+                        ledger_val=ledger_qty,
+                        ext_val=_ZERO_12,
+                        folio_status="VERIFIED",
+                    )
+
+        counts_by_scope: dict[str, int] = {}
+        counts_by_status: dict[str, int] = {}
+        for out in outputs:
+            counts_by_scope[out.reconciliation_scope] = (
+                counts_by_scope.get(out.reconciliation_scope, 0) + 1
+            )
+            counts_by_status[out.status] = counts_by_status.get(out.status, 0) + 1
+
+        await append_audit_event(
+            self._db,
+            event_type="cas_reconciliation_completed",
+            actor_type="user",
+            actor_id=user_id,
+            resource_type="external_import",
+            resource_id=str(imp.id),
+            action_metadata={
+                "import_id": str(imp.id),
+                "source_type": imp.source_type,
+                "statement_date": statement_date.isoformat(),
+                "tolerance_policy_version": tolerance_policy_version,
+                "mapping_fingerprint": mapping_fingerprint,
+                "run_id": str(run_id),
+                "created_count": created_count,
+                "reused_count": reused_count,
+                "preserved_resolved_count": preserved_resolved_count,
+                "counts_by_scope": counts_by_scope,
+                "counts_by_status": counts_by_status,
+            },
+        )
+        await self._db.flush()
+        return CasReconciliationResult(
+            run_id=run_id,
+            import_id=imp.id,
+            source_type=imp.source_type,
+            statement_date=statement_date,
+            tolerance_policy_version=tolerance_policy_version,
+            mapping_fingerprint=mapping_fingerprint,
+            created_count=created_count,
+            reused_count=reused_count,
+            preserved_resolved_count=preserved_resolved_count,
+            counts_by_scope=counts_by_scope,
+            counts_by_status=counts_by_status,
+            records=outputs,
+        )
