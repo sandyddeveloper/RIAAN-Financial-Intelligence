@@ -402,19 +402,22 @@ async def test_a23_effective_date_identifier_resolution_and_ambiguity_pg(
     factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
 
     async with factory() as s:
+        old_sym = f"OLD_{inst1_id.hex[:6]}"
+        new_sym = f"NEW_{inst1_id.hex[:6]}"
+        dup_sym = f"DUP_{inst1_id.hex[:6]}"
         s.add_all(
             [
                 InstrumentIdentifier(
                     instrument_id=inst1_id,
                     id_type="nse_symbol",
-                    id_value="OLDTCS",
+                    id_value=old_sym,
                     effective_from=date(2020, 1, 1),
                     effective_to=date(2023, 12, 31),
                 ),
                 InstrumentIdentifier(
                     instrument_id=inst1_id,
                     id_type="nse_symbol",
-                    id_value="NEWTCS",
+                    id_value=new_sym,
                     effective_from=date(2024, 1, 1),
                     effective_to=None,
                 ),
@@ -428,14 +431,14 @@ async def test_a23_effective_date_identifier_resolution_and_ambiguity_pg(
             preferred_id_types=("nse_symbol",),
             as_of_date=date(2022, 6, 1),
         )
-        assert m_old == {inst1_id: "OLDTCS"}
+        assert m_old == {inst1_id: old_sym}
 
         m_new = await resolver.resolve_external_symbols(
             instrument_ids=[inst1_id],
             preferred_id_types=("nse_symbol",),
             as_of_date=date(2025, 1, 1),
         )
-        assert m_new == {inst1_id: "NEWTCS"}
+        assert m_new == {inst1_id: new_sym}
 
         # Missing identifier on inst2 fails closed
         with pytest.raises(ProviderSymbolNotFoundError):
@@ -450,7 +453,7 @@ async def test_a23_effective_date_identifier_resolution_and_ambiguity_pg(
             InstrumentIdentifier(
                 instrument_id=inst1_id,
                 id_type="nse_symbol",
-                id_value="DUPTCS",
+                id_value=dup_sym,
                 effective_from=date(2024, 6, 1),
                 effective_to=None,
             )
@@ -504,13 +507,13 @@ async def test_a23_sync_orchestration_idempotency_recovery_and_failure_audit_pg(
                 InstrumentIdentifier(
                     instrument_id=inst1_id,
                     id_type="nse_symbol",
-                    id_value="TCS",
+                    id_value=f"TCS_{inst1_id.hex[:6]}",
                     effective_from=date(2020, 1, 1),
                 ),
                 InstrumentIdentifier(
                     instrument_id=inst2_id,
                     id_type="nse_symbol",
-                    id_value="INFY",
+                    id_value=f"INFY_{inst2_id.hex[:6]}",
                     effective_from=date(2020, 1, 1),
                 ),
                 # Stale RUNNING run (heartbeat 10m ago) must be recovered to FAILED
@@ -694,7 +697,7 @@ async def test_a23_rev1_scope_validation_id_types_hash_heartbeat_and_duplicates_
                 InstrumentIdentifier(
                     instrument_id=inst1_id,
                     id_type="nse_symbol",
-                    id_value="TCS_R1",
+                    id_value=f"TCSR1_{inst1_id.hex[:6]}",
                     effective_from=date(2020, 1, 1),
                 ),
                 InstrumentIdentifier(
@@ -929,4 +932,204 @@ async def test_a23_rev1_scope_validation_id_types_hash_heartbeat_and_duplicates_
             from_date=date(2025, 4, 1),
             to_date=date(2025, 4, 2),
             idempotency_key="a23-r1-multi",
+        )
+
+
+async def test_a23_rev2_timestamp_date_mismatch_preflight_heartbeat_and_quote_counts_pg(
+    db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uid, prov_id, prov_code, inst1_id, inst2_id = await _seed_a23_context(db_engine)
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+    keyring = KeyringSecretCipher({1: Fernet.generate_key().decode("utf-8")}, primary_version=1)
+    svc = MarketDataSyncService(
+        factory,
+        keyring=keyring,
+        stale_run_seconds=0.12,
+        heartbeat_interval_seconds=0.04,
+    )
+
+    async with factory() as s:
+        s.add_all(
+            [
+                InstrumentIdentifier(
+                    instrument_id=inst1_id,
+                    id_type="nse_symbol",
+                    id_value=f"TCSR2_{inst1_id.hex[:6]}",
+                    effective_from=date(2020, 1, 1),
+                ),
+                InstrumentIdentifier(
+                    instrument_id=inst2_id,
+                    id_type="nse_symbol",
+                    id_value=f"INFYR2_{inst2_id.hex[:6]}",
+                    effective_from=date(2020, 1, 1),
+                ),
+            ]
+        )
+        await s.commit()
+
+    ts_apr = datetime(2025, 4, 1, 10, 0, tzinfo=timezone.utc)
+    ts_may = datetime(2025, 5, 15, 10, 0, tzinfo=timezone.utc)
+    fetched = datetime(2025, 4, 1, 10, 5, tzinfo=timezone.utc)
+
+    # 1. Price timestamp date != declared price_date rejected & never persisted
+    bad_ts_price = _FakeAdapter(
+        provider_code=prov_code,
+        prices=[
+            NormalizedPriceQuote(
+                instrument_id=inst1_id,
+                provider_id=prov_id,
+                price_date=date(2025, 4, 1),
+                price_timestamp=ts_may,  # 2025-05-15 != 2025-04-01
+                interval="1D",
+                price_type="EOD_CLOSE",
+                is_adjusted=False,
+                close_price=Decimal("500"),
+                currency="INR",
+                fetched_at=fetched,
+            )
+        ],
+    )
+    with pytest.raises(ProviderDataValidationError):
+        await svc.sync_prices(
+            user_id=uid,
+            adapter=bad_ts_price,
+            instrument_ids=[inst1_id],
+            preferred_id_types=("nse_symbol",),
+            from_date=date(2025, 4, 1),
+            to_date=date(2025, 4, 1),
+        )
+
+    # 2. FX rate_timestamp date != declared rate_date rejected & never persisted
+    bad_ts_fx = _FakeAdapter(
+        provider_code=prov_code,
+        fx=[
+            NormalizedFxQuote(
+                base_currency="USD",
+                quote_currency="INR",
+                rate=Decimal("84.00"),
+                rate_date=date(2025, 4, 1),
+                rate_timestamp=ts_may,  # 2025-05-15 != 2025-04-01
+                rate_type="REFERENCE_EOD",
+                provider_id=prov_id,
+                fetched_at=fetched,
+            )
+        ],
+    )
+    with pytest.raises(ProviderDataValidationError):
+        await svc.sync_fx_rates(
+            user_id=uid,
+            adapter=bad_ts_fx,
+            fx_pairs=[("USD", "INR")],
+            from_date=date(2025, 4, 1),
+            to_date=date(2025, 4, 1),
+        )
+
+    async with factory() as s:
+        assert (
+            await s.execute(select(PriceHistory).where(PriceHistory.provider_id == prov_id))
+        ).scalars().all() == []
+        assert (
+            await s.execute(
+                select(CurrencyExchangeRate).where(CurrencyExchangeRate.provider_id == prov_id)
+            )
+        ).scalars().all() == []
+
+    # 3. Delayed preflight (> stale_run_seconds) stays alive via heartbeat + consistent quote-level counts
+    #    (2 instruments requested across 2 dates; inst1 returns 2 quotes, inst2 returns 0 -> requested=2, ingested=2, skipped=0)
+    orig_resolve = InstrumentSymbolResolver.resolve_external_symbols
+
+    async def _slow_resolve(self, **kwargs):
+        await asyncio.sleep(0.22)
+        return await orig_resolve(self, **kwargs)
+
+    monkeypatch.setattr(InstrumentSymbolResolver, "resolve_external_symbols", _slow_resolve)
+
+    multi_inst_adapter = _FakeAdapter(
+        provider_code=prov_code,
+        prices=[
+            NormalizedPriceQuote(
+                instrument_id=inst1_id,
+                provider_id=prov_id,
+                price_date=date(2025, 4, 1),
+                price_timestamp=ts_apr,
+                interval="1D",
+                price_type="EOD_CLOSE",
+                is_adjusted=False,
+                close_price=Decimal("510"),
+                currency="INR",
+                fetched_at=fetched,
+            ),
+            NormalizedPriceQuote(
+                instrument_id=inst1_id,
+                provider_id=prov_id,
+                price_date=date(2025, 4, 2),
+                price_timestamp=ts_apr + timedelta(days=1),
+                interval="1D",
+                price_type="EOD_CLOSE",
+                is_adjusted=False,
+                close_price=Decimal("520"),
+                currency="INR",
+                fetched_at=fetched,
+            ),
+        ],
+    )
+    fast_fx = _FakeAdapter(
+        provider_code=prov_code,
+        fx=[
+            NormalizedFxQuote(
+                base_currency="USD",
+                quote_currency="INR",
+                rate=Decimal("84.50"),
+                rate_date=date(2025, 4, 1),
+                rate_timestamp=ts_apr,
+                rate_type="REFERENCE_EOD",
+                provider_id=prov_id,
+                fetched_at=fetched,
+            )
+        ],
+    )
+
+    async def _concurrent_fx():
+        await asyncio.sleep(0.14)  # runs after stale_run_seconds while slow_resolve is still in preflight
+        return await svc.sync_fx_rates(
+            user_id=uid,
+            adapter=fast_fx,
+            fx_pairs=[("USD", "INR")],
+            from_date=date(2025, 4, 1),
+            to_date=date(2025, 4, 1),
+        )
+
+    res_p, res_fx = await asyncio.gather(
+        svc.sync_prices(
+            user_id=uid,
+            adapter=multi_inst_adapter,
+            instrument_ids=[inst1_id, inst2_id],
+            preferred_id_types=("nse_symbol",),
+            from_date=date(2025, 4, 1),
+            to_date=date(2025, 4, 2),
+        ),
+        _concurrent_fx(),
+    )
+    assert res_p.status == "COMPLETED"
+    assert res_p.requested_count == 2
+    assert res_p.ingested_count == 2
+    assert res_p.skipped_count == 0
+    assert res_p.error_count == 0
+    assert res_fx.status == "COMPLETED"
+
+    # 4. Heartbeat DB failure is observable and fails closed
+    monkeypatch.setattr(InstrumentSymbolResolver, "resolve_external_symbols", orig_resolve)
+
+    async def _failing_hb(self, *, run_id, stop_event, hb_error):
+        hb_error.append(RuntimeError("simulated heartbeat DB failure"))
+
+    monkeypatch.setattr(MarketDataSyncService, "_heartbeat_loop", _failing_hb)
+    with pytest.raises(ConflictError, match="Heartbeat lease lost"):
+        await svc.sync_fx_rates(
+            user_id=uid,
+            adapter=fast_fx,
+            fx_pairs=[("USD", "INR")],
+            from_date=date(2025, 4, 2),
+            to_date=date(2025, 4, 2),
         )

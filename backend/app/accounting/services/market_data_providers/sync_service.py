@@ -330,18 +330,37 @@ class MarketDataSyncService:
                     error_summary=winner.error_summary,
                 )
 
-            # Resolve credentials & symbols after RUNNING row is durably committed.
+        # Start heartbeat immediately after RUNNING row is committed so preflight, fetch, and ingestion
+        # are all covered by the lease.
+        hb_stop = asyncio.Event()
+        hb_error: list[BaseException] = []
+        hb_task = asyncio.create_task(
+            self._heartbeat_loop(run_id=run_id, stop_event=hb_stop, hb_error=hb_error)
+        )
+
+        fetched_prices: list[NormalizedPriceQuote] = []
+        fetched_fx: list[NormalizedFxQuote] = []
+        try:
+            # Resolve credentials & symbols in a short preflight session (closed before network I/O).
             try:
-                cred = await ProviderCredentialResolver(
-                    db, self._keyring, session_factory=self._session_factory
-                ).resolve_for_provider(provider=prov, user_id=user_id)
-                api_key = cred.api_key
-                if run_type == "PRICES":
-                    symbol_map = await InstrumentSymbolResolver(db).resolve_external_symbols(
-                        instrument_ids=unique_insts,
-                        preferred_id_types=preferred_id_types,
-                        as_of_date=to_date,
-                    )
+                async with self._session_factory() as preflight_db:
+                    preflight_prov = (
+                        await preflight_db.execute(
+                            select(DataProvider).where(DataProvider.id == provider_id)
+                        )
+                    ).scalar_one()
+                    cred = await ProviderCredentialResolver(
+                        preflight_db, self._keyring, session_factory=self._session_factory
+                    ).resolve_for_provider(provider=preflight_prov, user_id=user_id)
+                    api_key = cred.api_key
+                    if run_type == "PRICES":
+                        symbol_map = await InstrumentSymbolResolver(
+                            preflight_db
+                        ).resolve_external_symbols(
+                            instrument_ids=unique_insts,
+                            preferred_id_types=preferred_id_types,
+                            as_of_date=to_date,
+                        )
             except Exception as exc:
                 await self._mark_run_failed(
                     run_id=run_id,
@@ -350,12 +369,10 @@ class MarketDataSyncService:
                 )
                 raise
 
-        # 2. Outbound provider fetch (strictly outside any DB transaction/lock), kept alive by heartbeat.
-        fetched_prices: list[NormalizedPriceQuote] = []
-        fetched_fx: list[NormalizedFxQuote] = []
-        hb_stop = asyncio.Event()
-        hb_task = asyncio.create_task(self._heartbeat_loop(run_id=run_id, stop_event=hb_stop))
-        try:
+            if hb_error:
+                raise ConflictError(f"Heartbeat lease lost during preflight: {hb_error[0]}")
+
+            # 2. Outbound provider fetch (strictly outside any DB transaction/lock).
             try:
                 if run_type == "PRICES":
                     fetched_prices = await self._resilience.execute_with_retry(
@@ -394,8 +411,11 @@ class MarketDataSyncService:
                 )
                 raise
 
-            # 2b. Validate response scope (instruments/pairs, date range) & duplicate quote identities
-            #     before touching the database so unexpected/duplicate records are never persisted.
+            if hb_error:
+                raise ConflictError(f"Heartbeat lease lost during provider fetch: {hb_error[0]}")
+
+            # 2b. Validate response scope (instruments/pairs, UTC timestamp-date agreement,
+            #     date range) & duplicate quote identities before touching the database.
             if run_type == "PRICES":
                 requested_inst_set = set(unique_insts)
                 seen_quote_keys: set[tuple[UUID, datetime, str, bool]] = set()
@@ -404,12 +424,18 @@ class MarketDataSyncService:
                         raise ProviderDataValidationError(
                             f"Provider returned unrequested instrument {q.instrument_id}."
                         )
+                    price_ts_utc = q.price_timestamp.astimezone(timezone.utc)
+                    if price_ts_utc.date() != q.price_date:
+                        raise ProviderDataValidationError(
+                            f"Price timestamp date {price_ts_utc.date()} does not match "
+                            f"declared price_date {q.price_date}."
+                        )
                     if not (from_date <= q.price_date <= to_date):
                         raise ProviderDataValidationError(
                             f"Provider returned out-of-range price_date {q.price_date} "
                             f"(expected {from_date}..{to_date})."
                         )
-                    q_key = (q.instrument_id, q.price_timestamp, q.interval, q.is_adjusted)
+                    q_key = (q.instrument_id, price_ts_utc, q.interval, q.is_adjusted)
                     if q_key in seen_quote_keys:
                         raise ProviderDataValidationError(
                             f"Provider returned duplicate quote identity {q_key}."
@@ -423,6 +449,12 @@ class MarketDataSyncService:
                     if pair not in requested_pair_set:
                         raise ProviderDataValidationError(
                             f"Provider returned unrequested FX pair {pair[0]}/{pair[1]}."
+                        )
+                    rate_ts_utc = fx.rate_timestamp.astimezone(timezone.utc)
+                    if rate_ts_utc.date() != fx.rate_date:
+                        raise ProviderDataValidationError(
+                            f"FX rate_timestamp date {rate_ts_utc.date()} does not match "
+                            f"declared rate_date {fx.rate_date}."
                         )
                     if not (from_date <= fx.rate_date <= to_date):
                         raise ProviderDataValidationError(
@@ -448,7 +480,6 @@ class MarketDataSyncService:
                 async with db.begin():
                     md_svc = MarketDataService(db)
                     if run_type == "PRICES":
-                        seen_insts: set[UUID] = set()
                         for q in fetched_prices:
                             try:
                                 async with db.begin_nested():
@@ -470,7 +501,6 @@ class MarketDataSyncService:
                                             fetched_at=q.fetched_at,
                                         )
                                     )
-                                seen_insts.add(q.instrument_id)
                                 if op_status == "skipped":
                                     skipped_count += 1
                                 else:
@@ -480,10 +510,7 @@ class MarketDataSyncService:
                                     raise
                                 error_count += 1
                                 last_error = f"{type(exc).__name__}: {exc}"
-                        missing_targets = len(set(unique_insts) - seen_insts)
-                        skipped_count += missing_targets
                     else:
-                        seen_pairs: set[tuple[str, str]] = set()
                         for fx in fetched_fx:
                             try:
                                 async with db.begin_nested():
@@ -499,7 +526,6 @@ class MarketDataSyncService:
                                             fetched_at=fx.fetched_at,
                                         )
                                     )
-                                seen_pairs.add((fx.base_currency.upper(), fx.quote_currency.upper()))
                                 if created:
                                     ingested_count += 1
                                 else:
@@ -509,18 +535,23 @@ class MarketDataSyncService:
                                     raise
                                 error_count += 1
                                 last_error = f"{type(exc).__name__}: {exc}"
-                        missing_targets = len(set(unique_pairs) - seen_pairs)
-                        skipped_count += missing_targets
 
+                    if hb_error:
+                        raise ConflictError(
+                            f"Heartbeat lease lost during ingestion: {hb_error[0]}"
+                        )
+
+                    # Quote-record level accounting: requested_count equals total fetched quote records
+                    # so ingested_count + skipped_count + error_count == requested_count deterministically.
                     done_utc = datetime.now(timezone.utc)
                     final_status = (
                         "FAILED"
                         if ingested_count == 0 and skipped_count == 0 and error_count > 0
                         else ("PARTIAL" if error_count > 0 else "COMPLETED")
                     )
-                    total_processed = ingested_count + skipped_count + error_count
+                    total_quotes = ingested_count + skipped_count + error_count
                     final_req_count = (
-                        max(requested_count, total_processed)
+                        total_quotes
                         if final_status in ("COMPLETED", "PARTIAL")
                         else requested_count
                     )
@@ -575,7 +606,13 @@ class MarketDataSyncService:
             hb_stop.set()
             await hb_task
 
-    async def _heartbeat_loop(self, *, run_id: UUID, stop_event: asyncio.Event) -> None:
+    async def _heartbeat_loop(
+        self,
+        *,
+        run_id: UUID,
+        stop_event: asyncio.Event,
+        hb_error: list[BaseException],
+    ) -> None:
         while not stop_event.is_set():
             try:
                 await asyncio.wait_for(
@@ -587,7 +624,7 @@ class MarketDataSyncService:
             try:
                 async with self._session_factory() as hb_db:
                     async with hb_db.begin():
-                        await hb_db.execute(
+                        res = await hb_db.execute(
                             update(MarketDataSyncRun)
                             .where(
                                 MarketDataSyncRun.id == run_id,
@@ -595,9 +632,14 @@ class MarketDataSyncService:
                             )
                             .values(heartbeat_at=datetime.now(timezone.utc))
                         )
-            except Exception:
-                # Best-effort heartbeat; guarded terminal transition still protects correctness.
-                pass
+                        if res.rowcount != 1:
+                            hb_error.append(
+                                ConflictError(f"Sync run {run_id} lost RUNNING state during heartbeat.")
+                            )
+                            break
+            except Exception as exc:
+                hb_error.append(exc)
+                break
 
     async def _mark_run_failed(
         self,
