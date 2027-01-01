@@ -1,7 +1,14 @@
-# RIAAN Wealth — 10-Task Development Roadmap
+# RIAAN Wealth — Development Roadmap
 
-> **Total Roadmap:** Exactly **10 sequential tasks** (Task 1 complete; Tasks 2–10 pending approval).
-> **Rule:** No task starts automatically. Each task must pass its tests and acceptance criteria before proceeding.
+> **Baseline Status (as of `main` `49364b1`):**
+> - **Task 1 (Research & Architecture):** Complete (Documentation).
+> - **Task 2 (Backend & DB Foundation):** Complete & CI-verified.
+> - **Task 3 (Portfolio Accounting Engine):** Complete & CI-verified for WAC cost basis, corporate actions, market valuation, return metrics, and 3-way reconciliation; **FIFO `tax_lots` and Indian STCG/LTCG capital-gains classification remain a tracked pending accounting gap**.
+> - **Task 4 (Financial Data Integrations):** Partially complete (CSV/XLSX ingestion, `DataProvider` metadata, and manual/API price/FX endpoints complete & CI-verified; **live NAV/equity/FX/crypto adapters, CAS PDF parsers, and Parquet historical store remain pending**).
+> - **Tasks 5–10 (Phases B–G):** Pending.
+> - **Product Direction Note:** Per `README.md`, Task 8 targets a **Native Desktop Application** (no browser-based web dashboard), and Task 9 targets the **Android Companion**.
+>
+> **Rule:** No task or phase starts automatically. Each stage must pass its tests and acceptance criteria before proceeding.
 
 ---
 
@@ -19,12 +26,21 @@ flowchart LR
     T3 --> T7["Task 7<br/>Quant Research<br/>& Backtesting"]
     T4 --> T7
     T6 --> T7
-    T3 --> T8["Task 8<br/>Web App<br/>(React + TS)"]
+    T3 --> T8["Task 8<br/>Native Desktop<br/>Application"]
     T6 --> T8
     T7 --> T8
-    T8 --> T9["Task 9<br/>Mobile App &<br/>Automation"]
+    T8 --> T9["Task 9<br/>Android Companion<br/>& Automation"]
     T9 --> T10["Task 10<br/>Security, Testing<br/>& Prod Readiness"]
 ```
+
+### Remaining Execution Order (Phases A–G)
+1. **Phase A — Financial Data Infrastructure** (Remaining Task 4: live AMFI/MFAPI/NSE/yfinance/CCXT/RBI-FRED adapters, CAS PDF parsers, Parquet historical store; plus tracked Task 3 gap: FIFO `tax_lots` & Indian STCG/LTCG).
+2. **Phase B — RIAAN Core** (Task 5: Ollama + BYOK Gemini/Claude/OpenAI-compatible `LLMClient`, `SecretCipher` key storage, Cloud Egress PII Scrubbing Gate, 5-layer read-only tool firewall, skills, memory).
+3. **Phase C — Specialist Intelligence** (Task 6: 12-agent DAG orchestrator, `EvidenceLedger`, Independent Reviewer, recommendation workflows).
+4. **Phase D — Quant Research** (Task 7: Parquet backtesting, India transaction cost stack, Monte Carlo, VaR/CVaR, HRP optimization).
+5. **Phase E — Native Desktop Application** (Task 8: primary portfolio, reconciliation, research, backtesting, and settings UI — no browser web dashboard).
+6. **Phase F — Android Companion** (Task 9 client scope: portfolio monitoring, alerts, biometric lock, recommendation review over `/api/v1/auth/native/*`).
+7. **Phase G — Production Readiness** (Task 9 scheduler/notifications + Task 10: encrypted backups, restore drill, `pip-audit`, Docker CI, `postgres:18` compose alignment, packaging, ops runbooks).
 
 ---
 
@@ -42,8 +58,8 @@ flowchart LR
 
 ---
 
-## Task 2: Backend and Database Foundation
-- **Objective:** Stand up the clean FastAPI modular monolith, PostgreSQL 16 + Alembic migrations, Redis 7, Docker Compose, authentication, audit hash-chain, and CI/test harness.
+## Task 2: Backend and Database Foundation *(Complete & CI-Verified)*
+- **Objective:** Stand up the clean FastAPI modular monolith, PostgreSQL 18 + Alembic migrations, optional Redis, Docker Compose, authentication, audit hash-chain, and CI/test harness.
 - **Features:** Config/secret management, Argon2id owner auth + JWT/refresh cookies, CORS/Host DNS-rebinding guard, append-only hash-chained `audit_logs`, health/readiness endpoints, initial Alembic schema covering core entities, `pytest-socket` offline test setup.
 - **Modules Involved:** `backend/app/{main,config,core,db,api/v1/auth,api/v1/health,api/v1/settings}`, `docker-compose.yml`, `docker/`.
 - **Dependencies:** Task 1 approved.
@@ -56,8 +72,9 @@ flowchart LR
 
 ---
 
-## Task 3: Portfolio Accounting Engine
+## Task 3: Portfolio Accounting Engine *(Complete for WAC/Valuation/Returns/Recon; FIFO Tax Lots Tracked as Pending)*
 - **Objective:** Build the deterministic, `Decimal`-only portfolio accounting engine supporting all asset classes, corporate actions, taxes, FX, returns, snapshots, and reconciliation.
+- **Tracked Pending Gap:** WAC cost basis, corporate actions, market valuation, XIRR/CAGR/TWR/MWR, and 3-way reconciliation are implemented and CI-verified; **FIFO `tax_lots` tracking and Indian STCG/LTCG holding-period tax classification remain pending**.
 - **Features:** Append-only `transactions` ledger + reversals; FIFO `tax_lots` tracking (Indian STCG/LTCG holding-period classification); corporate actions (splits, bonuses, dividends, IDCW reinvest); multi-currency FX conversion (`fx_rates`); cost basis, realised/unrealised P&L, XIRR (single canonical solver with explicit errors), CAGR, TWR, MWR; daily `portfolio_snapshots`; broker/CAS reconciliation engine.
 - **Modules Involved:** `backend/app/accounting/`, `backend/app/api/v1/portfolio.py`.
 - **Dependencies:** Task 2.
@@ -70,7 +87,7 @@ flowchart LR
 
 ---
 
-## Task 4: Financial Data Integrations (Zero-Cost First)
+## Task 4: Financial Data Integrations (Zero-Cost First) *(Partially Complete — CSV/XLSX & Recon Done; Live Providers & CAS PDF Pending)*
 - **Objective:** Implement the unified read-only data gateway, circuit breaker, Parquet store, and India-first zero-cost providers — including local CAS PDF mutual fund discovery and Groww CSV/optional-trial ingestion.
 - **Features:** Provider protocol + fallback chain + Redis rate limits + circuit breaker + staleness tags; **AMFI `NAVAll.txt`** daily sync; **`api.mfapi.in`** historical NAV backfill; **local CAMS/KFintech CAS PDF parser** (`casparser` open-source, review-before-commit workflow); **Groww CSV/Excel holdings & contract note importer** (+ optional read-only Groww Free-Trial adapter if active); **NSDL/CDSL CAS parser**; **NSE/BSE EOD Bhavcopy** ingestor; **`yfinance`** global/fallback adapter; **CCXT public** crypto adapter (zero API keys); **FRED / RBI** macro & FX loader.
 - **Modules Involved:** `backend/app/data_gateway/`, `backend/app/providers/`, `backend/app/api/v1/{market,imports}.py`, Parquet writer.
@@ -126,30 +143,30 @@ flowchart LR
 
 ---
 
-## Task 8: Web Application (React + TypeScript + Vite)
-- **Objective:** Build the privacy-first, responsive web interface covering portfolio monitoring, CAS discovery, AI research console, backtesting lab, reports, and settings.
-- **Features:** Owner login; Dashboard (net worth, P&L, XIRR, allocation, drift, staleness badges, alerts); Portfolio & Holdings (multi-asset, tax lots, reconciliation diff view); Mutual Funds & CAS Import Wizard (upload PDF → password in memory only → preview parsed folios/txns → confirm commit); Market Research & 12-Agent Console (live SSE DAG progress, inline clickable `[E<n>]` citations, Reviewer verdicts); Backtesting & Risk Lab (ECharts equity curve, drawdown, correlation heatmap, Monte Carlo fan chart, HRP allocation); Reports Archive; Settings (Ollama model selector, provider health, backup status, read-only badge). Local `@fontsource` fonts only.
-- **Modules Involved:** `frontend/src/{pages,components,stores,api,types}/`.
+## Task 8: Native Desktop Application *(Replaces Browser Web App per README.md)*
+- **Objective:** Build the privacy-first native desktop application (no browser-based web dashboard) covering portfolio monitoring, CSV/XLSX/CAS discovery, multi-provider AI research console, backtesting lab, reports, and settings.
+- **Features:** Owner login; Dashboard (net worth, P&L, XIRR, allocation, drift, staleness badges, alerts); Portfolio & Holdings (multi-asset, tax lots, reconciliation diff view); Mutual Funds & CAS/CSV Import Wizard (upload PDF/CSV → password in memory only → preview parsed folios/txns → confirm commit); Market Research & 12-Agent Console (live SSE DAG progress, inline clickable `[E<n>]` citations, Reviewer verdicts); Backtesting & Risk Lab (equity curve, drawdown, correlation heatmap, Monte Carlo fan chart, HRP allocation); Reports Archive; Settings (Ollama + BYOK Gemini/Claude/OpenAI provider selector, provider health, backup status, read-only badge).
+- **Modules Involved:** `desktop/` (communicating over local `/api/v1/*` with zero external CDN/analytics calls).
 - **Dependencies:** Tasks 3, 6, & 7.
-- **Deliverables:** Production Vite build served cleanly via Docker, Vitest + React Testing Library suite, OpenAPI-generated TypeScript API types.
-- **Testing Requirements:** Component tests, CAS wizard flow tests, SSE reconnection tests, XSS sanitization checks on rendered Markdown.
-- **Acceptance Criteria:** Zero external CDN/font/analytics requests in browser Network tab; all pages usable on desktop & mobile web viewports.
+- **Deliverables:** Packaged native desktop build, component/integration tests, OpenAPI-typed API client.
+- **Testing Requirements:** UI/component tests, import/reconciliation wizard flow tests, SSE reconnection tests, XSS/Markdown sanitization checks.
+- **Acceptance Criteria:** Zero external telemetry/CDN calls; all workflows usable offline against local backend.
 - **Estimated Complexity:** High.
-- **Risks:** Complex chart/table performance on large transaction histories; mitigated by server-side pagination & ECharts canvas rendering.
-- **Completion Condition:** Full end-to-end user journey (login → CAS upload → sync NAV → run AI review → view report & backtest) works smoothly in browser.
+- **Risks:** Complex chart/table performance on large transaction histories; mitigated by server-side pagination.
+- **Completion Condition:** Full end-to-end user journey (login → import/CAS upload → sync NAV → run AI review → view report & backtest) works smoothly in the native desktop app.
 
 ---
 
-## Task 9: Mobile Application and Automation
-- **Objective:** Deliver the React Native (Expo) companion mobile app and production background scheduler/notification automation.
-- **Features:** React Native app (dashboard summary, holdings, mutual fund SIP tracker, alerts inbox, recommendation review & accept/dismiss, quick AI research Q&A, biometric app lock); secure private connectivity guidance (Tailscale/WireGuard VPN); APScheduler/worker cron jobs (daily AMFI NAV sync ~23:30 IST, NSE Bhavcopy ~19:00 IST, FX update, nightly portfolio snapshot, weekly portfolio drift & risk brief, nightly stale-data & reconciliation check, automated encrypted backups).
-- **Modules Involved:** `mobile/`, `backend/app/scheduler/`, `backend/app/notifications/`.
+## Task 9: Android Companion and Automation
+- **Objective:** Deliver the private Android companion app (using `/api/v1/auth/native/*`) and production background scheduler/notification automation.
+- **Features:** Android app (dashboard summary, holdings, mutual fund SIP tracker, alerts inbox, recommendation review & accept/dismiss, quick AI research Q&A, biometric app lock); secure private connectivity guidance (Tailscale/WireGuard VPN); APScheduler/worker cron jobs (daily AMFI NAV sync ~23:30 IST, NSE Bhavcopy ~19:00 IST, FX update, nightly portfolio snapshot, weekly portfolio drift & risk brief, nightly stale-data & reconciliation check, automated encrypted backups).
+- **Modules Involved:** `android/`, `backend/app/scheduler/`, `backend/app/notifications/`.
 - **Dependencies:** Task 8.
-- **Deliverables:** Buildable Expo mobile project reusing `/api/v1`, background worker container with healthcheck, notification rule engine.
-- **Testing Requirements:** Scheduler idempotency & retry tests, missed-job catch-up tests, notification dedup tests, mobile screen/hook tests.
+- **Deliverables:** Buildable Android companion project reusing `/api/v1`, background worker container with healthcheck, notification rule engine.
+- **Testing Requirements:** Scheduler idempotency & retry tests, missed-job catch-up tests, notification dedup tests, Android UI/instrumentation tests.
 - **Acceptance Criteria:** Phone accesses local RIAAN securely over VPN; scheduled daily jobs execute reliably without manual intervention.
 - **Estimated Complexity:** Medium–High.
-- **Risks:** Mobile background push privacy (keep sensitive ₹ figures out of third-party APNs/FCM payloads — send generic "New alert in RIAAN" pings or rely on in-app/local polling).
+- **Risks:** Mobile background push privacy (keep sensitive ₹ figures out of third-party FCM payloads — send generic "New alert in RIAAN" pings or rely on in-app/local polling).
 - **Completion Condition:** Automated EOD sync + snapshot + alert cycle verified over multiple consecutive runs.
 
 ---
