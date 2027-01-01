@@ -10,9 +10,12 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.accounting.services.market_data_providers.amfi import AmfiNavAdapter
+from app.accounting.services.market_data_providers.ccxt_public import CcxtPublicCryptoAdapter
 from app.accounting.services.market_data_providers.credentials import KeyringSecretCipher
+from app.accounting.services.market_data_providers.fred import FredFxAdapter
 from app.accounting.services.market_data_providers.mfapi import MfapiNavAdapter
 from app.accounting.services.market_data_providers.nse_bhavcopy import NseBhavcopyAdapter
+from app.accounting.services.market_data_providers.rbi_dbie import RbiDbieFxAdapter
 from app.accounting.services.market_data_providers.registry import MarketDataAdapterRegistry
 from app.accounting.services.market_data_providers.resilience import (
     ProviderResilienceCoordinator,
@@ -75,6 +78,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         registry.register(MfapiNavAdapter(resilience=resilience))
         registry.register(NseBhavcopyAdapter(resilience=resilience))
         registry.register(YfinanceEquityAdapter(resilience=resilience))
+        registry.register(RbiDbieFxAdapter(resilience=resilience))
+        registry.register(FredFxAdapter(resilience=resilience))
+        registry.register(CcxtPublicCryptoAdapter(resilience=resilience))
         app.state.market_data_adapter_registry = registry
         try:
             yield

@@ -11,6 +11,7 @@ from app.accounting.services.market_data_providers.base import (
     compute_quote_payload_sha256,
     validate_provider_capabilities,
 )
+from app.accounting.services.market_data_providers.ccxt_public import CcxtPublicCryptoAdapter
 from app.accounting.services.market_data_providers.credentials import (
     KeyringSecretCipher,
     ProviderCredentialResolver,
@@ -29,6 +30,7 @@ from app.accounting.services.market_data_providers.errors import (
     ProviderTransientError,
     SyncRunFailedError,
 )
+from app.accounting.services.market_data_providers.fred import FredFxAdapter
 from app.accounting.services.market_data_providers.http_client import (
     SecureProviderHttpClient,
     validate_outbound_https_url,
@@ -39,6 +41,7 @@ from app.accounting.services.market_data_providers.nse_bhavcopy import NseBhavco
 from app.accounting.services.market_data_providers.provider_service import (
     MarketDataProviderManagementService,
 )
+from app.accounting.services.market_data_providers.rbi_dbie import RbiDbieFxAdapter
 from app.accounting.services.market_data_providers.registry import (
     MarketDataAdapterRegistry,
 )
@@ -64,7 +67,9 @@ from app.accounting.services.market_data_providers.yfinance_equity import (
 __all__ = [
     "AmbiguousIdentifierError",
     "AmfiNavAdapter",
+    "CcxtPublicCryptoAdapter",
     "DispatchPermit",
+    "FredFxAdapter",
     "InstrumentSymbolResolver",
     "KeyringSecretCipher",
     "MarketDataAdapterRegistry",
@@ -90,6 +95,7 @@ __all__ = [
     "ProviderSsrfBlockedError",
     "ProviderSymbolNotFoundError",
     "ProviderTransientError",
+    "RbiDbieFxAdapter",
     "ResolvedProviderCredential",
     "SecureProviderHttpClient",
     "SyncRunFailedError",
