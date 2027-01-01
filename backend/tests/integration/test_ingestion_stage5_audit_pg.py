@@ -240,14 +240,13 @@ async def test_stage5_e2e_ingestion_valuation_returns_security_and_legacy_audit_
                 assert "Zerodha ReadOnly" not in other_conns.text
                 assert "enc_broker_creds_should_never_leak" not in other_conns.text
 
-                # 2. Concurrent duplicate raw upload with X-PDF-Password -> single batch, no plaintext.
+                # 2. Concurrent duplicate raw upload -> single batch, no plaintext.
                 up_results = await asyncio.gather(
                     client.post(
                         f"{_PREFIX}/portfolios/{pid}/imports",
                         headers={
                             **owner_hdr,
                             "Content-Type": "text/csv",
-                            "X-PDF-Password": pdf_secret,
                         },
                         params={
                             "source_type": "groww_csv",
@@ -261,7 +260,6 @@ async def test_stage5_e2e_ingestion_valuation_returns_security_and_legacy_audit_
                         headers={
                             **owner_hdr,
                             "Content-Type": "text/csv",
-                            "X-PDF-Password": pdf_secret,
                         },
                         params={
                             "source_type": "groww_csv",
@@ -579,7 +577,6 @@ async def test_stage5_oversized_upload_crash_recovery_and_orphan_cleanup_pg(
                     headers={
                         **owner_hdr,
                         "Content-Type": "text/csv",
-                        "X-PDF-Password": crash_secret,
                     },
                     params={"source_type": "groww_csv", "original_filename": "huge.csv"},
                     content=oversized_payload,
@@ -605,7 +602,6 @@ async def test_stage5_oversized_upload_crash_recovery_and_orphan_cleanup_pg(
                     headers={
                         **owner_hdr,
                         "Content-Type": "text/csv",
-                        "X-PDF-Password": crash_secret,
                     },
                     params={
                         "source_type": "groww_csv",

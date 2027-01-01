@@ -126,9 +126,11 @@ async def upload_raw_import(
             )
         buf.extend(chunk)
 
-    # Read optional PDF password strictly in memory; never used or persisted on upload.
-    _pdf_password = request.headers.get("x-pdf-password")
-    del _pdf_password
+    # Reject X-PDF-Password on upload; passwords are accepted only on /parse.
+    if "x-pdf-password" in request.headers:
+        raise InvalidFinancialValueError(
+            "X-PDF-Password header is only accepted on the /parse endpoint, not during upload."
+        )
 
     vault = EncryptedFileVault(settings.vault_dir)
     out = await ImportFoundationService(db, cipher=cipher, vault=vault).stage_raw_upload(

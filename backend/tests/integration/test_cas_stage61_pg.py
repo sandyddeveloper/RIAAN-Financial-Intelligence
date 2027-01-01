@@ -246,6 +246,30 @@ async def test_a61_cas_pdf_password_retry_normalization_and_selective_commit_pg(
                 )
                 assert dep_resp.status_code == 201
 
+                # 1b. Upload with X-PDF-Password header must be rejected (422) and stage nothing
+                rej_up = await client.post(
+                    f"{_PREFIX}/portfolios/{port_id}/imports",
+                    params={
+                        "source_type": "cas_cams",
+                        "original_filename": "rejected_pw_upload.pdf",
+                        "account_id": str(acct_id),
+                    },
+                    headers={
+                        **auth_headers,
+                        "content-type": "application/pdf",
+                        "X-PDF-Password": pdf_secret,
+                    },
+                    content=cas_pdf,
+                )
+                assert rej_up.status_code == 422
+                async with factory() as s:
+                    staged_rows = (
+                        await s.execute(
+                            select(ExternalImport).where(ExternalImport.portfolio_id == port_id)
+                        )
+                    ).scalars().all()
+                    assert len(staged_rows) == 0
+
                 # 2. Upload encrypted CAMS CAS PDF
                 up_resp = await client.post(
                     f"{_PREFIX}/portfolios/{port_id}/imports",

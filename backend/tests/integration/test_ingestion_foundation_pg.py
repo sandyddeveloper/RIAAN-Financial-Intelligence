@@ -192,13 +192,12 @@ async def test_stage1_providers_vault_raw_upload_guards_and_failed_audit_pg(
                 )
             ).status_code == 403
 
-            # 4. Raw-body upload with X-PDF-Password & path-traversal filename.
+            # 4. Raw-body upload with path-traversal filename.
             up1 = await client.post(
                 f"{_PREFIX}/portfolios/{p1}/imports",
                 headers={
                     **owner_hdr,
                     "Content-Type": "text/csv",
-                    "X-PDF-Password": "SuperSecretPdfPassword99",
                 },
                 params={"source_type": "groww_csv", "original_filename": "../../groww_trades.csv"},
                 content=csv_bytes,

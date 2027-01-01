@@ -16,8 +16,8 @@ from decimal import Decimal
 from typing import Protocol
 
 from app.accounting.errors import InvalidFinancialValueError
+from app.accounting.services.import_normalization import sanitize_import_description
 from app.accounting.services.import_parsers import ParsedRawRow
-from app.core.logging import redact_text
 
 # Strict numeric grouping patterns (never strip commas indiscriminately).
 _INDIAN_GROUPED_RE = re.compile(r"^\d{1,3}(?:,\d{2})*,\d{3}(?:\.\d+)?$")
@@ -52,9 +52,6 @@ _CAS_DATE_FMTS: tuple[str, ...] = ("%d-%b-%Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y
 _DATE_PREFIX_RE = re.compile(
     r"^(\d{2}-[A-Za-z]{3}-\d{4}|\d{4}-\d{2}-\d{2}|\d{2}/\d{2}/\d{4}|\d{2}-\d{2}-\d{4})\s+(.+)$"
 )
-_PII_PAN_RE = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
-_PII_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_PII_PHONE_RE = re.compile(r"\b(?:\+91[-\s]?)?[6-9]\d{9}\b")
 
 
 def parse_cas_decimal(
@@ -110,11 +107,7 @@ def parse_cas_date(raw: str, *, field_name: str = "date") -> date:
 
 def sanitize_cas_description(raw: str, *, max_len: int = 200) -> str:
     """Remove PAN/email/phone/secret patterns from a CAS description string."""
-    cleaned = _PII_PAN_RE.sub("[PAN_REDACTED]", raw)
-    cleaned = _PII_EMAIL_RE.sub("[EMAIL_REDACTED]", cleaned)
-    cleaned = _PII_PHONE_RE.sub("[PHONE_REDACTED]", cleaned)
-    cleaned = redact_text(cleaned)
-    return " ".join(cleaned.split())[:max_len]
+    return sanitize_import_description(raw, max_len=max_len)
 
 
 def mask_folio_or_account(raw: str) -> str:

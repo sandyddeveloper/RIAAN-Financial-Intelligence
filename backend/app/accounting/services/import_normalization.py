@@ -20,6 +20,7 @@ from app.accounting.decimal_ctx import (
 from app.accounting.errors import InvalidFinancialValueError
 from app.accounting.services.import_parsers import ParsedRawRow
 from app.accounting.types import TxnType, validate_iso_currency
+from app.core.logging import redact_text
 
 ALLOWED_TRANSACTION_IMPORT_TXN_TYPES: frozenset[TxnType] = frozenset(
     {
@@ -145,6 +146,18 @@ _NUMERIC_CLEAN_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 
 _ISIN_STRICT_RE = re.compile(r"^IN[A-Z0-9]{10}$")
 _CAS_SOURCES_SET = frozenset({"cas_cams", "cas_kfintech", "cas_nsdl_cdsl"})
+_PII_PAN_RE = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
+_PII_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_PII_PHONE_RE = re.compile(r"\b(?:\+91[-\s]?)?[6-9]\d{9}\b")
+
+
+def sanitize_import_description(raw: str, *, max_len: int = 200) -> str:
+    """Centralized PII and secret redaction for imported description fields."""
+    cleaned = _PII_PAN_RE.sub("[PAN_REDACTED]", raw)
+    cleaned = _PII_EMAIL_RE.sub("[EMAIL_REDACTED]", cleaned)
+    cleaned = _PII_PHONE_RE.sub("[PHONE_REDACTED]", cleaned)
+    cleaned = redact_text(cleaned)
+    return " ".join(cleaned.split())[:max_len]
 
 
 @dataclass(frozen=True)
@@ -227,7 +240,12 @@ class NormalizedImportRow:
 
     def to_normalized_json(self) -> dict[str, Any]:
         if self.record_kind == "holding_snapshot" and self.snapshot_payload is not None:
-            return self.snapshot_payload.to_dict(instrument_id=self.instrument_id)
+            payload = self.snapshot_payload.to_dict(instrument_id=self.instrument_id)
+            if self.txn_subtype is not None:
+                payload["txn_subtype"] = self.txn_subtype
+            if self.source_description is not None:
+                payload["source_description"] = self.source_description
+            return payload
         payload: dict[str, Any] = {
             "row_number": self.row_number,
             "record_kind": self.record_kind,
@@ -410,6 +428,11 @@ def _normalize_cas_holding_snapshot(raw: ParsedRawRow) -> NormalizedImportRow:
         )
 
     ext_key = _lookup(fields, "external_position_key") or f"row:{raw.row_number}"
+    raw_scheme = _lookup(fields, "scheme_or_security_name") or "Unknown Scheme"
+    safe_scheme = sanitize_import_description(raw_scheme, max_len=160)
+    txn_subtype = _lookup(fields, "txn_subtype")
+    raw_desc = _lookup(fields, "source_description")
+    safe_desc = sanitize_import_description(raw_desc) if raw_desc is not None else None
     snap = (
         NormalizedHoldingSnapshot(
             row_number=raw.row_number,
@@ -418,8 +441,7 @@ def _normalize_cas_holding_snapshot(raw: ParsedRawRow) -> NormalizedImportRow:
             folio_number=_lookup(fields, "folio_number"),
             depository_account_ref=_lookup(fields, "depository_account_ref"),
             external_position_key=ext_key,
-            scheme_or_security_name=_lookup(fields, "scheme_or_security_name")
-            or "Unknown Scheme",
+            scheme_or_security_name=safe_scheme,
             isin=isin,
             amfi_code=amfi_code,
             closing_units=closing_units,
@@ -449,6 +471,8 @@ def _normalize_cas_holding_snapshot(raw: ParsedRawRow) -> NormalizedImportRow:
         instrument_hints=hints,
         instrument_id=None,
         validation_errors=errors,
+        txn_subtype=txn_subtype,
+        source_description=safe_desc,
         statement_date=stmt_date,
         snapshot_payload=snap,
     )
@@ -715,9 +739,10 @@ def normalize_parsed_row(raw: ParsedRawRow) -> NormalizedImportRow:
         ext_ref = None
 
     txn_subtype = _lookup(fields, "txn_subtype")
-    source_description = _lookup(fields, "source_description")
-    if source_description is not None:
-        source_description = source_description[:200]
+    raw_desc = _lookup(fields, "source_description")
+    source_description = (
+        sanitize_import_description(raw_desc) if raw_desc is not None else None
+    )
 
     row = NormalizedImportRow(
         row_number=raw.row_number,

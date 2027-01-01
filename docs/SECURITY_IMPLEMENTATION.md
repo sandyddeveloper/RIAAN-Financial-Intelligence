@@ -43,3 +43,9 @@ Access tokens remain short-lived (`15m`) and should stay in memory only. On logo
 - **In-memory rate limiter:** Resets on backend restart; acceptable for single-process local deployment (Redis backend remains optional).
 - **Master key placement:** Supplied via environment in Task 2; OS keyring (`keyring` package) integration can be layered in during Task 4/10 when real external tokens (if ever opted in) are used.
 - **No MFA / Passkey yet:** Single-owner password + Argon2id + private VPN is appropriate for local MVP; TOTP optional in Task 10.
+
+## 5. Reverse-Proxy & Web-Server Access-Log Requirements (CAS PDFs)
+
+- `POST /api/v1/portfolios/{portfolio_id}/imports/{import_id}/parse` accepts a transient `X-PDF-Password` header for password-protected CAS PDFs; `POST /imports` (upload) rejects this header.
+- While `app/core/logging.py` redacts `x-pdf-password` in application logs, **all reverse proxies, ingress controllers, and web-server access logs (e.g., Nginx, Caddy, Traefik, Uvicorn/Gunicorn access logs) MUST be configured to exclude or redact the `X-PDF-Password` request header** so the PDF password is never written to infrastructure access logs.
+- In-process Python string cleanup (`del`) is best-effort reference clearing only and does not guarantee secure memory erasure.

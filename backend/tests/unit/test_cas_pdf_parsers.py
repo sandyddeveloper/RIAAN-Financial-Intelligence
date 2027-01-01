@@ -250,3 +250,58 @@ def test_cams_kfintech_nsdl_parsers_and_pii_stripping() -> None:
             source_type="cas_cams",
             pages=["CAMS Consolidated Account Statement\n01-Jan-2025 to 31-Jan-2025"],
         )
+
+
+def test_normalization_sanitizes_source_description_and_preserves_snapshot_metadata() -> None:
+    from app.accounting.services.import_parsers import ParsedRawRow
+
+    dirty_desc = (
+        "SIP PAN ABCDE1234F email leak@example.com phone +91 9876543210 aadhaar 2345 6789 0123"
+    )
+    csv_row = ParsedRawRow(
+        row_number=1,
+        source_type="generic_csv",
+        raw_fields={
+            "record_kind": "transaction",
+            "txn_type": "BUY",
+            "txn_subtype": "sip",
+            "trade_date": "2025-01-15",
+            "quantity": "10",
+            "unit_price": "100",
+            "gross_amount": "1000",
+            "net_amount": "1000",
+            "currency": "INR",
+            "isin": "INF209K01157",
+            "source_description": dirty_desc,
+        },
+    )
+    norm_txn = normalize_parsed_row(csv_row).to_normalized_json()
+    for secret in ("ABCDE1234F", "leak@example.com", "9876543210", "2345 6789 0123"):
+        assert secret not in norm_txn["source_description"]
+
+    snap_row = ParsedRawRow(
+        row_number=2,
+        source_type="cas_cams",
+        raw_fields={
+            "record_kind": "holding_snapshot",
+            "cas_source": "cas_cams",
+            "statement_date": "2025-01-31",
+            "folio_number": "****4/12",
+            "external_position_key": "cas_cams:INF209K01157:abc123",
+            "scheme_or_security_name": "Nifty 50 Index Fund ABCDE1234F",
+            "isin": "INF209K01157",
+            "closing_units": "100.000",
+            "currency": "INR",
+            "txn_subtype": "closing_balance",
+            "source_description": dirty_desc,
+        },
+    )
+    norm_snap = normalize_parsed_row(snap_row)
+    assert norm_snap.record_kind == "holding_snapshot"
+    assert RECORD_KIND_WORKFLOW_MATRIX["holding_snapshot"]["committable_to_ledger"] is False
+    snap_json = norm_snap.to_normalized_json()
+    assert snap_json["txn_subtype"] == "closing_balance"
+    assert "source_description" in snap_json
+    for secret in ("ABCDE1234F", "leak@example.com", "9876543210", "2345 6789 0123"):
+        assert secret not in snap_json["source_description"]
+        assert secret not in snap_json["scheme_or_security_name"]
