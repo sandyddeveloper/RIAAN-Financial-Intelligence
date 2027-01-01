@@ -11,6 +11,10 @@ from datetime import datetime, timezone
 from typing import Any
 
 REDACTED = "[REDACTED]"
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
 
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
 
@@ -47,6 +51,8 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 def redact_text(value: str) -> str:
     """Scrub secrets, tokens, connection credentials, and Indian PII from free text."""
+    if _UUID_RE.fullmatch(value):
+        return value
     result = value
     for pattern, replacement in _PATTERNS:
         result = pattern.sub(replacement, result)
