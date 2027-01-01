@@ -29,7 +29,8 @@ from typing import Any
 from app.accounting.errors import InvalidFinancialValueError, PdfPasswordError
 
 PDF_PARSE_TIMEOUT_SECONDS: float = 15.0
-PDF_WORKER_MEMORY_BYTES: int = 256 * 1024 * 1024  # 256 MiB
+PDF_WORKER_MEMORY_BYTES: int = 256 * 1024 * 1024  # 256 MiB Windows commit limit
+PDF_POSIX_RLIMIT_AS_BYTES: int = 1024 * 1024 * 1024  # 1 GiB POSIX virtual-address ceiling
 MAX_PDF_PAGES: int = 500
 MAX_PDF_PAGE_TEXT_BYTES: int = 512 * 1024  # 512 KiB
 MAX_PDF_TOTAL_TEXT_BYTES: int = 20 * 1024 * 1024  # 20 MiB
@@ -160,7 +161,11 @@ def _pdf_worker_main(
         if os.name == "posix":
             import resource
 
-            resource.setrlimit(resource.RLIMIT_AS, (memory_limit_bytes, memory_limit_bytes))
+            _, hard_as = resource.getrlimit(resource.RLIMIT_AS)
+            target_as = max(memory_limit_bytes, PDF_POSIX_RLIMIT_AS_BYTES)
+            if hard_as != resource.RLIM_INFINITY:
+                target_as = min(target_as, hard_as)
+            resource.setrlimit(resource.RLIMIT_AS, (target_as, hard_as))
 
         from pypdf import PdfReader
         from pypdf.errors import PdfReadError, PdfStreamError
