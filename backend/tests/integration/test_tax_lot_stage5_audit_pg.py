@@ -35,6 +35,7 @@ from app.db.models.accounting import (
     Portfolio,
     PositionSnapshot,
     TaxLot,
+    TaxLotDisposal,
     TaxLotRebuildRun,
 )
 from app.db.models.user import AuthSession, User
@@ -833,9 +834,39 @@ async def test_a15_failed_rebuild_atomicity_preserves_prior_projection_pg(
             assert r_ok.status_code == 200
             baseline_run_id = r_ok.json()["data"]["rebuild_run_id"]
 
-            # 2. Post an uncorrelated internal TRANSFER_OUT that fails mid-replay after processing the BUY lot
+            # 2. Post a valid partial SELL (creates a disposal mid-replay) followed by an uncorrelated internal TRANSFER_OUT (fails mid-replay)
             async with factory() as s:
-                await PostingService(s).post_transaction(
+                poster2 = PostingService(s)
+                await poster2.post_transaction(
+                    PostTransactionCommand(
+                        user_id=o1_id,
+                        portfolio_id=p1_id,
+                        account_id=a_f1_id,
+                        txn_type=TxnType.SELL,
+                        trade_date=date(2024, 2, 15),
+                        settlement_date=date(2024, 2, 15),
+                        settlement_status=SettlementStatus.CONFIRMED,
+                        effective_at=datetime(2024, 2, 15, 10, 0, tzinfo=timezone.utc),
+                        currency="INR",
+                        gross_amount=Decimal("360"),
+                        net_amount=Decimal("360"),
+                        source_type=SourceType.MANUAL,
+                        idempotency_key="a15-fail-partial-sell",
+                        legs=(
+                            JournalLegInput("CASH", "DEBIT", Decimal("360"), "INR"),
+                            JournalLegInput(
+                                "ASSET_POSITION",
+                                "CREDIT",
+                                Decimal("360"),
+                                "INR",
+                                instrument_id=eq_parent_id,
+                                quantity=Decimal("3"),
+                                unit_price=Decimal("120"),
+                            ),
+                        ),
+                    )
+                )
+                await poster2.post_transaction(
                     PostTransactionCommand(
                         user_id=o1_id,
                         portfolio_id=p1_id,
@@ -846,8 +877,8 @@ async def test_a15_failed_rebuild_atomicity_preserves_prior_projection_pg(
                         settlement_status=SettlementStatus.CONFIRMED,
                         effective_at=datetime(2024, 3, 1, 10, 0, tzinfo=timezone.utc),
                         currency="INR",
-                        gross_amount=Decimal("500"),
-                        net_amount=Decimal("500"),
+                        gross_amount=Decimal("200"),
+                        net_amount=Decimal("200"),
                         source_type=SourceType.MANUAL,
                         idempotency_key="a15-fail-tout",
                         correlation_id=None,
@@ -855,23 +886,23 @@ async def test_a15_failed_rebuild_atomicity_preserves_prior_projection_pg(
                             JournalLegInput(
                                 "ASSET_POSITION",
                                 "CREDIT",
-                                Decimal("500"),
+                                Decimal("200"),
                                 "INR",
                                 instrument_id=eq_parent_id,
-                                quantity=Decimal("5"),
+                                quantity=Decimal("2"),
                                 unit_price=Decimal("100"),
                             ),
-                            JournalLegInput("COST_BASIS_CLEARING", "DEBIT", Decimal("500"), "INR"),
+                            JournalLegInput("COST_BASIS_CLEARING", "DEBIT", Decimal("200"), "INR"),
                         ),
                     )
                 )
                 await s.commit()
 
-            # 3. Rebuild fails with 422 and rolls back cleanly
+            # 3. Rebuild fails with 422 and rolls back cleanly (both lots and partial-sell disposals)
             r_fail = await client.post(f"{base}/rebuild", headers=o1_hdr, json={})
             assert r_fail.status_code == 422
 
-            # 4. Prior completed projection remains intact and no partial lots were persisted
+            # 4. Prior completed projection remains intact and no partial lots or disposals were persisted
             r_lots = await client.get(base, headers=o1_hdr)
             assert r_lots.status_code == 200
             lots = r_lots.json()["data"]
@@ -879,10 +910,15 @@ async def test_a15_failed_rebuild_atomicity_preserves_prior_projection_pg(
             assert lots[0]["rebuild_run_id"] == baseline_run_id
             assert Decimal(lots[0]["remaining_qty"]) == Decimal("10")
 
+            r_disps = await client.get(f"{base}/disposals", headers=o1_hdr)
+            assert r_disps.status_code == 200
+            assert r_disps.json()["data"] == []
+
             r_sum = await client.get(f"{base}/summary", headers=o1_hdr)
             assert r_sum.status_code == 200
             assert r_sum.json()["data"]["rebuild_run_id"] == baseline_run_id
             assert r_sum.json()["data"]["open_lot_count"] == 1
+            assert r_sum.json()["data"]["disposal_count"] == 0
 
     async with factory() as s:
         db_lots = list(
@@ -890,6 +926,12 @@ async def test_a15_failed_rebuild_atomicity_preserves_prior_projection_pg(
             .scalars()
             .all()
         )
+        db_disposals = list(
+            (await s.execute(select(TaxLotDisposal).where(TaxLotDisposal.portfolio_id == p1_id)))
+            .scalars()
+            .all()
+        )
         assert len(db_lots) == 1
         assert str(db_lots[0].rebuild_run_id) == baseline_run_id
+        assert db_disposals == []
 
