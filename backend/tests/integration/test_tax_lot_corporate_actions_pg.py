@@ -25,7 +25,7 @@ from app.accounting.services.corporate_action_service import (
 )
 from app.accounting.services.posting_service import PostingService
 from app.accounting.services.reversal_service import ReversalService
-from app.accounting.services.tax_lot_service import TaxLotReplayService
+from app.accounting.services.tax_lot_service import Sec112AEvidence, TaxLotReplayService
 from app.accounting.types import (
     CorporateActionEventStatus,
     CorporateActionType,
@@ -1028,4 +1028,182 @@ async def test_a13_reverse_split_cil_dividend_reinvest_and_ca_reversals_pg(
         assert final_lots[0].instrument_id == parent_id
         assert final_lots[0].remaining_qty == Decimal("5.00000000")
         assert final_lots[0].unit_cost_base == Decimal("600.0000000000")
+
+
+async def test_a13_demerger_sec_112a_fmv_allocation_and_disposal_pg(
+    db_engine: AsyncEngine,
+) -> None:
+    """Verify DEMERGER allocates Sec 112A 2018-01-31 FMV across parent/child and grandfathers child disposal."""
+    uid, pid, aid, parent_id, child_id = await _seed_a13_context(db_engine)
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with factory() as s:
+        poster = PostingService(s)
+        ca_evt_svc = CorporateActionEventService(s)
+        ca_app_svc = CorporateActionApplicationService(s)
+
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=aid,
+                txn_type=TxnType.DEPOSIT,
+                trade_date=date(2016, 1, 1),
+                settlement_date=date(2016, 1, 1),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2016, 1, 1, 9, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("50000"),
+                net_amount=Decimal("50000"),
+                is_external_cash_flow=True,
+                source_type=SourceType.MANUAL,
+                idempotency_key="a13-112a-dep",
+                legs=(
+                    JournalLegInput("CASH", "DEBIT", Decimal("50000"), "INR"),
+                    JournalLegInput("EXTERNAL_CAPITAL", "CREDIT", Decimal("50000"), "INR"),
+                ),
+            )
+        )
+        # Pre-2018 BUY: 10 shares @ 100 = 1000 on 2017-05-10 with 2018-01-31 FMV = 200/share
+        buy_res = await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=aid,
+                txn_type=TxnType.BUY,
+                trade_date=date(2017, 5, 10),
+                settlement_date=date(2017, 5, 10),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2017, 5, 10, 10, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("1000"),
+                net_amount=Decimal("1000"),
+                source_type=SourceType.MANUAL,
+                idempotency_key="a13-112a-buy",
+                legs=(
+                    JournalLegInput(
+                        "ASSET_POSITION",
+                        "DEBIT",
+                        Decimal("1000"),
+                        "INR",
+                        instrument_id=parent_id,
+                        quantity=Decimal("10"),
+                        unit_price=Decimal("100"),
+                    ),
+                    JournalLegInput("CASH", "CREDIT", Decimal("1000"), "INR"),
+                ),
+            )
+        )
+
+        # DEMERGER 1:1 into child_id with cost_allocation_ratio=0.30 on 2024-05-01
+        # Parent retains 70% (cost 70, FMV 140), Child gets 30% (cost 30, FMV 60)
+        ca_dem = await ca_evt_svc.create_event(
+            user_id=uid,
+            req=CreateCorporateActionRequest(
+                instrument_id=parent_id,
+                target_instrument_id=child_id,
+                action_type=CorporateActionType.DEMERGER,
+                ex_date=date(2024, 5, 1),
+                ratio_numerator=Decimal("1"),
+                ratio_denominator=Decimal("1"),
+                cost_allocation_ratio=Decimal("0.30"),
+                source_type="manual",
+                external_event_key=f"DEM-112A-{uid.hex[:8]}",
+                event_status=CorporateActionEventStatus.VERIFIED,
+            ),
+        )
+        p_dem = await ca_app_svc.preview_application(
+            user_id=uid,
+            portfolio_id=pid,
+            corporate_action_id=ca_dem.id,
+            req=PreviewCorporateActionRequest(account_id=aid),
+        )
+        await ca_app_svc.approve_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=p_dem.id,
+            req=ApproveCorporateActionRequest(preview_sha256=p_dem.preview_sha256 or ""),
+        )
+        await ca_app_svc.apply_application(
+            user_id=uid,
+            portfolio_id=pid,
+            application_id=p_dem.id,
+            req=ApplyCorporateActionRequest(preview_sha256=p_dem.preview_sha256 or ""),
+        )
+
+        # SELL 10 child shares @ 100 on 2025-03-01 -> Sec 112A grandfathered basis = min(100, max(30, 60)) = 60/share = 600
+        await poster.post_transaction(
+            PostTransactionCommand(
+                user_id=uid,
+                portfolio_id=pid,
+                account_id=aid,
+                txn_type=TxnType.SELL,
+                trade_date=date(2025, 3, 1),
+                settlement_date=date(2025, 3, 1),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2025, 3, 1, 11, 0, tzinfo=timezone.utc),
+                currency="INR",
+                gross_amount=Decimal("1000"),
+                net_amount=Decimal("1000"),
+                source_type=SourceType.MANUAL,
+                idempotency_key="a13-112a-sell-child",
+                legs=(
+                    JournalLegInput("CASH", "DEBIT", Decimal("1000"), "INR"),
+                    JournalLegInput(
+                        "ASSET_POSITION",
+                        "CREDIT",
+                        Decimal("1000"),
+                        "INR",
+                        instrument_id=child_id,
+                        quantity=Decimal("10"),
+                        unit_price=Decimal("100"),
+                    ),
+                ),
+            )
+        )
+
+        res = await TaxLotReplayService(s).rebuild_portfolio_tax_lots(
+            user_id=uid,
+            portfolio_id=pid,
+            sec_112a_evidence_by_txn={
+                buy_res.transaction_id: Sec112AEvidence(
+                    eligible=True,
+                    fmv_2018_01_31_base=Decimal("200"),
+                    provenance_note="STT paid on pre-2018 equity buy",
+                )
+            },
+        )
+        parent_lot = (
+            await s.execute(
+                select(TaxLot).where(
+                    TaxLot.rebuild_run_id == res.rebuild_run_id,
+                    TaxLot.instrument_id == parent_id,
+                )
+            )
+        ).scalar_one()
+        child_lot = (
+            await s.execute(
+                select(TaxLot).where(
+                    TaxLot.rebuild_run_id == res.rebuild_run_id,
+                    TaxLot.instrument_id == child_id,
+                )
+            )
+        ).scalar_one()
+        assert parent_lot.fmv_2018_01_31_base == Decimal("140.0000000000")
+        assert child_lot.fmv_2018_01_31_base == Decimal("60.0000000000")
+        assert child_lot.sec_112a_eligible is True
+        assert child_lot.sec_112a_provenance == "STT paid on pre-2018 equity buy"
+
+        disp = (
+            await s.execute(
+                select(TaxLotDisposal).where(
+                    TaxLotDisposal.rebuild_run_id == res.rebuild_run_id,
+                    TaxLotDisposal.tax_lot_id == child_lot.id,
+                )
+            )
+        ).scalar_one()
+        assert disp.term_classification == "LTCG"
+        assert disp.cost_basis_base == Decimal("600.000000")
+        assert disp.realized_gain_base == Decimal("400.000000")
+
 

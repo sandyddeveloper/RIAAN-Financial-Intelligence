@@ -506,12 +506,21 @@ class TaxLotReplayService:
                     for p_idx, p_lot in enumerate(parent_pool):
                         p_cost_native_total = p_lot.remaining_qty * p_lot.unit_cost_native
                         p_cost_base_total = p_lot.remaining_qty * p_lot.unit_cost_base
+                        p_fmv_total = (
+                            p_lot.remaining_qty * p_lot.fmv_2018_01_31_base
+                            if p_lot.fmv_2018_01_31_base is not None
+                            else None
+                        )
                         p_lot.unit_cost_native = (p_lot.unit_cost_native * retain_ratio).quantize(
                             _COST_QUANT
                         )
                         p_lot.unit_cost_base = (p_lot.unit_cost_base * retain_ratio).quantize(
                             _COST_QUANT
                         )
+                        if p_lot.fmv_2018_01_31_base is not None:
+                            p_lot.fmv_2018_01_31_base = (
+                                p_lot.fmv_2018_01_31_base * retain_ratio
+                            ).quantize(_COST_QUANT)
                         if p_idx == len(parent_pool) - 1:
                             t_qty = (target_total_qty - allocated_target_qty).quantize(_QTY_QUANT)
                         else:
@@ -541,7 +550,11 @@ class TaxLotReplayService:
                                 unit_cost_base=(
                                     (p_cost_base_total * alloc_ratio) / t_qty
                                 ).quantize(_COST_QUANT),
-                                fmv_2018_01_31_base=None,
+                                fmv_2018_01_31_base=(
+                                    ((p_fmv_total * alloc_ratio) / t_qty).quantize(_COST_QUANT)
+                                    if p_fmv_total is not None
+                                    else None
+                                ),
                                 sec_112a_eligible=p_lot.sec_112a_eligible,
                                 sec_112a_provenance=p_lot.sec_112a_provenance,
                                 tax_rule_version=tax_rule_version,
