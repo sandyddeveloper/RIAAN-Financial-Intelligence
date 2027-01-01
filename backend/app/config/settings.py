@@ -87,6 +87,14 @@ class Settings(BaseSettings):
     vault_dir: str = "./data/vault"
     max_import_bytes: int = Field(default=20 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
 
+    # Local Apache Parquet market-data archive store
+    parquet_dir: str = "./data/parquet"
+    parquet_compression: Literal["zstd", "snappy", "none"] = "zstd"
+    max_parquet_export_rows: int = Field(default=250_000, ge=1, le=5_000_000)
+    max_parquet_file_bytes: int = Field(
+        default=100 * 1024 * 1024, ge=1024, le=1024 * 1024 * 1024
+    )
+
     @field_validator("api_prefix")
     @classmethod
     def _validate_api_prefix(cls, value: str) -> str:

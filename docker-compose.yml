@@ -64,6 +64,7 @@ services:
       RIAAN_RATE_LIMIT_ENABLED: ${RIAAN_RATE_LIMIT_ENABLED:-true}
       RIAAN_DB_ECHO: ${RIAAN_DB_ECHO:-false}
       RIAAN_LOG_LEVEL: ${RIAAN_LOG_LEVEL:-INFO}
+      RIAAN_PARQUET_DIR: /app/data/parquet
     ports:
       - "127.0.0.1:8000:8000"
     cap_drop:
@@ -73,6 +74,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    volumes:
+      - riaan-parquet:/app/data/parquet
     mem_limit: 256m
     cpus: 1.0
     pids_limit: 128
@@ -105,3 +108,4 @@ services:
 
 volumes:
   riaan-pgdata:
+  riaan-parquet:

@@ -7,6 +7,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -206,3 +208,94 @@ class MarketDataSyncRun(Base, UtcTimestampMixin):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class MarketDataParquetCatalog(Base, UtcTimestampMixin):
+    """Catalog index pointing to immutable, checksum-verified Parquet partition generations."""
+
+    __tablename__ = "market_data_parquet_catalog"
+    __table_args__ = (
+        CheckConstraint(
+            "dataset_kind IN ('PRICES', 'FX_RATES')",
+            name="ck_md_parquet_valid_dataset_kind",
+        ),
+        CheckConstraint(
+            "interval IS NULL OR interval IN ('1D', '1H', 'SPOT', 'NAV')",
+            name="ck_md_parquet_valid_interval",
+        ),
+        CheckConstraint(
+            "rate_type IS NULL OR rate_type IN ('REFERENCE_EOD', 'SPOT', 'MANUAL', 'INVERSE_DERIVED')",
+            name="ck_md_parquet_valid_rate_type",
+        ),
+        CheckConstraint(
+            "(dataset_kind = 'PRICES' AND instrument_id IS NOT NULL "
+            "AND interval IS NOT NULL AND rate_type IS NULL "
+            "AND base_currency IS NULL AND quote_currency IS NULL) OR "
+            "(dataset_kind = 'FX_RATES' AND instrument_id IS NULL "
+            "AND interval IS NULL AND rate_type IS NOT NULL AND is_adjusted = false "
+            "AND base_currency IS NOT NULL AND quote_currency IS NOT NULL "
+            "AND base_currency <> quote_currency)",
+            name="ck_md_parquet_partition_identity",
+        ),
+        CheckConstraint("partition_year BETWEEN 1900 AND 2200", name="ck_md_parquet_valid_year"),
+        CheckConstraint("file_sha256 ~ '^[0-9a-f]{64}$'", name="ck_md_parquet_sha256_hex"),
+        CheckConstraint("file_size_bytes >= 0", name="ck_md_parquet_non_neg_size"),
+        CheckConstraint("row_count > 0", name="ck_md_parquet_pos_rows"),
+        CheckConstraint("max_date >= min_date", name="ck_md_parquet_valid_dates"),
+        CheckConstraint("max_timestamp >= min_timestamp", name="ck_md_parquet_valid_timestamps"),
+        UniqueConstraint("relative_path", name="uq_md_parquet_rel_path"),
+        Index(
+            "uq_md_parquet_prices_part",
+            "instrument_id",
+            "provider_id",
+            "interval",
+            "is_adjusted",
+            "partition_year",
+            unique=True,
+            postgresql_where=text("dataset_kind = 'PRICES'"),
+        ),
+        Index(
+            "uq_md_parquet_fx_part",
+            "base_currency",
+            "quote_currency",
+            "provider_id",
+            "rate_type",
+            "partition_year",
+            unique=True,
+            postgresql_where=text("dataset_kind = 'FX_RATES'"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    dataset_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    instrument_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("financial_instruments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    base_currency: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    quote_currency: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    provider_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("data_providers.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    interval: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    rate_type: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    is_adjusted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    partition_year: Mapped[int] = mapped_column(Integer, nullable=False)
+    generation_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    relative_path: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    file_size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    row_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    min_date: Mapped[date] = mapped_column(Date, nullable=False)
+    max_date: Mapped[date] = mapped_column(Date, nullable=False)
+    min_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    max_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    schema_version: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="v1", server_default=text("'v1'")
+    )
+    source_snapshot_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

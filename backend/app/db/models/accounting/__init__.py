@@ -22,6 +22,7 @@ from app.db.models.accounting.ledger import (
     TransactionFee,
 )
 from app.db.models.accounting.market_data_providers import (
+    MarketDataParquetCatalog,
     MarketDataProbeReservation,
     MarketDataProviderCredential,
     MarketDataSyncRun,
@@ -53,6 +54,7 @@ __all__ = [
     "FinancialInstrument",
     "ImportRecord",
     "InstrumentIdentifier",
+    "MarketDataParquetCatalog",
     "MarketDataProbeReservation",
     "MarketDataProviderCredential",
     "MarketDataSyncRun",

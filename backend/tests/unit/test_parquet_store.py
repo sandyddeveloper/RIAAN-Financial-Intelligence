@@ -1,0 +1,318 @@
+"""Unit tests for Stage A7.1 Arrow schemas, Decimal precision, path safety, and immutable generations."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import tempfile
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from app.accounting.errors import InvalidFinancialValueError
+from app.accounting.services.parquet_store import (
+    FX_RATES_PARQUET_SCHEMA_V1,
+    PRICES_PARQUET_SCHEMA_V1,
+    ParquetFxRow,
+    ParquetMarketDataStore,
+    ParquetPriceRow,
+)
+from app.db.models.accounting import CurrencyExchangeRate, PriceHistory
+
+pytestmark = pytest.mark.unit
+
+
+def test_arrow_schemas_match_orm_decimal_precision_and_scale() -> None:
+    price_cols = PriceHistory.__table__.columns
+    for col_name in ("open_price", "high_price", "low_price", "close_price"):
+        sa_type = price_cols[col_name].type
+        arrow_field = PRICES_PARQUET_SCHEMA_V1.field(col_name)
+        assert isinstance(arrow_field.type, pa.Decimal128Type)
+        assert arrow_field.type.precision == sa_type.precision
+        assert arrow_field.type.scale == sa_type.scale
+
+    vol_sa = price_cols["volume"].type
+    vol_arrow = PRICES_PARQUET_SCHEMA_V1.field("volume")
+    assert isinstance(vol_arrow.type, pa.Decimal128Type)
+    assert vol_arrow.type.precision == vol_sa.precision == 28
+    assert vol_arrow.type.scale == vol_sa.scale == 6
+
+    fx_cols = CurrencyExchangeRate.__table__.columns
+    rate_sa = fx_cols["rate"].type
+    rate_arrow = FX_RATES_PARQUET_SCHEMA_V1.field("rate")
+    assert isinstance(rate_arrow.type, pa.Decimal128Type)
+    assert rate_arrow.type.precision == rate_sa.precision == 20
+    assert rate_arrow.type.scale == rate_sa.scale == 10
+
+
+def test_parquet_price_and_fx_roundtrip_and_raw_adjusted_separation() -> None:
+    inst_id = uuid4()
+    prov_id = uuid4()
+    quote_digest = hashlib.sha256(b"canonical-quote-1").hexdigest()
+    now_utc = datetime(2025, 1, 15, 10, 0, 0, tzinfo=timezone.utc)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        store = ParquetMarketDataStore(tmp_dir)
+        p_rows = [
+            ParquetPriceRow(
+                instrument_id=inst_id,
+                provider_id=prov_id,
+                price_date=date(2025, 1, 16),
+                price_timestamp=datetime(2025, 1, 16, 10, 0, 0, tzinfo=timezone.utc),
+                interval="1D",
+                price_type="EOD_CLOSE",
+                is_adjusted=False,
+                open_price=Decimal("1234.5678901234"),
+                high_price=Decimal("1250.0000000000"),
+                low_price=Decimal("1220.1234567890"),
+                close_price=Decimal("1245.9876543210"),
+                volume=Decimal("12345678.123456"),
+                currency="INR",
+                checksum_sha256=quote_digest,
+                fetched_at=now_utc,
+                row_id=2,
+            ),
+            ParquetPriceRow(
+                instrument_id=inst_id,
+                provider_id=prov_id,
+                price_date=date(2025, 1, 15),
+                price_timestamp=datetime(2025, 1, 15, 10, 0, 0, tzinfo=timezone.utc),
+                interval="1D",
+                price_type="EOD_CLOSE",
+                is_adjusted=False,
+                open_price=None,
+                high_price=None,
+                low_price=None,
+                close_price=Decimal("1230.0000000001"),
+                volume=None,
+                currency="INR",
+                checksum_sha256=quote_digest,
+                fetched_at=now_utc,
+                row_id=1,
+            ),
+        ]
+        art_raw = store.write_price_generation(
+            instrument_id=inst_id,
+            provider_id=prov_id,
+            interval="1D",
+            is_adjusted=False,
+            partition_year=2025,
+            rows=p_rows,
+        )
+        assert art_raw.relative_path.startswith(f"prices/raw/1D/{inst_id}/2025/gen_")
+        assert art_raw.row_count == 2
+        assert art_raw.min_date == date(2025, 1, 15)
+        assert art_raw.max_date == date(2025, 1, 16)
+
+        read_back = store.read_price_generation(
+            relative_path=art_raw.relative_path,
+            expected_sha256=art_raw.file_sha256,
+        )
+        # Deterministically sorted ascending by date/timestamp
+        assert [r.price_date for r in read_back] == [date(2025, 1, 15), date(2025, 1, 16)]
+        assert read_back[0].close_price == Decimal("1230.0000000001")
+        assert read_back[1].close_price == Decimal("1245.9876543210")
+        assert read_back[1].volume == Decimal("12345678.123456")
+        assert read_back[1].checksum_sha256 == quote_digest
+
+        # Adjusted generation lives in separate directory
+        adj_rows = [
+            ParquetPriceRow(
+                instrument_id=inst_id,
+                provider_id=prov_id,
+                price_date=date(2025, 1, 15),
+                price_timestamp=datetime(2025, 1, 15, 10, 0, 0, tzinfo=timezone.utc),
+                interval="1D",
+                price_type="EOD_CLOSE",
+                is_adjusted=True,
+                open_price=None,
+                high_price=None,
+                low_price=None,
+                close_price=Decimal("615.0000000000"),
+                volume=None,
+                currency="INR",
+                checksum_sha256=quote_digest,
+                fetched_at=now_utc,
+            )
+        ]
+        art_adj = store.write_price_generation(
+            instrument_id=inst_id,
+            provider_id=prov_id,
+            interval="1D",
+            is_adjusted=True,
+            partition_year=2025,
+            rows=adj_rows,
+        )
+        assert art_adj.relative_path.startswith(f"prices/adjusted/1D/{inst_id}/2025/gen_")
+
+        fx_art = store.write_fx_generation(
+            base_currency="USD",
+            quote_currency="INR",
+            provider_id=prov_id,
+            rate_type="REFERENCE_EOD",
+            partition_year=2025,
+            rows=[
+                ParquetFxRow(
+                    base_currency="USD",
+                    quote_currency="INR",
+                    rate_date=date(2025, 1, 15),
+                    rate_timestamp=datetime(2025, 1, 15, 7, 30, 0, tzinfo=timezone.utc),
+                    provider_id=prov_id,
+                    rate_type="REFERENCE_EOD",
+                    rate=Decimal("86.1234567890"),
+                    fetched_at=now_utc,
+                )
+            ],
+        )
+        assert fx_art.relative_path.startswith("fx/USD_INR/REFERENCE_EOD/2025/gen_")
+        fx_back = store.read_fx_generation(
+            relative_path=fx_art.relative_path, expected_sha256=fx_art.file_sha256
+        )
+        assert fx_back[0].rate == Decimal("86.1234567890")
+
+
+def test_parquet_checksum_mismatch_missing_file_and_orphan_cleanup() -> None:
+    inst_id = uuid4()
+    prov_id = uuid4()
+    quote_digest = hashlib.sha256(b"q").hexdigest()
+    now_utc = datetime(2025, 1, 15, 10, 0, 0, tzinfo=timezone.utc)
+    row = ParquetPriceRow(
+        instrument_id=inst_id,
+        provider_id=prov_id,
+        price_date=date(2025, 1, 15),
+        price_timestamp=now_utc,
+        interval="1D",
+        price_type="EOD_CLOSE",
+        is_adjusted=False,
+        open_price=None,
+        high_price=None,
+        low_price=None,
+        close_price=Decimal("100.0000000000"),
+        volume=None,
+        currency="INR",
+        checksum_sha256=quote_digest,
+        fetched_at=now_utc,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        store = ParquetMarketDataStore(tmp_dir)
+        art1 = store.write_price_generation(
+            instrument_id=inst_id,
+            provider_id=prov_id,
+            interval="1D",
+            is_adjusted=False,
+            partition_year=2025,
+            rows=[row],
+        )
+        art2 = store.write_price_generation(
+            instrument_id=inst_id,
+            provider_id=prov_id,
+            interval="1D",
+            is_adjusted=False,
+            partition_year=2025,
+            rows=[row],
+        )
+        assert art1.relative_path != art2.relative_path
+
+        # Checksum mismatch fails closed
+        with pytest.raises(InvalidFinancialValueError, match="checksum mismatch"):
+            store.read_price_generation(
+                relative_path=art2.relative_path, expected_sha256="0" * 64
+            )
+
+        # Missing file fails closed
+        with pytest.raises(InvalidFinancialValueError, match="missing"):
+            store.read_price_generation(
+                relative_path="prices/raw/1D/missing/2025/gen_none.parquet",
+                expected_sha256=art2.file_sha256,
+            )
+
+        # Orphan cleanup removes only unreferenced art1, preserving art2
+        removed = store.cleanup_orphan_generations(
+            referenced_relative_paths={art2.relative_path}
+        )
+        assert removed == 1
+        assert not (Path(tmp_dir) / art1.relative_path).exists()
+        assert (Path(tmp_dir) / art2.relative_path).exists()
+
+
+def test_parquet_path_containment_and_failed_write_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inst_id = uuid4()
+    prov_id = uuid4()
+    quote_digest = hashlib.sha256(b"q").hexdigest()
+    now_utc = datetime(2025, 1, 15, 10, 0, 0, tzinfo=timezone.utc)
+    row = ParquetPriceRow(
+        instrument_id=inst_id,
+        provider_id=prov_id,
+        price_date=date(2025, 1, 15),
+        price_timestamp=now_utc,
+        interval="1D",
+        price_type="EOD_CLOSE",
+        is_adjusted=False,
+        open_price=None,
+        high_price=None,
+        low_price=None,
+        close_price=Decimal("100.0000000000"),
+        volume=None,
+        currency="INR",
+        checksum_sha256=quote_digest,
+        fetched_at=now_utc,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        store = ParquetMarketDataStore(tmp_dir, max_file_bytes=10)
+        # Exceeding max_file_bytes cleans up .tmp and leaves no partial .parquet
+        with pytest.raises(InvalidFinancialValueError, match="max_file_bytes"):
+            store.write_price_generation(
+                instrument_id=inst_id,
+                provider_id=prov_id,
+                interval="1D",
+                is_adjusted=False,
+                partition_year=2025,
+                rows=[row],
+            )
+        assert list(Path(tmp_dir).rglob("*.parquet")) == []
+
+        # Simulated write failure cleans up .tmp
+        def _boom(*_args, **_kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(pq, "write_table", _boom)
+        store_ok = ParquetMarketDataStore(tmp_dir)
+        with pytest.raises(OSError, match="disk full"):
+            store_ok.write_price_generation(
+                instrument_id=inst_id,
+                provider_id=prov_id,
+                interval="1D",
+                is_adjusted=False,
+                partition_year=2025,
+                rows=[row],
+            )
+        assert list(Path(tmp_dir).rglob("*.parquet")) == []
+
+        # Path traversal / absolute / backslash / NUL rejection
+        for bad_path in (
+            "../escape.parquet",
+            "/abs/path.parquet",
+            "prices\\raw\\a.parquet",
+            "prices/raw\x00/a.parquet",
+            "C:/prices/a.parquet",
+        ):
+            with pytest.raises(InvalidFinancialValueError):
+                store_ok._resolve_safe_relative_path(bad_path)
+
+        # Symlink escape rejection (best effort where OS permits symlink creation)
+        sym_path = Path(tmp_dir) / "sym_link"
+        try:
+            os.symlink(tmp_dir, sym_path)
+        except OSError:
+            pass
+        else:
+            with pytest.raises(InvalidFinancialValueError, match="Symlink"):
+                store_ok._resolve_safe_relative_path("sym_link/file.parquet")

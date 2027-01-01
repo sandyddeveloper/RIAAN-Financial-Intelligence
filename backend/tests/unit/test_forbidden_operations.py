@@ -112,6 +112,7 @@ def test_schema_contains_approved_foundation_and_core_accounting_tables() -> Non
         "market_data_probe_reservations",
         "market_data_sync_runs",
         "provider_instrument_mappings",
+        "market_data_parquet_catalog",
     }
     actual = set(Base.metadata.tables.keys())
     assert (
