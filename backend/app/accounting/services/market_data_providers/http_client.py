@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import ssl
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import SplitResult, urlsplit, urlunsplit
@@ -109,6 +110,21 @@ def _resolve_and_pin_ip(
     return validated_ips[0]
 
 
+def _is_tls_error(exc: BaseException) -> bool:
+    """Return True if a transport exception or its cause chain represents a TLS/SSL failure."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLError):
+            return True
+        msg = str(cur).lower()
+        if "ssl" in msg or "tls" in msg or "certificate" in msg:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def _parse_retry_after(headers: httpx.Headers) -> float | None:
     raw = headers.get("retry-after")
     if not raw:
@@ -203,6 +219,11 @@ class SecureProviderHttpClient:
                 failure_category="HTTP_TIMEOUT",
             ) from exc
         except httpx.TransportError as exc:
+            if _is_tls_error(exc):
+                raise ProviderTransientError(
+                    f"Provider TLS/certificate error for {safe_url}: {type(exc).__name__}",
+                    failure_category="TLS_HANDSHAKE_FAILED",
+                ) from exc
             raise ProviderTransientError(
                 f"Provider transport error for {safe_url}: {type(exc).__name__}",
                 failure_category="HTTP_TRANSPORT_ERROR",

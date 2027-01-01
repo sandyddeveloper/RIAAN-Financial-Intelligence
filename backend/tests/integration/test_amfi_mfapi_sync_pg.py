@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
+import ssl
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -18,6 +20,7 @@ from app.accounting.services.market_data_providers import (
     ProviderRateLimitError,
     ProviderResilienceCoordinator,
     ProviderSsrfBlockedError,
+    ProviderTransientError,
     SecureProviderHttpClient,
     validate_provider_capabilities,
 )
@@ -26,6 +29,7 @@ from app.db.models.accounting import (
     AssetCategory,
     FinancialInstrument,
     InstrumentIdentifier,
+    MarketDataSyncRun,
     PriceHistory,
 )
 from app.db.models.connections import DataProvider
@@ -226,12 +230,30 @@ async def test_a31_mfapi_per_scheme_rate_limit_fatal_errors_and_five_accounting_
     uid, _, i1_id, i2_id, i3_id, c1, c2, _c3 = await _seed_a31_context(db_engine)
     factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
     keyring = KeyringSecretCipher({1: Fernet.generate_key().decode("utf-8")}, primary_version=1)
-    coord = ProviderResilienceCoordinator(factory)
+    coord = ProviderResilienceCoordinator(factory, failure_threshold=50)
     svc = MarketDataSyncService(factory, keyring=keyring, resilience=coord)
 
     today_ist = datetime.now(_IST).date()
     d1 = today_ist - timedelta(days=2)
     d2 = today_ist - timedelta(days=1)
+
+    async def _reset_mfapi_provider() -> None:
+        async with factory() as s:
+            await s.execute(
+                update(DataProvider)
+                .where(DataProvider.code == "mfapi")
+                .values(
+                    circuit_state="closed",
+                    consecutive_failures=0,
+                    cooldown_until=None,
+                    rate_limit_rpm=30,
+                    rate_window_count=0,
+                    rate_window_started_at=None,
+                )
+            )
+            await s.commit()
+
+    await _reset_mfapi_provider()
     d1_str = d1.strftime("%d-%m-%Y")
     d2_str = d2.strftime("%d-%m-%Y")
     holiday_d = today_ist - timedelta(days=10)
@@ -429,3 +451,171 @@ async def test_a31_mfapi_per_scheme_rate_limit_fatal_errors_and_five_accounting_
         )
         assert len(ph_rows) >= 3
         assert all(r.interval == "NAV" and r.price_type == "NAV" and not r.is_adjusted for r in ph_rows)
+
+
+async def test_a31_rev1_dns_tls_fatal_empty_history_and_batch_deadline_pg(
+    db_engine: AsyncEngine,
+) -> None:
+    uid, _, i1_id, i2_id, _i3_id, c1, _c2, _c3 = await _seed_a31_context(db_engine)
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+    keyring = KeyringSecretCipher({1: Fernet.generate_key().decode("utf-8")}, primary_version=1)
+    coord = ProviderResilienceCoordinator(factory, failure_threshold=50)
+    svc = MarketDataSyncService(factory, keyring=keyring, resilience=coord)
+
+    today_ist = datetime.now(_IST).date()
+    d1 = today_ist - timedelta(days=2)
+    d2 = today_ist - timedelta(days=1)
+
+    async def _reset_mfapi_provider() -> None:
+        async with factory() as s:
+            await s.execute(
+                update(DataProvider)
+                .where(DataProvider.code == "mfapi")
+                .values(
+                    circuit_state="closed",
+                    consecutive_failures=0,
+                    cooldown_until=None,
+                    rate_limit_rpm=30,
+                    rate_window_count=0,
+                    rate_window_started_at=None,
+                )
+            )
+            await s.commit()
+
+    await _reset_mfapi_provider()
+
+    # 1. Valid scheme with status=SUCCESS, valid meta, and data=[] completes cleanly (not SYMBOL_NOT_FOUND)
+    empty_adapter = MfapiNavAdapter(
+        resilience=coord,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"api.mfapi.in"}),
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(
+                    200,
+                    json={"meta": {"scheme_code": c1}, "status": "SUCCESS", "data": []},
+                )
+            ),
+            dns_resolver=_public_dns,
+        ),
+    )
+    r_empty = await svc.sync_prices(
+        user_id=uid,
+        adapter=empty_adapter,
+        instrument_ids=[i1_id],
+        preferred_id_types=("amfi_code",),
+        from_date=d1,
+        to_date=d2,
+        fail_fast=False,
+    )
+    assert r_empty.status == "COMPLETED"
+    assert (
+        r_empty.requested_count,
+        r_empty.ingested_count,
+        r_empty.skipped_count,
+        r_empty.error_count,
+    ) == (0, 0, 0, 0)
+
+    # 2. DNS_RESOLUTION_FAILED with fail_fast=False must fail the sync (never PARTIAL or COMPLETED)
+    dns_adapter = MfapiNavAdapter(
+        resilience=coord,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"api.mfapi.in"}),
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={})),
+            dns_resolver=lambda _h, _p, **_: (_ for _ in ()).throw(socket.gaierror("DNS fail")),
+        ),
+    )
+    with pytest.raises(ProviderTransientError) as exc_dns:
+        await svc.sync_prices(
+            user_id=uid,
+            adapter=dns_adapter,
+            instrument_ids=[i1_id, i2_id],
+            preferred_id_types=("amfi_code",),
+            from_date=d1,
+            to_date=d2,
+            fail_fast=False,
+        )
+    assert exc_dns.value.failure_category == "DNS_RESOLUTION_FAILED"
+    async with factory() as s:
+        dns_run = await s.get(MarketDataSyncRun, getattr(exc_dns.value, "sync_run_id"))
+        assert dns_run is not None
+        assert dns_run.status == "FAILED"
+        assert dns_run.failure_category == "DNS_RESOLUTION_FAILED"
+
+    # Reset circuit/failure count before TLS check
+    await _reset_mfapi_provider()
+
+    # 3. TLS_HANDSHAKE_FAILED with fail_fast=False must fail the sync (never PARTIAL or COMPLETED)
+    def _tls_fail(_r: httpx.Request) -> httpx.Response:
+        try:
+            raise ssl.SSLError("CERTIFICATE_VERIFY_FAILED")
+        except ssl.SSLError as ssl_exc:
+            raise httpx.ConnectError("TLS failure") from ssl_exc
+
+    tls_adapter = MfapiNavAdapter(
+        resilience=coord,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"api.mfapi.in"}),
+            transport=httpx.MockTransport(_tls_fail),
+            dns_resolver=_public_dns,
+        ),
+    )
+    with pytest.raises(ProviderTransientError) as exc_tls:
+        await svc.sync_prices(
+            user_id=uid,
+            adapter=tls_adapter,
+            instrument_ids=[i1_id, i2_id],
+            preferred_id_types=("amfi_code",),
+            from_date=d1,
+            to_date=d2,
+            fail_fast=False,
+        )
+    assert exc_tls.value.failure_category == "TLS_HANDSHAKE_FAILED"
+    async with factory() as s:
+        tls_run = await s.get(MarketDataSyncRun, getattr(exc_tls.value, "sync_run_id"))
+        assert tls_run is not None
+        assert tls_run.status == "FAILED"
+        assert tls_run.failure_category == "TLS_HANDSHAKE_FAILED"
+
+    # Reset circuit/failure count before deadline check
+    await _reset_mfapi_provider()
+
+    # 4. Overall batch deadline cancels outstanding requests and marks sync FAILED (BATCH_DEADLINE_EXCEEDED)
+    cancelled_calls = 0
+
+    class _SlowBatchTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal cancelled_calls
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                cancelled_calls += 1
+                raise
+            return httpx.Response(200, json={})
+
+    deadline_adapter = MfapiNavAdapter(
+        resilience=coord,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"api.mfapi.in"}),
+            transport=_SlowBatchTransport(),
+            dns_resolver=_public_dns,
+        ),
+        max_concurrency=2,
+        batch_timeout_seconds=0.05,
+    )
+    with pytest.raises(ProviderTransientError) as exc_dl:
+        await svc.sync_prices(
+            user_id=uid,
+            adapter=deadline_adapter,
+            instrument_ids=[i1_id, i2_id],
+            preferred_id_types=("amfi_code",),
+            from_date=d1,
+            to_date=d2,
+            fail_fast=False,
+        )
+    assert exc_dl.value.failure_category == "BATCH_DEADLINE_EXCEEDED"
+    assert cancelled_calls >= 1
+    async with factory() as s:
+        dl_run = await s.get(MarketDataSyncRun, getattr(exc_dl.value, "sync_run_id"))
+        assert dl_run is not None
+        assert dl_run.status == "FAILED"
+        assert dl_run.failure_category == "BATCH_DEADLINE_EXCEEDED"

@@ -35,6 +35,9 @@ from app.accounting.services.market_data_providers.resilience import (
 
 _MFAPI_BASE = "https://api.mfapi.in/mf"
 _AMFI_CODE_RE = re.compile(r"^\d{4,10}$")
+_FATAL_TRANSIENT_CATEGORIES = frozenset(
+    {"DNS_RESOLUTION_FAILED", "TLS_HANDSHAKE_FAILED", "HTTP_TRANSPORT_ERROR"}
+)
 
 
 def parse_mfapi_scheme_payload(
@@ -58,8 +61,6 @@ def parse_mfapi_scheme_payload(
     data = payload.get("data")
     if not isinstance(meta, dict) or not meta or not isinstance(data, list):
         raise ProviderSymbolNotFoundError("MFAPI response missing scheme metadata or data list.")
-    if not data:
-        raise ProviderSymbolNotFoundError("MFAPI scheme returned empty NAV history.")
 
     by_date: dict[date, Decimal] = {}
     for entry in data:
@@ -119,12 +120,16 @@ class MfapiNavAdapter:
         resilience: ProviderResilienceCoordinator,
         http_client: SecureProviderHttpClient | None = None,
         max_concurrency: int = 5,
+        batch_timeout_seconds: float = 120.0,
     ) -> None:
+        if batch_timeout_seconds <= 0:
+            raise ValueError("batch_timeout_seconds must be positive.")
         self._resilience = resilience
         self._http = http_client or SecureProviderHttpClient(
             allowed_hosts=frozenset({"api.mfapi.in"})
         )
         self._max_concurrency = max(1, max_concurrency)
+        self._batch_timeout_seconds = float(batch_timeout_seconds)
 
     @property
     def provider_code(self) -> str:
@@ -202,15 +207,29 @@ class MfapiNavAdapter:
                     if fail_fast:
                         raise sym_err from exc
                     return [], ProviderItemError(inst_id, "SYMBOL_NOT_FOUND", str(sym_err))
-                except (ProviderSymbolNotFoundError, ProviderDataValidationError, ProviderTransientError) as exc:
+                except ProviderTransientError as exc:
+                    if fail_fast or exc.failure_category in _FATAL_TRANSIENT_CATEGORIES:
+                        raise
+                    return [], ProviderItemError(inst_id, exc.failure_category, str(exc))
+                except (ProviderSymbolNotFoundError, ProviderDataValidationError) as exc:
                     if fail_fast:
                         raise
                     return [], ProviderItemError(inst_id, exc.failure_category, str(exc))
 
         tasks = [asyncio.create_task(_fetch_one(iid, sym)) for iid, sym in symbols.items()]
         try:
-            results = await asyncio.gather(*tasks)
-        except Exception:
+            async with asyncio.timeout(self._batch_timeout_seconds):
+                results = await asyncio.gather(*tasks)
+        except TimeoutError as exc:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise ProviderTransientError(
+                f"MFAPI batch fetch exceeded overall deadline of {self._batch_timeout_seconds:.1f}s.",
+                failure_category="BATCH_DEADLINE_EXCEEDED",
+            ) from exc
+        except BaseException:
             for t in tasks:
                 if not t.done():
                     t.cancel()
