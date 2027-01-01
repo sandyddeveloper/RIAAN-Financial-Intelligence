@@ -35,6 +35,7 @@ from app.accounting.services.market_data_providers.http_client import (
     validate_resolved_ip,
 )
 from app.accounting.services.market_data_providers.mfapi import MfapiNavAdapter
+from app.accounting.services.market_data_providers.nse_bhavcopy import NseBhavcopyAdapter
 from app.accounting.services.market_data_providers.provider_service import (
     MarketDataProviderManagementService,
 )
@@ -56,6 +57,9 @@ from app.accounting.services.market_data_providers.sync_service import (
     MarketDataSyncService,
     SyncRunResult,
 )
+from app.accounting.services.market_data_providers.yfinance_equity import (
+    YfinanceEquityAdapter,
+)
 
 __all__ = [
     "AmbiguousIdentifierError",
@@ -70,6 +74,7 @@ __all__ = [
     "MfapiNavAdapter",
     "NormalizedFxQuote",
     "NormalizedPriceQuote",
+    "NseBhavcopyAdapter",
     "PriceBatchResult",
     "ProviderAuthError",
     "ProviderCircuitOpenError",
@@ -89,6 +94,7 @@ __all__ = [
     "SecureProviderHttpClient",
     "SyncRunFailedError",
     "SyncRunResult",
+    "YfinanceEquityAdapter",
     "compute_quote_payload_sha256",
     "sanitize_provider_error_summary",
     "validate_outbound_https_url",

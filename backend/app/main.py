@@ -12,9 +12,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.accounting.services.market_data_providers.amfi import AmfiNavAdapter
 from app.accounting.services.market_data_providers.credentials import KeyringSecretCipher
 from app.accounting.services.market_data_providers.mfapi import MfapiNavAdapter
+from app.accounting.services.market_data_providers.nse_bhavcopy import NseBhavcopyAdapter
 from app.accounting.services.market_data_providers.registry import MarketDataAdapterRegistry
 from app.accounting.services.market_data_providers.resilience import (
     ProviderResilienceCoordinator,
+)
+from app.accounting.services.market_data_providers.yfinance_equity import (
+    YfinanceEquityAdapter,
 )
 from app.api.v1 import api_v1_router
 from app.config.settings import Settings, get_settings
@@ -66,12 +70,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.provider_keyring = _build_provider_keyring(cfg)
         registry = MarketDataAdapterRegistry()
         init_db(cfg)
+        resilience = ProviderResilienceCoordinator(get_session_factory())
         registry.register(AmfiNavAdapter())
-        registry.register(
-            MfapiNavAdapter(
-                resilience=ProviderResilienceCoordinator(get_session_factory())
-            )
-        )
+        registry.register(MfapiNavAdapter(resilience=resilience))
+        registry.register(NseBhavcopyAdapter(resilience=resilience))
+        registry.register(YfinanceEquityAdapter(resilience=resilience))
         app.state.market_data_adapter_registry = registry
         try:
             yield

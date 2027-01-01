@@ -62,8 +62,21 @@ _MAX_LOOKBACK_BY_GROUP: dict[str, int] = {
 }
 
 
+_PRICE_TYPE_RANK: dict[str, int] = {
+    "EOD_CLOSE": 4,
+    "NAV": 4,
+    "SPOT": 3,
+    "DELAYED": 2,
+    "MANUAL": 1,
+}
+
+
 def _provider_rank(code: str) -> int:
     return _PROVIDER_PRIORITY.get(code, 50)
+
+
+def _price_type_rank(price_type: str) -> int:
+    return _PRICE_TYPE_RANK.get(price_type, 0)
 
 
 class PortfolioValuationService:
@@ -488,6 +501,7 @@ class PortfolioValuationService:
             key=lambda item: (
                 item[0].price_date,
                 _provider_rank(item[1]),
+                _price_type_rank(item[0].price_type),
                 item[0].price_timestamp,
                 item[0].id,
             ),
