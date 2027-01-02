@@ -98,6 +98,21 @@ def classify_vda_transfer_194s(
             "Verified internal/self-custody movement with beneficial_ownership_changed=False.",
         )
 
+    # C-41: Require traceable supporting evidence (cannot trust uncorroborated manual metadata)
+    source_type = str(record.get("source_type") or "").strip().lower()
+    import_id = record.get("import_id")
+    evidence_ref = str(record.get("supporting_evidence_ref") or "").strip()
+    has_traceable_evidence = bool(
+        import_id is not None
+        or evidence_ref
+        or source_type in {"broker_sync", "cas_cams", "cas_kfintech", "cas_nsdl_cdsl"}
+    )
+    if not has_traceable_evidence:
+        return (
+            "indeterminate",
+            "Asserted transaction metadata lacks traceable supporting evidence (import/broker/document ref).",
+        )
+
     # Exchange withdrawals without verified beneficial-ownership/counterparty evidence stay indeterminate
     if txn_type in {"exchange_withdrawal", "withdrawal"} and beneficial_changed is not True:
         return (
@@ -106,6 +121,7 @@ def classify_vda_transfer_194s(
         )
 
     # Qualifying transfer requires complete legal-party, residency, classification, & consideration evidence
+    # matching persisted ledger amount when provided.
     if (
         beneficial_changed is True
         and transferor
@@ -118,10 +134,16 @@ def classify_vda_transfer_194s(
     ):
         try:
             cons_dec = Decimal(str(raw_consideration))
+            ledger_amt = record.get("ledger_gross_inr")
+            if ledger_amt is not None and abs(Decimal(str(ledger_amt)) - cons_dec) > Decimal("0.01"):
+                return (
+                    "indeterminate",
+                    "Asserted consideration contradicts persisted ledger transaction amount.",
+                )
             if cons_dec > Decimal("0"):
                 return (
                     "qualifying_transfer_for_consideration",
-                    "Verified transfer of beneficial ownership for positive consideration with complete legal-party provenance.",
+                    "Verified transfer of beneficial ownership for positive consideration with traceable evidence.",
                 )
         except Exception:
             pass
@@ -194,6 +216,8 @@ def evaluate_vda_194s_aggregation(
                 "classification": cls_status,
                 "classifier_rule_version": CLASSIFIER_194S_VERSION,
                 "provenance": rec.get("source_type"),
+                "supporting_evidence_ref": rec.get("supporting_evidence_ref"),
+                "import_id": str(rec["import_id"]) if rec.get("import_id") is not None else None,
                 "rationale": reason,
             }
         )
@@ -314,13 +338,18 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
             ).all()
             inst_map = {inst.id: (inst, cat) for inst, cat in rows}
 
-        # Compute market values strictly from authoritative PositionSnapshot.market_value_base;
-        # never substitute cost basis when market price or FX is missing/stale.
+        # C-42: Compute market values strictly from authoritative PositionSnapshot.market_value_base;
+        # never substitute cost basis and never present concentration/HHI as authoritative when
+        # holdings are missing from the denominator or valuation dates/currencies are inconsistent.
         limitations: list[str] = []
         valued_items: list[tuple[PositionSnapshot, FinancialInstrument | None, AssetCategory | None, Decimal]] = []
-        unvalued_symbols: list[str] = []
+        incomplete_positions: list[str] = []
         total_mv = Decimal("0")
+        as_of_dates: set[date] = set()
+        base_currencies: set[str] = set()
         for s in snap_rows:
+            as_of_dates.add(s.as_of_date)
+            base_currencies.add(s.base_currency)
             pair = inst_map.get(s.instrument_id)
             inst = pair[0] if pair else None
             cat = pair[1] if pair else None
@@ -330,7 +359,7 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
                 or s.valuation_status == "INCOMPLETE"
             ):
                 sym = inst.canonical_symbol if inst else str(s.instrument_id)
-                unvalued_symbols.append(sym)
+                incomplete_positions.append(sym)
                 continue
             mv = Decimal(str(s.market_value_base))
             if mv < Decimal("0"):
@@ -338,35 +367,41 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
             total_mv += mv
             valued_items.append((s, inst, cat, mv))
 
-        if unvalued_symbols:
+        consistent_context = len(as_of_dates) <= 1 and len(base_currencies) <= 1
+        if not consistent_context:
             limitations.append(
-                f"Authoritative market value/FX unavailable or incomplete for: {', '.join(sorted(unvalued_symbols))}; cost basis was not substituted."
+                "Position snapshots span inconsistent valuation dates or base currencies; concentration metrics unavailable."
+            )
+        if incomplete_positions:
+            limitations.append(
+                f"Authoritative market value/FX unavailable or incomplete for: {', '.join(sorted(incomplete_positions))}; portfolio-wide concentration and HHI marked unavailable."
             )
 
+        concentration_complete = (
+            consistent_context and not incomplete_positions and total_mv > Decimal("0")
+        )
         items: list[dict[str, Any]] = []
         hhi = Decimal("0")
         concentration_flags: list[dict[str, Any]] = []
         for s, inst, cat, mv in valued_items:
             asset_group = (cat.asset_group if cat else "unknown").lower()
             asset_class = (cat.code if cat else "unknown").lower()
-            weight_pct = (
-                (mv / total_mv * Decimal("100")).quantize(Decimal("0.01"))
-                if total_mv > Decimal("0")
-                else Decimal("0")
-            )
-            w_frac = weight_pct / Decimal("100")
-            hhi += w_frac * w_frac
-            # Single-stock equity concentration threshold applies ONLY to equity instruments
-            if asset_group in _EQUITY_ASSET_GROUPS and weight_pct > EQUITY_CONCENTRATION_THRESHOLD_PCT:
-                concentration_flags.append(
-                    {
-                        "instrument_id": str(s.instrument_id),
-                        "symbol": inst.canonical_symbol if inst else None,
-                        "asset_class": asset_class,
-                        "weight_pct": str(weight_pct),
-                        "threshold_pct": str(EQUITY_CONCENTRATION_THRESHOLD_PCT),
-                    }
-                )
+            weight_pct_str: str | None = None
+            if concentration_complete:
+                weight_pct = (mv / total_mv * Decimal("100")).quantize(Decimal("0.01"))
+                weight_pct_str = str(weight_pct)
+                w_frac = weight_pct / Decimal("100")
+                hhi += w_frac * w_frac
+                if asset_group in _EQUITY_ASSET_GROUPS and weight_pct > EQUITY_CONCENTRATION_THRESHOLD_PCT:
+                    concentration_flags.append(
+                        {
+                            "instrument_id": str(s.instrument_id),
+                            "symbol": inst.canonical_symbol if inst else None,
+                            "asset_class": asset_class,
+                            "weight_pct": weight_pct_str,
+                            "threshold_pct": str(EQUITY_CONCENTRATION_THRESHOLD_PCT),
+                        }
+                    )
             items.append(
                 {
                     "instrument_id": str(s.instrument_id),
@@ -374,18 +409,22 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
                     "asset_group": asset_group,
                     "asset_class": asset_class,
                     "currency": s.base_currency,
+                    "as_of_date": s.as_of_date.isoformat(),
                     "quantity": str(s.quantity),
                     "market_value_base": str(mv),
                     "freshness_status": s.freshness_status,
-                    "weight_pct": str(weight_pct),
+                    "weight_pct": weight_pct_str,
                 }
             )
         return {
             "holdings_count": len(snap_rows),
             "valued_holdings_count": len(valued_items),
-            "total_market_value_inr": str(total_mv),
+            "incomplete_positions": sorted(incomplete_positions),
+            "concentration_status": "complete" if concentration_complete else "unavailable",
+            "total_market_value_inr": str(total_mv) if concentration_complete else None,
+            "valued_subtotal_inr": str(total_mv),
             "valuation_total_market_value_base": str(val.total_market_value) if val else None,
-            "hhi_concentration": str(hhi.quantize(Decimal("0.0001"))),
+            "hhi_concentration": str(hhi.quantize(Decimal("0.0001"))) if concentration_complete else None,
             "equity_concentration_threshold_pct": str(EQUITY_CONCENTRATION_THRESHOLD_PCT),
             "concentration_flags": concentration_flags,
             "positions": items,
@@ -494,11 +533,15 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
         trusted_records: list[dict[str, Any]] = []
         for txn, _inst in rows:
             meta = dict(txn.metadata_json or {})
+            ledger_gross_inr = Decimal(str(txn.gross_amount)) * Decimal(str(txn.fx_rate_to_base))
             trusted_records.append(
                 {
                     "transaction_id": str(txn.id),
                     "trade_date": txn.trade_date,
                     "source_type": txn.source_type,
+                    "import_id": txn.import_id,
+                    "supporting_evidence_ref": meta.get("supporting_evidence_ref") or txn.source_ref,
+                    "ledger_gross_inr": str(ledger_gross_inr),
                     "txn_type": meta.get("vda_txn_type") or txn.txn_type.lower(),
                     "beneficial_ownership_changed": meta.get("beneficial_ownership_changed"),
                     "transferor": meta.get("transferor"),

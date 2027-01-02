@@ -561,12 +561,13 @@ async def test_c1_rev1_market_value_concentration_vda_provenance_and_cancel_dag_
             user_id=user.id, portfolio_id=port.id, research_run_id=prep_tools.run.id
         )
 
-        # C-39: Market-value weights (80% RELIANCE, 20% BTC), equity-only flag, no cost-basis fallback
+        # C-42: With missing position UNPRICED, concentration/HHI must be unavailable (NOT 80%!)
         bd = (await fw.invoke(ctx=ctx, tool_name="dag_portfolio_breakdown", raw_args={})).sanitized_payload
-        assert Decimal(bd["total_market_value_inr"]) == Decimal("10000")
-        assert len(bd["concentration_flags"]) == 1
-        assert bd["concentration_flags"][0]["symbol"] == "RELIANCE"
-        assert bd["concentration_flags"][0]["weight_pct"] == "80.00"
+        assert bd["concentration_status"] == "unavailable"
+        assert bd["hhi_concentration"] is None
+        assert bd["concentration_flags"] == []
+        assert bd["incomplete_positions"] == ["UNPRICED"]
+        assert Decimal(bd["valued_subtotal_inr"]) == Decimal("10000")
         assert any("UNPRICED" in lim for lim in bd["limitations"])
 
         # C-38: Fabricated model records rejected by ToolFirewall; empty DB -> indeterminate
@@ -585,23 +586,49 @@ async def test_c1_rev1_market_value_concentration_vda_provenance_and_cancel_dag_
         ).sanitized_payload
         assert vda_res["tds_applicable"] is None
 
-    # C-40: cancel_dag_run() cancels active task and leaves ZERO nodes in 'running' status
-    prep_c40 = await orch.prepare_dag_run(
-        user_id=user.id, query_text="Cancel via cancel_dag_run.", portfolio_id=port.id
+    # Now remove UNPRICED position so all holdings are complete -> 80% RELIANCE flagged, BTC not flagged
+    async with factory() as db:
+        await db.execute(
+            text("DELETE FROM position_snapshots WHERE freshness_status = 'MISSING'")
+        )
+        await db.commit()
+    async with factory() as db:
+        reg2 = build_dag_read_only_tool_registry(db)
+        fw2 = ToolFirewall(
+            db=db,
+            registry=reg2,
+            allowed_tools=frozenset({"dag_portfolio_breakdown"}),
+            evidence_session_factory=factory,
+        )
+        bd2 = (await fw2.invoke(ctx=ctx, tool_name="dag_portfolio_breakdown", raw_args={})).sanitized_payload
+        assert bd2["concentration_status"] == "complete"
+        assert Decimal(bd2["total_market_value_inr"]) == Decimal("10000")
+        assert len(bd2["concentration_flags"]) == 1
+        assert bd2["concentration_flags"][0]["symbol"] == "RELIANCE"
+        assert bd2["concentration_flags"][0]["weight_pct"] == "80.00"
+
+    # C-43: Cross-process cancellation via a SEPARATE orchestrator instance sharing PostgreSQL
+    orch_cancel = DagResearchOrchestrator(
+        session_factory=factory,
+        settings=settings,
+        keyring=keyring,
     )
-    run_task = asyncio.create_task(orch.execute_prepared_dag(prep_c40))
+    prep_c43 = await orch.prepare_dag_run(
+        user_id=user.id, query_text="Cross-process cancel.", portfolio_id=port.id
+    )
+    run_task = asyncio.create_task(orch.execute_prepared_dag(prep_c43))
     await asyncio.sleep(0.15)
-    status_after, won = await orch.cancel_dag_run(run_id=prep_c40.run.id, user_id=user.id)
+    status_after, won = await orch_cancel.cancel_dag_run(run_id=prep_c43.run.id, user_id=user.id)
     assert won is True
     assert status_after == "cancelled"
     with pytest.raises(asyncio.CancelledError):
-        await run_task
+        await asyncio.wait_for(run_task, timeout=2.0)
 
     async with factory() as db:
         nodes = (
             await db.execute(
                 select(SpecialistNodeRun).where(
-                    SpecialistNodeRun.research_run_id == prep_c40.run.id
+                    SpecialistNodeRun.research_run_id == prep_c43.run.id
                 )
             )
         ).scalars().all()

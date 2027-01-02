@@ -301,7 +301,16 @@ class DagResearchOrchestrator:
         final_recommendation: dict[str, Any] | None = None
         cloud_sem = asyncio.Semaphore(prepared.max_parallel_cloud)
         deadline_mono = time.monotonic() + prepared.global_timeout_seconds
-        self._active_runs[run.id] = (asyncio.current_task(), prepared.cancel_requested)
+        main_task = asyncio.current_task()
+        self._active_runs[run.id] = (main_task, prepared.cancel_requested)
+        watcher_task = asyncio.create_task(
+            self._watch_db_cancellation(
+                run_id=run.id,
+                user_id=run.user_id,
+                main_task=main_task,
+                cancel_requested=prepared.cancel_requested,
+            )
+        )
 
         try:
             remaining_global = deadline_mono - time.monotonic()
@@ -476,7 +485,33 @@ class DagResearchOrchestrator:
                 completed_at=completed_at,
             )
         finally:
+            watcher_task.cancel()
+            await asyncio.gather(watcher_task, return_exceptions=True)
             self._active_runs.pop(run.id, None)
+
+    async def _watch_db_cancellation(
+        self,
+        *,
+        run_id: UUID,
+        user_id: UUID,
+        main_task: asyncio.Task[Any] | None,
+        cancel_requested: asyncio.Event,
+        poll_interval: float = 0.1,
+    ) -> None:
+        """C-43: Poll persisted ResearchRun.status so cross-process cancel_dag_run terminates execution."""
+        while not cancel_requested.is_set():
+            await asyncio.sleep(poll_interval)
+            try:
+                if await self._is_parent_cancelled(run_id=run_id, user_id=user_id):
+                    cancel_requested.set()
+                    if main_task is not None and not main_task.done():
+                        main_task.cancel()
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Transient read error should not crash execution; retry on next poll interval.
+                continue
 
     @staticmethod
     def _flatten_exception_group(eg: BaseExceptionGroup[BaseException]) -> list[BaseException]:
