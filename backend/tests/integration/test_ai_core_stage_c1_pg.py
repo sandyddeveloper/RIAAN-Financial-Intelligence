@@ -543,7 +543,7 @@ async def test_c1_rev1_market_value_concentration_vda_provenance_and_cancel_dag_
         settings=settings,
         keyring=keyring,
         llm_client_factory=lambda **_kw: _DagMockLlmClient(
-            delay_by_agent={"indian_equity_specialist": 2.0}
+            delay_by_agent={"indian_equity_specialist": 5.0}
         ),
     )
     prep_tools = await orch.prepare_dag_run(
@@ -607,20 +607,44 @@ async def test_c1_rev1_market_value_concentration_vda_provenance_and_cancel_dag_
         assert bd2["concentration_flags"][0]["symbol"] == "RELIANCE"
         assert bd2["concentration_flags"][0]["weight_pct"] == "80.00"
 
-    # C-43: Cross-process cancellation via a SEPARATE orchestrator instance sharing PostgreSQL
-    orch_cancel = DagResearchOrchestrator(
-        session_factory=factory,
-        settings=settings,
-        keyring=keyring,
-    )
+    # C-43: Separate OS process cancellation via subprocess sharing PostgreSQL
+    import subprocess
+    import sys
+
     prep_c43 = await orch.prepare_dag_run(
         user_id=user.id, query_text="Cross-process cancel.", portfolio_id=port.id
     )
     run_task = asyncio.create_task(orch.execute_prepared_dag(prep_c43))
     await asyncio.sleep(0.15)
-    status_after, won = await orch_cancel.cancel_dag_run(run_id=prep_c43.run.id, user_id=user.id)
-    assert won is True
-    assert status_after == "cancelled"
+
+    db_url = db_engine.url.render_as_string(hide_password=False)
+    cancel_script = "\n".join(
+        [
+            "import asyncio, uuid",
+            "from app.config.settings import Settings",
+            "from app.db.session import init_db, dispose_db",
+            "from app.accounting.services.market_data_providers.credentials import KeyringSecretCipher",
+            "from app.ai_core.dag.executor import DagResearchOrchestrator",
+            "async def main():",
+            f"    s = Settings(database_url={db_url!r}, encryption_master_key={settings.encryption_master_key.get_secret_value()!r}, jwt_secret_key={'j'*32!r})",
+            "    _, sf = init_db(s)",
+            "    kr = KeyringSecretCipher({1: s.encryption_master_key.get_secret_value()}, primary_version=1)",
+            "    o = DagResearchOrchestrator(session_factory=sf, settings=s, keyring=kr)",
+            f"    st, won = await o.cancel_dag_run(run_id=uuid.UUID({str(prep_c43.run.id)!r}), user_id=uuid.UUID({str(user.id)!r}))",
+            "    await dispose_db()",
+            "    assert won and st == 'cancelled', (won, st)",
+            "asyncio.run(main())",
+        ]
+    )
+    proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", cancel_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(run_task, timeout=2.0)
 

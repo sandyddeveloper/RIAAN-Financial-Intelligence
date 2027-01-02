@@ -24,6 +24,7 @@ from app.ai_core.tools.registry import ToolDefinition, ToolExecutionContext, Too
 from app.db.models.accounting import (
     AssetCategory,
     FinancialInstrument,
+    ImportRecord,
     PositionSnapshot,
     Transaction,
     TransactionEntry,
@@ -80,48 +81,40 @@ class MarketRegimeArgs(BaseModel):
 def classify_vda_transfer_194s(
     record: dict[str, Any],
 ) -> tuple[Literal["qualifying_transfer_for_consideration", "non_qualifying_transfer", "indeterminate"], str]:
-    """Server-derived tri-state Section 194S classification; never trusts model-supplied booleans."""
-    txn_type = str(record.get("txn_type") or "").strip().lower()
-    beneficial_changed = record.get("beneficial_ownership_changed")
-    transferor = str(record.get("transferor") or "").strip()
-    transferee = str(record.get("transferee") or "").strip()
-    legal_payer = str(record.get("legal_payer") or "").strip()
-    legal_payee = str(record.get("legal_payee") or "").strip()
-    payer_class = str(record.get("payer_classification") or "").strip().lower()
-    payee_residency = str(record.get("payee_residency") or "").strip().lower()
-    raw_consideration = record.get("consideration_paid_or_payable_inr")
+    """Server-derived tri-state Section 194S classification; requires verified evidence, not metadata."""
+    # C-41: Distinguish unverified metadata_json assertions from verified supporting evidence.
+    # Verified evidence must come from a persisted ImportRecord / verified_evidence payload,
+    # never from source_type labels or uncorroborated Transaction.metadata_json alone.
+    verified_evidence = record.get("verified_evidence")
+    if not isinstance(verified_evidence, dict) or not verified_evidence:
+        return (
+            "indeterminate",
+            "No verified supporting evidence record corroborates the legal nature or parties of this transaction.",
+        )
 
-    # Explicit non-qualifying evidence: internal self-custody move with zero beneficial-ownership change
+    txn_type = str(verified_evidence.get("txn_type") or "").strip().lower()
+    beneficial_changed = verified_evidence.get("beneficial_ownership_changed")
+    transferor = str(verified_evidence.get("transferor") or "").strip()
+    transferee = str(verified_evidence.get("transferee") or "").strip()
+    legal_payer = str(verified_evidence.get("legal_payer") or "").strip()
+    legal_payee = str(verified_evidence.get("legal_payee") or "").strip()
+    payer_class = str(verified_evidence.get("payer_classification") or "").strip().lower()
+    payee_residency = str(verified_evidence.get("payee_residency") or "").strip().lower()
+    raw_consideration = verified_evidence.get("consideration_paid_or_payable_inr")
+
+    # Non-qualifying check runs AFTER verified-evidence gate
     if txn_type in {"self_custody_transfer", "wallet_transfer"} and beneficial_changed is False:
         return (
             "non_qualifying_transfer",
             "Verified internal/self-custody movement with beneficial_ownership_changed=False.",
         )
 
-    # C-41: Require traceable supporting evidence (cannot trust uncorroborated manual metadata)
-    source_type = str(record.get("source_type") or "").strip().lower()
-    import_id = record.get("import_id")
-    evidence_ref = str(record.get("supporting_evidence_ref") or "").strip()
-    has_traceable_evidence = bool(
-        import_id is not None
-        or evidence_ref
-        or source_type in {"broker_sync", "cas_cams", "cas_kfintech", "cas_nsdl_cdsl"}
-    )
-    if not has_traceable_evidence:
-        return (
-            "indeterminate",
-            "Asserted transaction metadata lacks traceable supporting evidence (import/broker/document ref).",
-        )
-
-    # Exchange withdrawals without verified beneficial-ownership/counterparty evidence stay indeterminate
     if txn_type in {"exchange_withdrawal", "withdrawal"} and beneficial_changed is not True:
         return (
             "indeterminate",
             "Exchange withdrawal lacks verified beneficial-ownership transfer and counterparty evidence.",
         )
 
-    # Qualifying transfer requires complete legal-party, residency, classification, & consideration evidence
-    # matching persisted ledger amount when provided.
     if (
         beneficial_changed is True
         and transferor
@@ -138,12 +131,12 @@ def classify_vda_transfer_194s(
             if ledger_amt is not None and abs(Decimal(str(ledger_amt)) - cons_dec) > Decimal("0.01"):
                 return (
                     "indeterminate",
-                    "Asserted consideration contradicts persisted ledger transaction amount.",
+                    "Verified consideration contradicts persisted ledger transaction amount.",
                 )
             if cons_dec > Decimal("0"):
                 return (
                     "qualifying_transfer_for_consideration",
-                    "Verified transfer of beneficial ownership for positive consideration with traceable evidence.",
+                    "Verified transfer of beneficial ownership for positive consideration corroborated by evidence.",
                 )
         except Exception:
             pass
@@ -228,14 +221,15 @@ def evaluate_vda_194s_aggregation(
             limitations.append(reason)
             continue
 
+        ve = rec.get("verified_evidence") if isinstance(rec.get("verified_evidence"), dict) else {}
         key = (
-            str(rec["legal_payer"]).strip(),
-            str(rec["legal_payee"]).strip(),
-            str(rec["payee_residency"]).strip().lower(),
+            str(ve["legal_payer"]).strip(),
+            str(ve["legal_payee"]).strip(),
+            str(ve["payee_residency"]).strip().lower(),
             financial_year,
-            str(rec["payer_classification"]).strip().lower(),
+            str(ve["payer_classification"]).strip().lower(),
         )
-        cons = Decimal(str(rec["consideration_paid_or_payable_inr"]))
+        cons = Decimal(str(ve["consideration_paid_or_payable_inr"]))
         buckets[key] = buckets.get(key, Decimal("0")) + cons
         if rec.get("tds_deducted_inr") is not None:
             deducted_total += Decimal(str(rec["tds_deducted_inr"]))
@@ -323,7 +317,7 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
             )
         ).scalars().all()
         if not args.include_zero:
-            snap_rows = [s for s in snap_rows if Decimal(str(s.quantity)) > Decimal("0")]
+            snap_rows = [s for s in snap_rows if Decimal(str(s.quantity)) != Decimal("0")]
 
         val = await proj_svc.get_latest_valuation(user_id=ctx.user_id, portfolio_id=ctx.portfolio_id)
         inst_ids = [s.instrument_id for s in snap_rows]
@@ -355,8 +349,8 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
             cat = pair[1] if pair else None
             if (
                 s.market_value_base is None
-                or s.freshness_status == "MISSING"
-                or s.valuation_status == "INCOMPLETE"
+                or s.freshness_status not in {"FRESH", "DELAYED"}
+                or s.valuation_status != "COMPLETE"
             ):
                 sym = inst.canonical_symbol if inst else str(s.instrument_id)
                 incomplete_positions.append(sym)
@@ -530,29 +524,36 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
             )
         ).all()
 
+        import_rec_ids = [txn.import_record_id for txn, _inst in rows if txn.import_record_id is not None]
+        import_rec_map: dict[Any, ImportRecord] = {}
+        if import_rec_ids:
+            ir_rows = (
+                await db.execute(
+                    select(ImportRecord).where(
+                        ImportRecord.id.in_(import_rec_ids),
+                        ImportRecord.user_id == ctx.user_id,
+                    )
+                )
+            ).scalars().all()
+            import_rec_map = {r.id: r for r in ir_rows}
+
         trusted_records: list[dict[str, Any]] = []
         for txn, _inst in rows:
             meta = dict(txn.metadata_json or {})
             ledger_gross_inr = Decimal(str(txn.gross_amount)) * Decimal(str(txn.fx_rate_to_base))
+            ir = import_rec_map.get(txn.import_record_id) if txn.import_record_id else None
+            # Only ImportRecord.normalized_payload is treated as verified external evidence;
+            # Transaction.metadata_json alone is NOT treated as verified legal evidence.
+            verified_ev = dict(ir.normalized_payload) if (ir is not None and isinstance(ir.normalized_payload, dict)) else None
             trusted_records.append(
                 {
                     "transaction_id": str(txn.id),
                     "trade_date": txn.trade_date,
                     "source_type": txn.source_type,
                     "import_id": txn.import_id,
-                    "supporting_evidence_ref": meta.get("supporting_evidence_ref") or txn.source_ref,
+                    "supporting_evidence_ref": str(ir.id) if ir is not None else None,
                     "ledger_gross_inr": str(ledger_gross_inr),
-                    "txn_type": meta.get("vda_txn_type") or txn.txn_type.lower(),
-                    "beneficial_ownership_changed": meta.get("beneficial_ownership_changed"),
-                    "transferor": meta.get("transferor"),
-                    "transferee": meta.get("transferee"),
-                    "legal_payer": meta.get("legal_payer"),
-                    "legal_payee": meta.get("legal_payee"),
-                    "payer_classification": meta.get("payer_classification"),
-                    "payee_residency": meta.get("payee_residency"),
-                    "consideration_paid_or_payable_inr": meta.get(
-                        "consideration_paid_or_payable_inr"
-                    ),
+                    "verified_evidence": verified_ev,
                     "tds_deducted_inr": meta.get("tds_deducted_inr"),
                     "tds_deposited_confirmed": meta.get("tds_deposited_confirmed"),
                 }

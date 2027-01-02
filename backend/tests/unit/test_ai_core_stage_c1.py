@@ -199,49 +199,65 @@ def test_contextual_prose_scanner_adversarial_cases() -> None:
 
 
 def test_section_194s_server_derived_tri_state_classifier() -> None:
-    # 1) Self-custody transfer excluded
+    # 1) Verified self-custody transfer excluded
     s1, _ = classify_vda_transfer_194s(
         {
-            "txn_type": "self_custody_transfer",
-            "beneficial_ownership_changed": False,
+            "verified_evidence": {
+                "txn_type": "self_custody_transfer",
+                "beneficial_ownership_changed": False,
+            },
             "legal_transfer_for_consideration": True,  # untrusted flag cannot override!
         }
     )
     assert s1 == "non_qualifying_transfer"
 
+    # 1b) Unverified self-custody claim without verified_evidence -> indeterminate (C-41)
+    s1_unverified, _ = classify_vda_transfer_194s(
+        {
+            "txn_type": "self_custody_transfer",
+            "beneficial_ownership_changed": False,
+        }
+    )
+    assert s1_unverified == "indeterminate"
+
     # 2) Exchange withdrawal without beneficial ownership proof -> indeterminate
     s2, _ = classify_vda_transfer_194s(
         {
-            "txn_type": "exchange_withdrawal",
+            "verified_evidence": {
+                "txn_type": "exchange_withdrawal",
+                "beneficial_ownership_changed": None,
+            },
             "legal_transfer_for_consideration": True,
         }
     )
     assert s2 == "indeterminate"
 
-    # 3) Documented sale for consideration with traceable evidence qualifies
+    # 3) Documented sale for consideration with verified evidence qualifies
     s3, _ = classify_vda_transfer_194s(
         {
-            "txn_type": "vda_sale",
             "source_type": "broker_sync",
-            "supporting_evidence_ref": "doc:contract_123",
+            "supporting_evidence_ref": "ir-123",
             "ledger_gross_inr": "25000",
-            "beneficial_ownership_changed": True,
-            "transferor": "Alice",
-            "transferee": "Bob",
-            "legal_payer": "Bob",
-            "legal_payee": "Alice",
-            "payer_classification": "other",
-            "payee_residency": "resident",
-            "consideration_paid_or_payable_inr": "25000",
+            "verified_evidence": {
+                "txn_type": "vda_sale",
+                "beneficial_ownership_changed": True,
+                "transferor": "Alice",
+                "transferee": "Bob",
+                "legal_payer": "Bob",
+                "legal_payee": "Alice",
+                "payer_classification": "other",
+                "payee_residency": "resident",
+                "consideration_paid_or_payable_inr": "25000",
+            },
         }
     )
     assert s3 == "qualifying_transfer_for_consideration"
 
-    # 3b) Unsupported manual metadata without traceable evidence -> indeterminate (C-41)
+    # 3b) Unsupported metadata without verified_evidence -> indeterminate (C-41)
     s3_manual, _ = classify_vda_transfer_194s(
         {
+            "source_type": "broker_sync",
             "txn_type": "vda_sale",
-            "source_type": "manual",
             "beneficial_ownership_changed": True,
             "transferor": "Alice",
             "transferee": "Bob",
@@ -262,17 +278,19 @@ def test_section_194s_server_derived_tri_state_classifier() -> None:
                 "transaction_id": "tx-1",
                 "trade_date": "2025-07-15",
                 "source_type": "broker_sync",
-                "supporting_evidence_ref": "doc:contract_123",
+                "supporting_evidence_ref": "ir-123",
                 "ledger_gross_inr": "25000",
-                "txn_type": "vda_sale",
-                "beneficial_ownership_changed": True,
-                "transferor": "Alice",
-                "transferee": "Bob",
-                "legal_payer": "Bob",
-                "legal_payee": "Alice",
-                "payer_classification": "other",
-                "payee_residency": "resident",
-                "consideration_paid_or_payable_inr": "25000",
+                "verified_evidence": {
+                    "txn_type": "vda_sale",
+                    "beneficial_ownership_changed": True,
+                    "transferor": "Alice",
+                    "transferee": "Bob",
+                    "legal_payer": "Bob",
+                    "legal_payee": "Alice",
+                    "payer_classification": "other",
+                    "payee_residency": "resident",
+                    "consideration_paid_or_payable_inr": "25000",
+                },
                 "tds_deducted_inr": "0",
                 "tds_deposited_confirmed": False,
             }

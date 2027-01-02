@@ -499,18 +499,28 @@ class DagResearchOrchestrator:
         poll_interval: float = 0.1,
     ) -> None:
         """C-43: Poll persisted ResearchRun.status so cross-process cancel_dag_run terminates execution."""
+        consecutive_errors = 0
         while not cancel_requested.is_set():
             await asyncio.sleep(poll_interval)
             try:
-                if await self._is_parent_cancelled(run_id=run_id, user_id=user_id):
+                cancelled = await self._is_parent_cancelled(run_id=run_id, user_id=user_id)
+                consecutive_errors = 0
+                if cancelled:
                     cancel_requested.set()
                     if main_task is not None and not main_task.done():
                         main_task.cancel()
                     return
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                # Transient read error should not crash execution; retry on next poll interval.
+            except Exception as exc:
+                consecutive_errors += 1
+                if consecutive_errors >= 10:
+                    cancel_requested.set()
+                    if main_task is not None and not main_task.done():
+                        main_task.cancel()
+                    raise DagInfrastructureError(
+                        f"Cancellation watcher lost DB connectivity: {type(exc).__name__}"
+                    ) from exc
                 continue
 
     @staticmethod
