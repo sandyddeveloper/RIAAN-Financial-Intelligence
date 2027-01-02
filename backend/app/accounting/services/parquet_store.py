@@ -234,9 +234,26 @@ def _release_lock_fd(fd: int) -> None:
 @contextmanager
 def _blocking_coord_lock(coord_lock_path: Path) -> Iterator[None]:
     """Acquire a stable, never-unlinked coordination lock for sidecar lock lifecycle."""
+    if coord_lock_path.is_symlink():
+        raise InvalidFinancialValueError(
+            "Coordination lock path cannot be a symlink."
+        )
     coord_lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(coord_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     try:
+        fd = os.open(coord_lock_path, flags, 0o600)
+    except OSError as exc:
+        raise InvalidFinancialValueError(
+            f"Cannot safely open coordination lock {coord_lock_path.name}."
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise InvalidFinancialValueError(
+                "Coordination lock path is not a regular file."
+            )
         if os.name == "posix":
             import fcntl
 
@@ -252,15 +269,10 @@ def _blocking_coord_lock(coord_lock_path: Path) -> Iterator[None]:
 
 
 @contextmanager
-def _active_tmp_writer_lock(
-    tmp_path: Path, *, coord_lock_path: Path | None = None
-) -> Iterator[None]:
+def _active_tmp_writer_lock(tmp_path: Path, *, coord_lock_path: Path) -> Iterator[None]:
     """Hold an OS-level exclusive lock on ``tmp_path``'s sidecar ``.lock`` during write."""
     lock_path = tmp_path.with_suffix(".lock")
-    if coord_lock_path is not None:
-        with _blocking_coord_lock(coord_lock_path):
-            fd = _acquire_nonblocking_lock(lock_path)
-    else:
+    with _blocking_coord_lock(coord_lock_path):
         fd = _acquire_nonblocking_lock(lock_path)
     if fd is None:
         raise ConflictError(f"Temporary generation lock is already held: {lock_path.name}")
@@ -401,7 +413,7 @@ class ParquetMarketDataStore:
             raise ConflictError(f"Immutable generation path already exists: {rel_path}")
 
         tmp_path = dest_path.parent / f".tmp_{uuid4().hex}.parquet"
-        coord_lock_path = root / ".parquet_gc_coord.lock"
+        coord_lock_path = self._resolve_safe_relative_path(".parquet_gc_coord.lock")
         with _active_tmp_writer_lock(tmp_path, coord_lock_path=coord_lock_path):
             try:
                 with open(tmp_path, "wb") as tmp_f:
@@ -782,7 +794,7 @@ class ParquetMarketDataStore:
             removed += 1
         # Reclaim aged .lock sidecars only under the stable coordination lock while
         # verifying no active writer holds the sidecar and .parquet is absent.
-        coord_lock_path = root / ".parquet_gc_coord.lock"
+        coord_lock_path = self._resolve_safe_relative_path(".parquet_gc_coord.lock")
         for lp in sorted(root.rglob(".tmp_*.lock")):
             if lp.is_symlink():
                 continue

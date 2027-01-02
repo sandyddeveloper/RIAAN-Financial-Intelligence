@@ -470,10 +470,11 @@ def test_parquet_exact_decimal_rejection_stale_tmp_cleanup_and_tie_breakers() ->
         from app.accounting.services.parquet_store import _active_tmp_writer_lock
 
         tmp_slow = Path(tmp_dir) / "prices" / ".tmp_slow_active.parquet"
+        coord_lock = Path(tmp_dir) / ".parquet_gc_coord.lock"
         tmp_slow.write_bytes(b"in-progress")
         os.utime(tmp_slow, (old_time, old_time))
 
-        with _active_tmp_writer_lock(tmp_slow):
+        with _active_tmp_writer_lock(tmp_slow, coord_lock_path=coord_lock):
             removed_while_locked = store.cleanup_orphan_generations(
                 referenced_relative_paths={
                     art_fwd.relative_path,
@@ -500,10 +501,14 @@ def test_parquet_exact_decimal_rejection_stale_tmp_cleanup_and_tie_breakers() ->
         assert not tmp_slow.exists()
 
 
-def _mp_hold_tmp_lock(tmp_path_str: str, ready_evt: object, release_evt: object) -> None:
+def _mp_hold_tmp_lock(
+    tmp_path_str: str, coord_lock_str: str, ready_evt: object, release_evt: object
+) -> None:
     from app.accounting.services.parquet_store import _active_tmp_writer_lock
 
-    with _active_tmp_writer_lock(Path(tmp_path_str)):
+    with _active_tmp_writer_lock(
+        Path(tmp_path_str), coord_lock_path=Path(coord_lock_str)
+    ):
         ready_evt.set()  # type: ignore[attr-defined]
         release_evt.wait(timeout=10.0)  # type: ignore[attr-defined]
 
@@ -534,11 +539,12 @@ def test_parquet_multiprocess_lock_and_cleanup_race() -> None:
         os.utime(tmp_file, (old_time, old_time))
 
         ctx = multiprocessing.get_context("spawn")
+        coord_lock = Path(tmp_dir) / ".parquet_gc_coord.lock"
         ready_evt = ctx.Event()
         release_evt = ctx.Event()
         proc = ctx.Process(
             target=_mp_hold_tmp_lock,
-            args=(str(tmp_file), ready_evt, release_evt),
+            args=(str(tmp_file), str(coord_lock), ready_evt, release_evt),
             daemon=True,
         )
         proc.start()
@@ -583,7 +589,7 @@ def test_parquet_multiprocess_lock_and_cleanup_race() -> None:
         release_evt2 = ctx.Event()
         proc2 = ctx.Process(
             target=_mp_hold_tmp_lock,
-            args=(str(pre_tmp), ready_evt2, release_evt2),
+            args=(str(pre_tmp), str(coord_lock), ready_evt2, release_evt2),
             daemon=True,
         )
         proc2.start()
@@ -613,10 +619,12 @@ def test_parquet_multiprocess_lock_and_cleanup_race() -> None:
         assert not pre_lock.exists()
 
         # Concurrent cleanup + lock reacquisition across two processes under coord lock
-        from app.accounting.services.parquet_store import _active_tmp_writer_lock
+        from app.accounting.services.parquet_store import (
+            _active_tmp_writer_lock,
+            _blocking_coord_lock,
+        )
 
         race_tmp = Path(tmp_dir) / "prices" / ".tmp_race_reacquire.parquet"
-        coord_lock = Path(tmp_dir) / ".parquet_gc_coord.lock"
         race_proc = ctx.Process(
             target=_mp_cleanup_race_worker,
             args=(tmp_dir, 25),
@@ -639,3 +647,14 @@ def test_parquet_multiprocess_lock_and_cleanup_race() -> None:
         )
         assert not race_tmp.with_suffix(".lock").exists()
         assert coord_lock.exists()
+
+        # Symlink at coordination lock path must be rejected
+        sym_coord = Path(tmp_dir) / ".sym_coord.lock"
+        try:
+            os.symlink(coord_lock, sym_coord)
+        except OSError:
+            pass
+        else:
+            with pytest.raises(InvalidFinancialValueError, match="symlink"):
+                with _blocking_coord_lock(sym_coord):
+                    pass
