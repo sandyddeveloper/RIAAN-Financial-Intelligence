@@ -68,3 +68,35 @@ class QuoteTieBreakConflictError(ConflictError):
 
 class PdfPasswordError(InvalidFinancialValueError):
     error_code = "PDF_PASSWORD_ERROR"
+
+
+class ParquetIntegrityError(InvalidFinancialValueError):
+    """Base error for Parquet generation integrity failures."""
+
+    error_code = "PARQUET_INTEGRITY_ERROR"
+    integrity_status = "INTEGRITY_ERROR"
+
+
+class ParquetMissingFileError(ParquetIntegrityError):
+    error_code = "PARQUET_MISSING_FILE"
+    integrity_status = "MISSING_FILE"
+
+
+class ParquetChecksumMismatchError(ParquetIntegrityError):
+    error_code = "PARQUET_CHECKSUM_MISMATCH"
+    integrity_status = "CHECKSUM_MISMATCH"
+
+
+class ParquetSchemaMismatchError(ParquetIntegrityError):
+    error_code = "PARQUET_SCHEMA_MISMATCH"
+    integrity_status = "SCHEMA_MISMATCH"
+
+
+class ParquetRowCountMismatchError(ParquetIntegrityError):
+    error_code = "PARQUET_ROW_COUNT_MISMATCH"
+    integrity_status = "ROW_COUNT_MISMATCH"
+
+
+class ParquetIdentityMismatchError(ParquetIntegrityError):
+    error_code = "PARQUET_IDENTITY_MISMATCH"
+    integrity_status = "IDENTITY_MISMATCH"

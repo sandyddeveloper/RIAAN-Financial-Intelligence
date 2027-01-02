@@ -37,7 +37,12 @@ import pyarrow.parquet as pq
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.accounting.errors import InvalidFinancialValueError
+from app.accounting.errors import (
+    InvalidFinancialValueError,
+    ParquetChecksumMismatchError,
+    ParquetMissingFileError,
+    ParquetSchemaMismatchError,
+)
 from app.core.exceptions import ConflictError
 from app.db.models.accounting.market_data_providers import MarketDataParquetCatalog
 
@@ -292,7 +297,7 @@ def _open_regular_readonly(path: Path) -> int:
     try:
         fd = os.open(path, flags)
     except FileNotFoundError as exc:
-        raise InvalidFinancialValueError(
+        raise ParquetMissingFileError(
             f"Parquet generation file is missing: {path.name}"
         ) from exc
     except OSError as exc:
@@ -681,13 +686,13 @@ class ParquetMarketDataStore:
                     )
                 hasher.update(chunk)
             if hasher.hexdigest() != expected_sha256:
-                raise InvalidFinancialValueError(
+                raise ParquetChecksumMismatchError(
                     f"Parquet checksum mismatch for {relative_path}."
                 )
             f.seek(0)
             table = pq.read_table(f)
         if not table.schema.equals(expected_schema, check_metadata=False):
-            raise InvalidFinancialValueError(
+            raise ParquetSchemaMismatchError(
                 f"Parquet schema mismatch for {relative_path}."
             )
         return table
@@ -760,6 +765,7 @@ class ParquetMarketDataStore:
         *,
         referenced_relative_paths: set[str],
         stale_tmp_max_age_seconds: int = 3600,
+        stale_gen_min_age_seconds: int = 0,
     ) -> int:
         """Delete unreferenced ``.parquet`` generations and stale ``.tmp_`` crash leftovers."""
         root = self._root_raw.resolve()
@@ -790,6 +796,13 @@ class ParquetMarketDataStore:
                 continue
             if rel in referenced_relative_paths:
                 continue
+            if stale_gen_min_age_seconds > 0:
+                try:
+                    gen_age = now_ts - p.stat().st_mtime
+                except OSError:
+                    continue
+                if gen_age < stale_gen_min_age_seconds:
+                    continue
             self._resolve_safe_relative_path(rel).unlink(missing_ok=True)
             removed += 1
         # Reclaim aged .lock sidecars only under the stable coordination lock while
