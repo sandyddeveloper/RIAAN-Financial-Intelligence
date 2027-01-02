@@ -1,124 +1,45 @@
-<div align="center">
-
-<img src="assets/logos/app-icon.svg" alt="RIAAN Wealth logo" width="140">
+<p align="center">
+  <img src="assets/logos/app-icon.svg" alt="RIAAN Wealth logo" width="140">
+</p>
 
 # RIAAN Wealth
 
-**Your Personal AI Investment Intelligence**
+### Your Personal AI Investment Intelligence
 
-Private. Read-only. Recommendation-only.
+RIAAN Wealth is a privacy-focused, AI-powered personal investment intelligence platform designed to help you understand, monitor, and manage your financial portfolio with confidence.
 
-[![Backend CI](https://github.com/sandyddeveloper/RIAAN-Financial-Intelligence/actions/workflows/backend-ci.yml/badge.svg)](https://github.com/sandyddeveloper/RIAAN-Financial-Intelligence/actions/workflows/backend-ci.yml)
-![Python 3.12](https://img.shields.io/badge/Python-3.12-14253D)
-![PostgreSQL 18](https://img.shields.io/badge/PostgreSQL-18-14253D)
-![FastAPI](https://img.shields.io/badge/API-FastAPI-14253D)
-[![License: MIT](https://img.shields.io/badge/License-MIT-B8955A)](LICENSE)
+Powered by a locally hosted AI engine, RIAAN analyses stocks, mutual funds, ETFs, global markets, and cryptocurrencies to deliver meaningful insights, portfolio analytics, risk assessments, and intelligent investment recommendations.
 
-[Features](#features) · [Status](#project-status) · [Quick start](#quick-start) · [Documentation](#documentation)
+Connect your investment data, track your wealth across markets, understand portfolio performance, discover opportunities, and make informed financial decisions — all from one unified platform.
 
-<br>
-
-<a href="assets/video/logo-intro.mp4">
+<p align="center">
   <img src="assets/gif/logo-intro.gif" alt="RIAAN Wealth intro animation" width="360">
-</a>
+</p>
 
-<sub><a href="assets/video/logo-intro.mp4">Watch the intro in full resolution (MP4)</a></sub>
+## Key Features
 
-</div>
+- **AI Investment Intelligence:** Research and analyse financial markets using specialised AI agents.
+- **Mutual Fund Analytics:** Track NAV, SIPs, returns, fund performance, and portfolio allocation.
+- **Stock Market Analysis:** Analyse Indian and international equities, trends, and fundamentals.
+- **Unified Portfolio:** Monitor investments across multiple asset classes in one dashboard.
+- **Risk Intelligence:** Understand diversification, exposure, volatility, and portfolio risks.
+- **Smart Recommendations:** Receive AI-generated insights and investment suggestions.
+- **Performance Tracking:** Calculate returns, profit and loss, asset allocation, and portfolio growth.
+- **Privacy-First Architecture:** Run the AI engine locally and maintain control over your financial information.
+- **Desktop & Mobile Access:** Access your financial intelligence through a dedicated desktop application and mobile companion connected to your local Python backend — no browser-based web dashboard.
 
----
+## Product Direction
 
-## Overview
+RIAAN Wealth is built around three private, locally controlled components:
 
-RIAAN Wealth is a privacy-focused, AI-powered personal investment intelligence platform that helps you understand, monitor and manage your financial portfolio with confidence.
+- **Local Python Backend:** FastAPI modular monolith with PostgreSQL 18, strict read-only enforcement, and local AI orchestration.
+- **Desktop Application:** Dedicated native desktop experience for deep portfolio monitoring, research, and analysis.
+- **Mobile Companion:** Private smartphone companion app for alerts, portfolio snapshots, and reviewing recommendations.
 
-It is built to analyse stocks, mutual funds, ETFs, global markets and cryptocurrencies, and to deliver portfolio analytics, risk assessments and investment recommendations, with a locally hosted AI engine.
+> **No browser-based web dashboard** is planned or exposed — keeping the attack surface minimal and your financial intelligence strictly on your own devices.
 
-RIAAN never places orders. It gives you the research and clarity; you make the decisions.
+## Our Philosophy
 
-## Features
+RIAAN doesn't make financial decisions for you. It empowers you with the intelligence, research, and clarity needed to make better decisions.
 
-- **AI investment intelligence:** specialist agents coordinated by an orchestrator, with an independent reviewer and an evidence trail.
-- **Portfolio accounting:** weighted average cost, corporate actions, market valuation, return metrics and reconciliation.
-- **Data import:** CSV and XLSX ingestion, plus manual and API price and FX entry.
-- **Risk intelligence:** diversification, exposure and concentration.
-- **Local or your own key:** run models locally with Ollama, or bring your own API key.
-- **Privacy first:** you host the backend and database, and there is no browser web dashboard.
-
-## Project status
-
-| Area | Status |
-|---|---|
-| Backend, database and authentication | Available |
-| Portfolio accounting engine | Available (FIFO tax lots and Indian STCG/LTCG pending) |
-| File import and manual pricing | Available |
-| AI core and specialist agents | In development |
-| Live market data adapters and CAS PDF parsing | Planned |
-| Quant research and backtesting | Planned |
-| Native desktop application | Planned |
-| Android companion | Planned |
-
-See the [development roadmap](docs/architecture/RIAAN_DEVELOPMENT_ROADMAP.md) for details.
-
-## Architecture
-
-```mermaid
-flowchart LR
-    D["Desktop app<br/>(planned)"] --> API
-    M["Android companion<br/>(planned)"] --> API
-    API["FastAPI backend"] --> DB[("PostgreSQL 18")]
-    API --> AI["AI core<br/>agents + reviewer"]
-    AI --> L["Local model or<br/>your own API key"]
-```
-
-## Quick start
-
-You need Docker with Compose v2.
-
-```bash
-git clone https://github.com/sandyddeveloper/RIAAN-Financial-Intelligence.git
-cd RIAAN-Financial-Intelligence
-cp .env.example .env
-```
-
-In `.env`, replace every `CHANGE_ME` value. The file shows how to generate the two secret keys. Then start the stack:
-
-```bash
-docker compose --env-file .env up -d --build
-```
-
-Apply the database migrations before first use, as described in the [backend setup guide](docs/BACKEND_SETUP.md). The API listens on `http://127.0.0.1:8000`, with a health check at `/api/v1/health`.
-
-## Security
-
-- Read-only by design: no order placement.
-- Ports are bound to `127.0.0.1` only.
-- Containers drop Linux capabilities, and the backend runs as a non-root user on a read-only filesystem.
-- Audit logs are append-only and hash-chained.
-
-More in [Security implementation](docs/SECURITY_IMPLEMENTATION.md).
-
-## Documentation
-
-| Guide | Contents |
-|---|---|
-| [Backend setup](docs/BACKEND_SETUP.md) | Installation and local development |
-| [Database setup](docs/DATABASE_SETUP.md) | PostgreSQL and migrations |
-| [API documentation](docs/API_DOCUMENTATION.md) | Endpoints |
-| [System architecture](docs/architecture/RIAAN_SYSTEM_ARCHITECTURE.md) | How the parts fit together |
-| [Brand assets](assets/README.md) | Logos, icons, animation and colours |
-
-## Disclaimer
-
-RIAAN Wealth provides information and recommendations for personal use. It is not financial advice, and you are responsible for your investment decisions.
-
-## License
-
-[MIT](LICENSE)
-
-<div align="center">
-<br>
-<img src="assets/logos/mark.svg" alt="" width="48">
-<br>
-<b>Your Wealth. Your Intelligence. Your Decisions.</b>
-</div>
+**RIAAN Wealth — Your Wealth. Your Intelligence. Your Decisions.**
