@@ -299,13 +299,20 @@ class RunStreamChannel:
             _push_evicting_oldest(q, stamped)
         return self._seq
 
+    def get_or_set_terminal(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Atomically allocate/record the single terminal event or return the existing one (C2-25)."""
+        if self._terminal_event is not None:
+            return self._terminal_event
+        self._terminal_event = self._stamp_event(event, is_terminal=True)
+        self._terminal_at_mono = time.monotonic()
+        self._terminal_ready.set()
+        return self._terminal_event
+
     def emit_terminal(self, event: dict[str, Any]) -> bool:
         """Record the terminal event once on a dedicated slot so it can never be dropped."""
         if self._terminal_event is not None:
             return False
-        self._terminal_event = self._stamp_event(event, is_terminal=True)
-        self._terminal_at_mono = time.monotonic()
-        self._terminal_ready.set()
+        self.get_or_set_terminal(event)
         return True
 
     async def iter_events(

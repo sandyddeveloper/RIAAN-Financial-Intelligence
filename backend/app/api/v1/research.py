@@ -720,13 +720,15 @@ async def stream_research_run(
         )
         if rec_row is None or rec_row.status == "running":
             return None
-        return _build_terminal_sse_event(
+        candidate = _build_terminal_sse_event(
             rec_row,
             rec_verdict if rec_row.execution_mode == "dag" else None,
             stream_instance_id=channel.stream_instance_id,
-            seq=channel.current_seq + 1,
+            seq=0,
             is_snapshot_terminal=True,
         )
+        # C2-25: Atomically allocate terminal seq or reuse existing canonical terminal event.
+        return channel.get_or_set_terminal(candidate)
 
     # C2-20: Client disconnect unsubscribes ONLY this subscriber; NEVER cancels the research run.
     async def _live_gen() -> AsyncIterator[str]:

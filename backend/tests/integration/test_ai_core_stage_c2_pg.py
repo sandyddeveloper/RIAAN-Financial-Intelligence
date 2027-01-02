@@ -489,15 +489,16 @@ async def test_c2_broadcast_overflow_gap_heartbeat_reconcile_and_disconnect_pg(
             attempts += 1
             if attempts == 1:
                 raise RuntimeError("transient DB blip")
-            return {
-                "event": "completed",
-                "data": {
-                    "stream_instance_id": ch2.stream_instance_id,
-                    "seq": ch2.current_seq + 1,
-                    "is_snapshot_terminal": True,
-                    "status": "completed",
-                },
-            }
+            return ch2.get_or_set_terminal(
+                {
+                    "event": "completed",
+                    "data": {
+                        "stream_instance_id": ch2.stream_instance_id,
+                        "is_snapshot_terminal": True,
+                        "status": "completed",
+                    },
+                }
+            )
 
         ev2 = [
             e
@@ -515,7 +516,57 @@ async def test_c2_broadcast_overflow_gap_heartbeat_reconcile_and_disconnect_pg(
         assert heartbeats
         assert all("seq" not in h["data"] for h in heartbeats)
         assert ev2[-1]["event"] == "completed"
+        assert ev2[-1]["data"]["seq"] == 1
         assert attempts >= 2
+
+        # 2a) C2-25: Concurrent reconciliation, normal event emission, and terminal publication
+        # must allocate strictly unique monotonic seq and converge on ONE terminal event.
+        ch_race = RunStreamChannel(stamp_envelope=True)
+        sub_r1, q_r1, _ = ch_race.subscribe()
+        sub_r2, q_r2, _ = ch_race.subscribe()
+        ch_race.emit_non_terminal(
+            {"event": "dag_node_started", "data": {"agent_code": "n1", "status": "running"}}
+        )
+        t_rec_1 = ch_race.get_or_set_terminal(
+            {"event": "completed", "data": {"status": "completed", "is_snapshot_terminal": True}}
+        )
+        # Subsequent normal event and competing emit_terminal / reconciliation are rejected or reused
+        seq_after_emit = ch_race.emit_non_terminal(
+            {"event": "dag_node_completed", "data": {"agent_code": "n1", "status": "completed"}}
+        )
+        assert seq_after_emit == t_rec_1["data"]["seq"]
+        assert (
+            ch_race.emit_terminal(
+                {"event": "failed", "data": {"status": "failed", "is_snapshot_terminal": False}}
+            )
+            is False
+        )
+        t_rec_2 = ch_race.get_or_set_terminal(
+            {"event": "cancelled", "data": {"status": "cancelled", "is_snapshot_terminal": True}}
+        )
+        assert t_rec_1 == t_rec_2
+        assert t_rec_1["data"]["seq"] == 2
+        ev_r1 = [
+            e
+            async for e in ch_race.iter_events(
+                is_disconnected=_never_disc,
+                poll_interval=0.02,
+                subscriber_id=sub_r1,
+                queue=q_r1,
+            )
+        ]
+        ev_r2 = [
+            e
+            async for e in ch_race.iter_events(
+                is_disconnected=_never_disc,
+                poll_interval=0.02,
+                subscriber_id=sub_r2,
+                queue=q_r2,
+            )
+        ]
+        assert [e["data"]["seq"] for e in ev_r1] == [1, 2]
+        assert [e["data"]["seq"] for e in ev_r2] == [1, 2]
+        assert ev_r1[-1] == ev_r2[-1] == t_rec_1
 
         # 2b) C2-21: Mid-flight join watermark matches channel.current_seq & next event is wm+1
         ch3 = RunStreamChannel(stamp_envelope=True)
