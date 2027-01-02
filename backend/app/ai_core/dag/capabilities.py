@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
@@ -21,14 +24,17 @@ from app.accounting.tax_rules import (
     TAX_RULE_VALIDITY_WINDOWS,
 )
 from app.ai_core.tools.registry import ToolDefinition, ToolExecutionContext, ToolRegistry
+from app.core.audit import append_audit_event
 from app.db.models.accounting import (
     AssetCategory,
+    ExternalImport,
     FinancialInstrument,
     ImportRecord,
     PositionSnapshot,
     Transaction,
     TransactionEntry,
 )
+from app.db.models.audit import AuditEvent
 
 CLASSIFIER_194S_VERSION = "in_194s_classifier_v1"
 EQUITY_CONCENTRATION_THRESHOLD_PCT = Decimal("15")
@@ -78,26 +84,89 @@ class MarketRegimeArgs(BaseModel):
     lookback_days: int = Field(default=90, ge=5, le=365)
 
 
+_LEGAL_FACT_KEYS = (
+    "txn_type",
+    "beneficial_ownership_changed",
+    "transferor",
+    "transferee",
+    "legal_payer",
+    "legal_payee",
+    "payer_classification",
+    "payee_residency",
+    "consideration_paid_or_payable_inr",
+)
+
+
+def compute_vda_legal_facts_sha256(facts: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 of the exact legal facts covered by verification."""
+    canonical_subset = {k: facts.get(k) for k in _LEGAL_FACT_KEYS}
+    raw = json.dumps(canonical_subset, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+async def record_vda_legal_verification(
+    db: AsyncSession,
+    *,
+    verifier_user_id: UUID,
+    transaction_id: UUID,
+    import_id: UUID,
+    import_record_id: UUID,
+    document_sha256: str,
+    facts: dict[str, Any],
+    actor_type: Literal["user", "system"] = "user",
+) -> AuditEvent:
+    """Append an immutable hash-chained AuditEvent attesting verified VDA legal facts."""
+    if len(document_sha256) != 64:
+        raise ValueError("document_sha256 must be a 64-char SHA-256 hex digest.")
+    facts_sha = compute_vda_legal_facts_sha256(facts)
+    return await append_audit_event(
+        db,
+        event_type="vda_legal_evidence_verified",
+        actor_type=actor_type,
+        actor_id=verifier_user_id,
+        resource_type="transaction",
+        resource_id=str(transaction_id),
+        action_metadata={
+            "import_id": str(import_id),
+            "import_record_id": str(import_record_id),
+            "document_sha256": document_sha256,
+            "verified_facts_sha256": facts_sha,
+            "classifier_rule_version": CLASSIFIER_194S_VERSION,
+        },
+    )
+
+
 def classify_vda_transfer_194s(
     record: dict[str, Any],
 ) -> tuple[Literal["qualifying_transfer_for_consideration", "non_qualifying_transfer", "indeterminate"], str]:
-    """Server-derived tri-state Section 194S classification; requires verified evidence, not metadata."""
-    # C-41 / C-44: Distinguish unverified metadata/normalized imports from verified legal evidence.
-    # Even a committed ImportRecord.normalized_json is only a structured representation unless it
-    # carries explicit legal-evidence verification and traceable document provenance.
+    """Server-derived tri-state Section 194S classification; requires immutable AuditEvent attestation."""
+    # C-41: Never allow ImportRecord.normalized_json to self-attest legal verification.
+    # Verification must come from a separate immutable AuditEvent (`verified_attestation`)
+    # whose `verified_facts_sha256` cryptographically matches the exact legal facts below.
     verified_evidence = record.get("verified_evidence")
+    attestation = record.get("verified_attestation")
     if not isinstance(verified_evidence, dict) or not verified_evidence:
         return (
             "indeterminate",
             "No committed ImportRecord legal evidence corroborates the nature or parties of this transaction.",
         )
-
-    if verified_evidence.get("legal_evidence_verified") is not True or not str(
-        verified_evidence.get("evidence_document_ref") or ""
-    ).strip():
+    if not isinstance(attestation, dict):
         return (
             "indeterminate",
-            "Imported/normalized data lacks independent legal-evidence verification and document reference.",
+            "Imported/normalized data lacks independent immutable AuditEvent legal verification.",
+        )
+    doc_sha = str(attestation.get("document_sha256") or "").strip()
+    facts_sha = str(attestation.get("verified_facts_sha256") or "").strip()
+    event_id = str(attestation.get("attestation_event_id") or "").strip()
+    if (
+        len(doc_sha) != 64
+        or len(facts_sha) != 64
+        or not event_id
+        or compute_vda_legal_facts_sha256(verified_evidence) != facts_sha
+    ):
+        return (
+            "indeterminate",
+            "Legal-evidence attestation hash mismatch or missing document provenance.",
         )
 
     txn_type = str(verified_evidence.get("txn_type") or "").strip().lower()
@@ -546,6 +615,9 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
         ).all()
 
         import_rec_ids = [txn.import_record_id for txn, _inst in rows if txn.import_record_id is not None]
+        import_ids = [txn.import_id for txn, _inst in rows if txn.import_id is not None]
+        txn_id_strs = [str(txn.id) for txn, _inst in rows]
+
         import_rec_map: dict[Any, ImportRecord] = {}
         if import_rec_ids:
             ir_rows = (
@@ -560,29 +632,81 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
             ).scalars().all()
             import_rec_map = {r.id: r for r in ir_rows}
 
+        ext_imp_map: dict[Any, ExternalImport] = {}
+        if import_ids:
+            ei_rows = (
+                await db.execute(
+                    select(ExternalImport).where(
+                        ExternalImport.id.in_(import_ids),
+                        ExternalImport.user_id == ctx.user_id,
+                        ExternalImport.portfolio_id == ctx.portfolio_id,
+                    )
+                )
+            ).scalars().all()
+            ext_imp_map = {e.id: e for e in ei_rows}
+
+        attest_map: dict[str, AuditEvent] = {}
+        if txn_id_strs:
+            ae_rows = (
+                await db.execute(
+                    select(AuditEvent)
+                    .where(
+                        AuditEvent.event_type == "vda_legal_evidence_verified",
+                        AuditEvent.resource_type == "transaction",
+                        AuditEvent.resource_id.in_(txn_id_strs),
+                        AuditEvent.actor_id == ctx.user_id,
+                    )
+                    .order_by(AuditEvent.seq.desc())
+                )
+            ).scalars().all()
+            for ae in ae_rows:
+                if ae.resource_id and ae.resource_id not in attest_map:
+                    attest_map[ae.resource_id] = ae
+
         trusted_records: list[dict[str, Any]] = []
         for txn, _inst in rows:
             meta = dict(txn.metadata_json or {})
             ledger_gross_inr = Decimal(str(txn.gross_amount)) * Decimal(str(txn.fx_rate_to_base))
             ir = import_rec_map.get(txn.import_record_id) if txn.import_record_id else None
-            # Verify ownership, COMMITTED status, import_id, and posted_txn_id link on ImportRecord;
-            # read actual ORM field `normalized_json` (not `normalized_payload`).
+            ei = ext_imp_map.get(txn.import_id) if txn.import_id else None
+            ae = attest_map.get(str(txn.id))
             valid_link = (
                 ir is not None
+                and ei is not None
                 and ir.import_id == txn.import_id
                 and ir.posted_txn_id == txn.id
                 and isinstance(ir.normalized_json, dict)
             )
             verified_ev = dict(ir.normalized_json) if valid_link and ir is not None and ir.normalized_json else None
+            verified_attestation: dict[str, Any] | None = None
+            if (
+                valid_link
+                and ir is not None
+                and ei is not None
+                and ae is not None
+                and ae.action_metadata.get("import_record_id") == str(ir.id)
+                and ae.action_metadata.get("import_id") == str(ei.id)
+                and ae.action_metadata.get("document_sha256") == ei.file_sha256
+            ):
+                verified_attestation = {
+                    "attestation_event_id": str(ae.id),
+                    "attestation_event_hash": ae.event_hash,
+                    "verifier_actor_type": ae.actor_type,
+                    "verifier_actor_id": str(ae.actor_id),
+                    "document_sha256": ei.file_sha256,
+                    "verified_facts_sha256": ae.action_metadata.get("verified_facts_sha256"),
+                }
+
             trusted_records.append(
                 {
                     "transaction_id": str(txn.id),
                     "trade_date": txn.trade_date,
                     "source_type": txn.source_type,
                     "import_id": txn.import_id,
-                    "supporting_evidence_ref": str(ir.id) if valid_link and ir is not None else None,
+                    "supporting_evidence_ref": str(ae.id) if verified_attestation is not None and ae is not None else None,
                     "ledger_gross_inr": str(ledger_gross_inr),
                     "verified_evidence": verified_ev,
+                    "verified_attestation": verified_attestation,
                     "tds_deducted_inr": meta.get("tds_deducted_inr"),
                     "tds_deposited_confirmed": meta.get("tds_deposited_confirmed"),
                 }

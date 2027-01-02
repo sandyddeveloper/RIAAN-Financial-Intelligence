@@ -10,6 +10,7 @@ import pytest
 from app.ai_core.dag.capabilities import (
     Vda194SAssessmentArgs,
     classify_vda_transfer_194s,
+    compute_vda_legal_facts_sha256,
     evaluate_vda_194s_aggregation,
 )
 from app.ai_core.dag.executor import _DagBudgetTracker
@@ -199,85 +200,74 @@ def test_contextual_prose_scanner_adversarial_cases() -> None:
 
 
 def test_section_194s_server_derived_tri_state_classifier() -> None:
+    def _attest(facts: dict[str, object]) -> dict[str, object]:
+        return {
+            "attestation_event_id": "ae-1",
+            "document_sha256": "a" * 64,
+            "verified_facts_sha256": compute_vda_legal_facts_sha256(facts),
+        }
+
     # 1) Verified self-custody transfer excluded
+    f1 = {
+        "txn_type": "self_custody_transfer",
+        "beneficial_ownership_changed": False,
+    }
     s1, _ = classify_vda_transfer_194s(
         {
-            "verified_evidence": {
-                "legal_evidence_verified": True,
-                "evidence_document_ref": "doc:wallet_attest_1",
-                "txn_type": "self_custody_transfer",
-                "beneficial_ownership_changed": False,
-            },
-            "legal_transfer_for_consideration": True,  # untrusted flag cannot override!
+            "verified_evidence": f1,
+            "verified_attestation": _attest(f1),
+            "legal_transfer_for_consideration": True,
         }
     )
     assert s1 == "non_qualifying_transfer"
 
-    # 1b) Unverified self-custody claim without verified_evidence -> indeterminate (C-41)
-    s1_unverified, _ = classify_vda_transfer_194s(
-        {
-            "txn_type": "self_custody_transfer",
-            "beneficial_ownership_changed": False,
-        }
-    )
+    # 1b) Unverified self-custody claim without AuditEvent attestation -> indeterminate (C-41)
+    s1_unverified, _ = classify_vda_transfer_194s({"verified_evidence": f1})
     assert s1_unverified == "indeterminate"
 
     # 2) Exchange withdrawal without beneficial ownership proof -> indeterminate
+    f2 = {"txn_type": "exchange_withdrawal", "beneficial_ownership_changed": None}
     s2, _ = classify_vda_transfer_194s(
-        {
-            "verified_evidence": {
-                "legal_evidence_verified": True,
-                "evidence_document_ref": "doc:exch_1",
-                "txn_type": "exchange_withdrawal",
-                "beneficial_ownership_changed": None,
-            },
-            "legal_transfer_for_consideration": True,
-        }
+        {"verified_evidence": f2, "verified_attestation": _attest(f2)}
     )
     assert s2 == "indeterminate"
 
-    # 3) Documented sale for consideration with verified legal evidence qualifies
+    # 3) Documented sale for consideration with AuditEvent attestation qualifies
+    f3 = {
+        "txn_type": "vda_sale",
+        "beneficial_ownership_changed": True,
+        "transferor": "Alice",
+        "transferee": "Bob",
+        "legal_payer": "Bob",
+        "legal_payee": "Alice",
+        "payer_classification": "other",
+        "payee_residency": "resident",
+        "consideration_paid_or_payable_inr": "25000",
+    }
     s3, _ = classify_vda_transfer_194s(
         {
             "source_type": "broker_sync",
-            "supporting_evidence_ref": "ir-123",
+            "supporting_evidence_ref": "ae-1",
             "ledger_gross_inr": "25000",
-            "verified_evidence": {
-                "legal_evidence_verified": True,
-                "evidence_document_ref": "doc:contract_123",
-                "txn_type": "vda_sale",
-                "beneficial_ownership_changed": True,
-                "transferor": "Alice",
-                "transferee": "Bob",
-                "legal_payer": "Bob",
-                "legal_payee": "Alice",
-                "payer_classification": "other",
-                "payee_residency": "resident",
-                "consideration_paid_or_payable_inr": "25000",
-            },
+            "verified_evidence": f3,
+            "verified_attestation": _attest(f3),
         }
     )
     assert s3 == "qualifying_transfer_for_consideration"
 
-    # 3b) Normalized import WITHOUT legal_evidence_verified=True -> indeterminate (C-44)
-    s3_norm_only, _ = classify_vda_transfer_194s(
+    # 3b) Self-attested normalized import WITHOUT AuditEvent attestation -> indeterminate (C-41)
+    s3_self_attested, _ = classify_vda_transfer_194s(
         {
             "source_type": "broker_sync",
             "ledger_gross_inr": "25000",
             "verified_evidence": {
-                "txn_type": "vda_sale",
-                "beneficial_ownership_changed": True,
-                "transferor": "Alice",
-                "transferee": "Bob",
-                "legal_payer": "Bob",
-                "legal_payee": "Alice",
-                "payer_classification": "other",
-                "payee_residency": "resident",
-                "consideration_paid_or_payable_inr": "25000",
+                **f3,
+                "legal_evidence_verified": True,
+                "evidence_document_ref": "doc:self_attested",
             },
         }
     )
-    assert s3_norm_only == "indeterminate"
+    assert s3_self_attested == "indeterminate"
 
     # 4) Aggregation separates applicability from deduction/deposit
     agg = evaluate_vda_194s_aggregation(
@@ -287,21 +277,10 @@ def test_section_194s_server_derived_tri_state_classifier() -> None:
                 "transaction_id": "tx-1",
                 "trade_date": "2025-07-15",
                 "source_type": "broker_sync",
-                "supporting_evidence_ref": "ir-123",
+                "supporting_evidence_ref": "ae-1",
                 "ledger_gross_inr": "25000",
-                "verified_evidence": {
-                    "legal_evidence_verified": True,
-                    "evidence_document_ref": "doc:contract_123",
-                    "txn_type": "vda_sale",
-                    "beneficial_ownership_changed": True,
-                    "transferor": "Alice",
-                    "transferee": "Bob",
-                    "legal_payer": "Bob",
-                    "legal_payee": "Alice",
-                    "payer_classification": "other",
-                    "payee_residency": "resident",
-                    "consideration_paid_or_payable_inr": "25000",
-                },
+                "verified_evidence": f3,
+                "verified_attestation": _attest(f3),
                 "tds_deducted_inr": "0",
                 "tds_deposited_confirmed": False,
             }

@@ -11,7 +11,10 @@ from typing import Any
 
 import pytest
 from app.accounting.services.market_data_providers.credentials import KeyringSecretCipher
-from app.ai_core.dag.capabilities import build_dag_read_only_tool_registry
+from app.ai_core.dag.capabilities import (
+    build_dag_read_only_tool_registry,
+    record_vda_legal_verification,
+)
 from app.ai_core.dag.executor import (
     DagResearchOrchestrator,
 )
@@ -853,9 +856,40 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
         assert bd["concentration_status"] == "unavailable"
         assert bd["hhi_concentration"] is None
 
-        # C-44: Real ImportRecord.normalized_json qualifies without AttributeError
-        vda1 = (
+        # C-44 / C-41: Without an immutable AuditEvent attestation, self-attested
+        # ImportRecord.normalized_json MUST remain indeterminate!
+        vda_unattested = (
             await fw.invoke(
+                ctx=ctx,
+                tool_name="dag_vda_194s_assessment",
+                raw_args={"financial_year": "FY 2025-26"},
+            )
+        ).sanitized_payload
+        assert vda_unattested["tds_applicable"] is None
+        assert vda_unattested["classifications"][0]["classification"] == "indeterminate"
+
+        # Now record an immutable hash-chained AuditEvent attestation binding the exact legal facts
+        ae = await record_vda_legal_verification(
+            db,
+            verifier_user_id=user.id,
+            transaction_id=tx_verified.id,
+            import_id=imp.id,
+            import_record_id=ir_verified.id,
+            document_sha256="a" * 64,
+            facts=ir_verified.normalized_json,
+        )
+        await db.commit()
+
+    async with factory() as db:
+        reg_after = build_dag_read_only_tool_registry(db)
+        fw_after = ToolFirewall(
+            db=db,
+            registry=reg_after,
+            allowed_tools=frozenset({"dag_vda_194s_assessment"}),
+            evidence_session_factory=factory,
+        )
+        vda1 = (
+            await fw_after.invoke(
                 ctx=ctx,
                 tool_name="dag_vda_194s_assessment",
                 raw_args={"financial_year": "FY 2025-26"},
@@ -863,7 +897,35 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
         ).sanitized_payload
         assert vda1["tds_applicable"] is True
         assert vda1["classifications"][0]["classification"] == "qualifying_transfer_for_consideration"
-        assert vda1["classifications"][0]["supporting_evidence_ref"] == str(ir_verified.id)
+        assert vda1["classifications"][0]["supporting_evidence_ref"] == str(ae.id)
+
+        # Tampering with ImportRecord.normalized_json after attestation -> hash mismatch -> indeterminate!
+        await db.execute(
+            text(
+                "UPDATE import_records SET normalized_json = jsonb_set(normalized_json, '{legal_payer}', '\"Mallory\"') "
+                "WHERE id = :ir_id"
+            ),
+            {"ir_id": ir_verified.id},
+        )
+        await db.commit()
+
+    async with factory() as db:
+        reg_tamper = build_dag_read_only_tool_registry(db)
+        fw_tamper = ToolFirewall(
+            db=db,
+            registry=reg_tamper,
+            allowed_tools=frozenset({"dag_vda_194s_assessment"}),
+            evidence_session_factory=factory,
+        )
+        vda_tampered = (
+            await fw_tamper.invoke(
+                ctx=ctx,
+                tool_name="dag_vda_194s_assessment",
+                raw_args={"financial_year": "FY 2025-26"},
+            )
+        ).sanitized_payload
+        assert vda_tampered["tds_applicable"] is None
+        assert vda_tampered["classifications"][0]["classification"] == "indeterminate"
 
     # 2) Add an uncorroborated manual transaction -> forces indeterminate (tds_applicable=None)
     async with factory() as db:
