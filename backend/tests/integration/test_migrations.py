@@ -84,6 +84,8 @@ AI_CORE_TABLES = {
     "research_runs",
     "evidence_ledger",
     "research_memory",
+    "specialist_node_runs",
+    "reviewer_verdicts",
 }
 
 

@@ -150,6 +150,10 @@ class EvidenceLedgerService:
             raise EvidenceValidationError(
                 "ResearchRun not found or does not belong to authenticated user."
             )
+        if run.status != "running":
+            raise EvidenceValidationError(
+                f"Cannot record evidence for non-running research run (status={run.status!r})."
+            )
 
         existing_codes = (
             await self._db.execute(

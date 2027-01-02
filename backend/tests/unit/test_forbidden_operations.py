@@ -119,6 +119,8 @@ def test_schema_contains_approved_foundation_and_core_accounting_tables() -> Non
         "research_runs",
         "evidence_ledger",
         "research_memory",
+        "specialist_node_runs",
+        "reviewer_verdicts",
     }
     actual = set(Base.metadata.tables.keys())
     assert (

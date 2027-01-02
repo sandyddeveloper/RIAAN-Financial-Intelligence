@@ -11,7 +11,7 @@ from uuid import UUID
 
 from pydantic import ValidationError
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai_core.errors import (
     EvidenceValidationError,
@@ -72,6 +72,7 @@ class ToolFirewall:
         db: AsyncSession,
         registry: ToolRegistry,
         allowed_tools: frozenset[str],
+        evidence_session_factory: async_sessionmaker[AsyncSession] | None = None,
     ) -> None:
         if "*" in allowed_tools:
             raise ToolForbiddenError("Wildcard '*' tool allowlists are forbidden.")
@@ -79,6 +80,7 @@ class ToolFirewall:
         self._registry = registry
         self._allowed_tools = allowed_tools
         self._evidence_svc = EvidenceLedgerService(db)
+        self._evidence_session_factory = evidence_session_factory
         self._cache: dict[tuple[UUID, UUID, UUID | None, str, str], _CachedEvidence] = {}
 
     async def invoke(
@@ -140,15 +142,27 @@ class ToolFirewall:
         # Layer 4: Run-scoped deterministic cache verified against current DB transaction
         cached = self._cache.get(cache_key)
         if cached is not None:
-            persisted_sha = (
-                await self._db.execute(
-                    select(EvidenceLedgerEntry.data_sha256).where(
-                        EvidenceLedgerEntry.research_run_id == ctx.research_run_id,
-                        EvidenceLedgerEntry.user_id == ctx.user_id,
-                        EvidenceLedgerEntry.evidence_code == cached.evidence_code,
+            if self._evidence_session_factory is not None:
+                async with self._evidence_session_factory() as check_db:
+                    persisted_sha = (
+                        await check_db.execute(
+                            select(EvidenceLedgerEntry.data_sha256).where(
+                                EvidenceLedgerEntry.research_run_id == ctx.research_run_id,
+                                EvidenceLedgerEntry.user_id == ctx.user_id,
+                                EvidenceLedgerEntry.evidence_code == cached.evidence_code,
+                            )
+                        )
+                    ).scalar_one_or_none()
+            else:
+                persisted_sha = (
+                    await self._db.execute(
+                        select(EvidenceLedgerEntry.data_sha256).where(
+                            EvidenceLedgerEntry.research_run_id == ctx.research_run_id,
+                            EvidenceLedgerEntry.user_id == ctx.user_id,
+                            EvidenceLedgerEntry.evidence_code == cached.evidence_code,
+                        )
                     )
-                )
-            ).scalar_one_or_none()
+                ).scalar_one_or_none()
             if persisted_sha == cached.data_sha256:
                 wrapped = wrap_untrusted_data(
                     cached.canonical_json,
@@ -174,14 +188,26 @@ class ToolFirewall:
             if tool.required_scope == "portfolio"
             else f"{tool.required_scope}:{tool_name}"
         )
-        recorded = await self._evidence_svc.record_evidence(
-            user_id=ctx.user_id,
-            research_run_id=ctx.research_run_id,
-            tool_name=tool_name,
-            source_type=tool.source_type,
-            source_ref=source_ref,
-            raw_payload=sanitized,
-        )
+        if self._evidence_session_factory is not None:
+            async with self._evidence_session_factory() as ev_db:
+                recorded = await EvidenceLedgerService(ev_db).record_evidence(
+                    user_id=ctx.user_id,
+                    research_run_id=ctx.research_run_id,
+                    tool_name=tool_name,
+                    source_type=tool.source_type,
+                    source_ref=source_ref,
+                    raw_payload=sanitized,
+                )
+                await ev_db.commit()
+        else:
+            recorded = await self._evidence_svc.record_evidence(
+                user_id=ctx.user_id,
+                research_run_id=ctx.research_run_id,
+                tool_name=tool_name,
+                source_type=tool.source_type,
+                source_ref=source_ref,
+                raw_payload=sanitized,
+            )
         self._cache[cache_key] = _CachedEvidence(
             evidence_code=recorded.evidence_code,
             data_sha256=recorded.data_sha256,
