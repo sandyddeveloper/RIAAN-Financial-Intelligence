@@ -180,8 +180,8 @@ def _fsync_directory(dir_path: Path) -> None:
 def _acquire_nonblocking_lock(lock_path: Path) -> int | None:
     """Try to acquire an OS-level non-blocking exclusive lock on ``lock_path``.
 
-    Returns the open file descriptor on success, or ``None`` if another active
-    writer holds the lock. Kernel automatically releases the lock on crash/exit.
+    Verifies inode stability on POSIX so an unlinked file descriptor is never
+    treated as a valid lock. Kernel automatically releases the lock on crash/exit.
     """
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -189,6 +189,16 @@ def _acquire_nonblocking_lock(lock_path: Path) -> int | None:
             import fcntl
 
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Ensure the locked fd still corresponds to the current directory entry.
+            try:
+                path_ino = os.stat(lock_path).st_ino
+                fd_ino = os.fstat(fd).st_ino
+            except OSError:
+                os.close(fd)
+                return None
+            if path_ino != fd_ino:
+                os.close(fd)
+                return None
         elif os.name == "nt":
             import msvcrt
 
@@ -200,7 +210,8 @@ def _acquire_nonblocking_lock(lock_path: Path) -> int | None:
     return fd
 
 
-def _release_lock_fd(fd: int, lock_path: Path | None = None) -> None:
+def _release_lock_fd(fd: int) -> None:
+    """Unlock and close ``fd`` without unlinking the lock file (preventing inode races)."""
     try:
         if os.name == "posix":
             import fcntl
@@ -218,11 +229,6 @@ def _release_lock_fd(fd: int, lock_path: Path | None = None) -> None:
             os.close(fd)
         except OSError:
             pass
-        if lock_path is not None:
-            try:
-                lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 @contextmanager
@@ -235,7 +241,7 @@ def _active_tmp_writer_lock(tmp_path: Path) -> Iterator[None]:
     try:
         yield
     finally:
-        _release_lock_fd(fd, lock_path)
+        _release_lock_fd(fd)
 
 
 def _open_regular_readonly(path: Path) -> int:
@@ -741,12 +747,28 @@ class ParquetMarketDataStore:
                         self._resolve_safe_relative_path(rel).unlink(missing_ok=True)
                         removed += 1
                 finally:
-                    _release_lock_fd(lock_fd, lock_path)
+                    _release_lock_fd(lock_fd)
                 continue
             if rel in referenced_relative_paths:
                 continue
             self._resolve_safe_relative_path(rel).unlink(missing_ok=True)
             removed += 1
+        # Reclaim aged .lock sidecars only after their corresponding .parquet is gone.
+        for lp in sorted(root.rglob(".tmp_*.lock")):
+            if lp.is_symlink():
+                continue
+            if lp.with_suffix(".parquet").exists():
+                continue
+            try:
+                age = now_ts - lp.stat().st_mtime
+            except OSError:
+                continue
+            if age >= stale_tmp_max_age_seconds:
+                rel_lp = lp.relative_to(root).as_posix()
+                try:
+                    self._resolve_safe_relative_path(rel_lp).unlink(missing_ok=True)
+                except OSError:
+                    pass
         return removed
 
 

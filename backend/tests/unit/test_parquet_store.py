@@ -498,3 +498,71 @@ def test_parquet_exact_decimal_rejection_stale_tmp_cleanup_and_tie_breakers() ->
         )
         assert removed_after_release == 1
         assert not tmp_slow.exists()
+
+
+def _mp_hold_tmp_lock(tmp_path_str: str, ready_evt: object, release_evt: object) -> None:
+    from app.accounting.services.parquet_store import _active_tmp_writer_lock
+
+    with _active_tmp_writer_lock(Path(tmp_path_str)):
+        ready_evt.set()  # type: ignore[attr-defined]
+        release_evt.wait(timeout=10.0)  # type: ignore[attr-defined]
+
+
+def test_parquet_multiprocess_lock_and_cleanup_race() -> None:
+    import multiprocessing
+    import time
+
+    from app.accounting.services.parquet_store import (
+        _acquire_nonblocking_lock,
+        _release_lock_fd,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        store = ParquetMarketDataStore(tmp_dir)
+        tmp_file = Path(tmp_dir) / "prices" / ".tmp_mp_active.parquet"
+        tmp_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_file.write_bytes(b"mp-in-progress")
+        old_time = time.time() - 7200
+        os.utime(tmp_file, (old_time, old_time))
+
+        ctx = multiprocessing.get_context("spawn")
+        ready_evt = ctx.Event()
+        release_evt = ctx.Event()
+        proc = ctx.Process(
+            target=_mp_hold_tmp_lock,
+            args=(str(tmp_file), ready_evt, release_evt),
+            daemon=True,
+        )
+        proc.start()
+        try:
+            assert ready_evt.wait(timeout=10.0)
+            # Another process cannot acquire the lock or delete the active .tmp_
+            assert _acquire_nonblocking_lock(tmp_file.with_suffix(".lock")) is None
+            assert (
+                store.cleanup_orphan_generations(
+                    referenced_relative_paths=set(), stale_tmp_max_age_seconds=3600
+                )
+                == 0
+            )
+            assert tmp_file.exists()
+
+            release_evt.set()
+            proc.join(timeout=10.0)
+            assert proc.exitcode == 0
+        finally:
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=2.0)
+
+        # After child exits, lock is released without unlink race and cleanup reclaims .tmp_
+        fd = _acquire_nonblocking_lock(tmp_file.with_suffix(".lock"))
+        assert fd is not None
+        _release_lock_fd(fd)
+
+        assert (
+            store.cleanup_orphan_generations(
+                referenced_relative_paths=set(), stale_tmp_max_age_seconds=3600
+            )
+            == 1
+        )
+        assert not tmp_file.exists()
