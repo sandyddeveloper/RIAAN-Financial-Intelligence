@@ -24,6 +24,7 @@ from app.accounting.services.market_data_providers.resilience import (
 from app.accounting.services.market_data_providers.yfinance_equity import (
     YfinanceEquityAdapter,
 )
+from app.ai_core.dag.executor import DagResearchOrchestrator
 from app.ai_core.orchestrator import ResearchOrchestrator
 from app.api.v1 import api_v1_router
 from app.config.settings import Settings, get_settings
@@ -90,12 +91,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings=cfg,
             keyring=app.state.provider_keyring,
         )
+        stale_dag_orchestrator = DagResearchOrchestrator(
+            session_factory=get_session_factory(),
+            settings=cfg,
+            keyring=app.state.provider_keyring,
+        )
         try:
             recovered = await stale_orchestrator.recover_stale_running_runs(
                 max_age_seconds=300.0
             )
-            if recovered:
-                logger.info("Recovered %d stale running research run(s) at startup.", recovered)
+            recovered_dag = await stale_dag_orchestrator.recover_stale_running_dag_runs(
+                max_age_seconds=300.0
+            )
+            if recovered or recovered_dag:
+                logger.info(
+                    "Recovered %d stale single and %d stale DAG research run(s) at startup.",
+                    recovered,
+                    recovered_dag,
+                )
         except Exception as exc:
             logger.warning("Startup stale-run recovery skipped: %s", type(exc).__name__)
 
@@ -106,8 +119,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     count = await stale_orchestrator.recover_stale_running_runs(
                         max_age_seconds=300.0
                     )
-                    if count:
-                        logger.info("Recovered %d stale running research run(s).", count)
+                    count_dag = await stale_dag_orchestrator.recover_stale_running_dag_runs(
+                        max_age_seconds=300.0
+                    )
+                    if count or count_dag:
+                        logger.info(
+                            "Recovered %d stale single and %d stale DAG research run(s).",
+                            count,
+                            count_dag,
+                        )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:

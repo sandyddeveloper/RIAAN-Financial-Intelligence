@@ -41,7 +41,11 @@ from app.ai_core.errors import (
 )
 from app.ai_core.evidence import EvidenceLedgerService
 from app.ai_core.llm.base import LlmClient, LlmMessage, LlmRequest
-from app.ai_core.orchestrator import LlmClientFactory, default_llm_client_factory
+from app.ai_core.orchestrator import (
+    LlmClientFactory,
+    ResearchEventBus,
+    default_llm_client_factory,
+)
 from app.ai_core.skills.registry import SkillRegistry
 from app.ai_core.tools.firewall import ToolFirewall
 from app.ai_core.tools.registry import ToolExecutionContext, ToolRegistry
@@ -161,6 +165,7 @@ class DagResearchOrchestrator:
         tool_registry_factory: Callable[[AsyncSession], ToolRegistry] | None = None,
         edges: dict[str, tuple[tuple[str, bool], ...]] | None = None,
         specs: dict[str, SpecialistSpec] | None = None,
+        event_bus: ResearchEventBus | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._settings = settings
@@ -176,7 +181,20 @@ class DagResearchOrchestrator:
         self._edges = edges or DAG_EDGES
         self._specs = specs or SPECIALIST_SPECS
         self._topo_order = tuple(validate_dag_topology(self._edges, self._specs))
+        self._event_bus = event_bus
         self._active_runs: dict[UUID, tuple[asyncio.Task[Any] | None, asyncio.Event]] = {}
+
+    def _emit_dag_event(self, run_id: UUID, event_name: str, data: dict[str, Any]) -> None:
+        if self._event_bus is None:
+            return
+        ch = self._event_bus.get_or_create_channel(run_id, stamp_envelope=True)
+        ch.emit_non_terminal({"event": event_name, "data": data})
+
+    def _emit_dag_terminal(self, run_id: UUID, status_name: str, data: dict[str, Any]) -> None:
+        if self._event_bus is None:
+            return
+        ch = self._event_bus.get_or_create_channel(run_id, stamp_envelope=True)
+        ch.emit_terminal({"event": status_name, "data": data})
 
     async def prepare_dag_run(
         self,
@@ -308,6 +326,8 @@ class DagResearchOrchestrator:
         deadline_mono = time.monotonic() + prepared.global_timeout_seconds
         main_task = asyncio.current_task()
         self._active_runs[run.id] = (main_task, prepared.cancel_requested)
+        if self._event_bus is not None:
+            self._event_bus.register_run_control(run.id, main_task, prepared.cancel_requested)
         watcher_task = asyncio.create_task(
             self._watch_db_cancellation(
                 run_id=run.id,
@@ -495,6 +515,8 @@ class DagResearchOrchestrator:
             watcher_task.cancel()
             await asyncio.gather(watcher_task, return_exceptions=True)
             self._active_runs.pop(run.id, None)
+            if self._event_bus is not None:
+                self._event_bus.clear_run_control(run.id, expected_task=main_task)
 
     async def _watch_db_cancellation(
         self,
@@ -624,6 +646,17 @@ class DagResearchOrchestrator:
                 status=persisted_status,  # type: ignore[arg-type]
                 error_code=skip_reason,
             )
+            self._emit_dag_event(
+                run.id,
+                "dag_node_failed",
+                {
+                    "run_id": str(run.id),
+                    "agent_code": code,
+                    "tier": self._specs[code].tier,
+                    "status": persisted_status,
+                    "error_code": skip_reason,
+                },
+            )
             return
 
         # C-29: Fence pending -> running against parent status == 'running' under parent lock
@@ -637,6 +670,16 @@ class DagResearchOrchestrator:
                 error_code="PARENT_NOT_RUNNING",
             )
             return
+        self._emit_dag_event(
+            run.id,
+            "dag_node_started",
+            {
+                "run_id": str(run.id),
+                "agent_code": code,
+                "tier": self._specs[code].tier,
+                "status": "running",
+            },
+        )
 
         node_start = time.monotonic()
         try:
@@ -668,6 +711,27 @@ class DagResearchOrchestrator:
                 raise DagNodeTimeoutError(f"Node {code!r} exceeded node timeout.") from exc
 
             out_map[code] = outcome
+            out_sha = (
+                compute_dag_sha256(outcome.artifact.model_dump(mode="json"))
+                if outcome.artifact is not None
+                else None
+            )
+            self._emit_dag_event(
+                run.id,
+                "dag_node_completed" if outcome.status in {"completed", "degraded"} else "dag_node_failed",
+                {
+                    "run_id": str(run.id),
+                    "agent_code": code,
+                    "tier": self._specs[code].tier,
+                    "status": outcome.status,
+                    "latency_ms": round((time.monotonic() - node_start) * 1000, 2),
+                    "output_sha256": out_sha,
+                    "evidence_codes": list(outcome.artifact.evidence_refs)
+                    if outcome.artifact is not None
+                    else [],
+                    "error_code": outcome.error_code,
+                },
+            )
 
         except asyncio.CancelledError:
             # C-36: Check cancel_requested / persisted parent status before deciding whether to re-raise
@@ -712,6 +776,17 @@ class DagResearchOrchestrator:
                 error_code="NODE_TIMEOUT",
                 error_summary=str(exc),
             )
+            self._emit_dag_event(
+                run.id,
+                "dag_node_failed",
+                {
+                    "run_id": str(run.id),
+                    "agent_code": code,
+                    "tier": self._specs[code].tier,
+                    "status": persisted,
+                    "error_code": "NODE_TIMEOUT",
+                },
+            )
         except Exception as exc:
             safe_err = redact_text(str(exc))[:1000]
             persisted = await self._finalize_node_failure_or_cancel(
@@ -728,6 +803,17 @@ class DagResearchOrchestrator:
                 status=persisted,  # type: ignore[arg-type]
                 error_code="NODE_FAILED",
                 error_summary=safe_err,
+            )
+            self._emit_dag_event(
+                run.id,
+                "dag_node_failed",
+                {
+                    "run_id": str(run.id),
+                    "agent_code": code,
+                    "tier": self._specs[code].tier,
+                    "status": persisted,
+                    "error_code": "NODE_FAILED",
+                },
             )
 
     async def _execute_node_with_own_session(
@@ -1112,6 +1198,17 @@ class DagResearchOrchestrator:
             )
             await v_db.commit()
 
+        self._emit_dag_event(
+            run.id,
+            "dag_reviewer_verdict",
+            {
+                "run_id": str(run.id),
+                "verdict": effective_verdict,
+                "unverified_claims_count": unverified_claims_count,
+                "verdict_sha256": verdict_sha,
+            },
+        )
+
         return (
             ReviewerVerdictOutput(
                 verdict=effective_verdict,
@@ -1480,7 +1577,44 @@ class DagResearchOrchestrator:
                         "error_code": final_code,
                     },
                 )
+            won = updated_at is not None
+            verdict_dict: dict[str, Any] | None = None
+            if won:
+                v_row = (
+                    await db.execute(
+                        select(ReviewerVerdict).where(
+                            ReviewerVerdict.research_run_id == run_id,
+                            ReviewerVerdict.user_id == user_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if v_row is not None:
+                    verdict_dict = {
+                        "verdict": v_row.verdict,
+                        "unverified_claims_count": v_row.unverified_claims_count,
+                        "mandatory_caveats": list(v_row.mandatory_caveats_json or []),
+                        "policy_violations": list(v_row.policy_violations_json or []),
+                        "critique_summary": redact_text(v_row.critique_summary)[:4000],
+                        "verdict_sha256": v_row.verdict_sha256,
+                        "created_at": v_row.created_at.isoformat(),
+                    }
             await db.commit()
+            if won:
+                self._emit_dag_terminal(
+                    run_id,
+                    final_status,
+                    {
+                        "run_id": str(run_id),
+                        "execution_mode": "dag",
+                        "status": final_status,
+                        "stall_triggered": False,
+                        "recommendation_sha256": final_sha,
+                        "error_code": final_code,
+                        "error_summary": final_summary,
+                        "completed_at": updated_at.isoformat() if updated_at else None,
+                        "verdict": verdict_dict,
+                    },
+                )
             return final_status, (updated_at or parent.completed_at)  # type: ignore[return-value]
 
     async def cancel_dag_run(self, *, run_id: UUID, user_id: UUID) -> tuple[str, bool]:
@@ -1516,7 +1650,8 @@ class DagResearchOrchestrator:
                 )
                 .returning(ResearchRun.completed_at)
             )
-            won = res.scalar_one_or_none() is not None
+            updated_at = res.scalar_one_or_none()
+            won = updated_at is not None
             if won:
                 await db.execute(
                     update(SpecialistNodeRun)
@@ -1542,12 +1677,39 @@ class DagResearchOrchestrator:
                 )
             await db.commit()
             if won:
-                active = self._active_runs.get(run_id)
-                if active is not None:
-                    active_task, cancel_evt = active
+                active_task: asyncio.Task[Any] | None = None
+                cancel_evt: asyncio.Event | None = None
+                if self._event_bus is not None:
+                    ctrl = self._event_bus.get_run_control(run_id)
+                    if ctrl is not None:
+                        active_task = ctrl.task
+                        cancel_evt = ctrl.cancel_event
+                if active_task is None or cancel_evt is None:
+                    active = self._active_runs.get(run_id)
+                    if active is not None:
+                        if active_task is None:
+                            active_task = active[0]
+                        if cancel_evt is None:
+                            cancel_evt = active[1]
+                if cancel_evt is not None:
                     cancel_evt.set()
-                    if active_task is not None and not active_task.done():
-                        active_task.cancel()
+                if active_task is not None and not active_task.done():
+                    active_task.cancel()
+                self._emit_dag_terminal(
+                    run_id,
+                    "cancelled",
+                    {
+                        "run_id": str(run_id),
+                        "execution_mode": "dag",
+                        "status": "cancelled",
+                        "stall_triggered": False,
+                        "recommendation_sha256": None,
+                        "error_code": "RUN_CANCELLED",
+                        "error_summary": "DAG research run cancelled.",
+                        "completed_at": updated_at.isoformat() if updated_at else None,
+                        "verdict": None,
+                    },
+                )
             return ("cancelled" if won else parent.status), won
 
     async def recover_stale_running_dag_runs(self, *, max_age_seconds: float = 300.0) -> int:

@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -204,33 +205,108 @@ def _parse_claims(raw_claims: Any) -> tuple[list[NumericClaim], bool]:
     return parsed, had_malformed
 
 
-class RunStreamChannel:
-    """Bounded SSE channel guaranteeing terminal events are never lost when queue is full."""
+logger = logging.getLogger("riaan.ai_core.orchestrator")
 
-    def __init__(self, *, max_non_terminal: int = NON_TERMINAL_QUEUE_SIZE) -> None:
-        self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=max_non_terminal)
+
+def _push_evicting_oldest(
+    q: asyncio.Queue[dict[str, Any]], event: dict[str, Any]
+) -> None:
+    if q.full():
+        try:
+            q.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+    try:
+        q.put_nowait(event)
+    except asyncio.QueueFull:
+        pass
+
+
+class RunStreamChannel:
+    """Bounded broadcast SSE channel guaranteeing terminal events are never dropped."""
+
+    def __init__(
+        self,
+        *,
+        max_non_terminal: int = NON_TERMINAL_QUEUE_SIZE,
+        stamp_envelope: bool = False,
+    ) -> None:
+        self.stream_instance_id: str = str(uuid4())
+        self._max_non_terminal = max_non_terminal
+        self._stamp_envelope = stamp_envelope
+        self._seq: int = 0
+        self._default_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+            maxsize=max_non_terminal
+        )
+        self._subscribers: dict[UUID, asyncio.Queue[dict[str, Any]]] = {}
         self._terminal_event: dict[str, Any] | None = None
         self._terminal_ready = asyncio.Event()
+        self._terminal_at_mono: float | None = None
 
-    def emit_non_terminal(self, event: dict[str, Any]) -> None:
-        """Enqueue a non-terminal event, evicting the oldest non-terminal item if full."""
+    @property
+    def current_seq(self) -> int:
+        return self._seq
+
+    @property
+    def has_terminal(self) -> bool:
+        return self._terminal_ready.is_set()
+
+    @property
+    def subscriber_count(self) -> int:
+        return len(self._subscribers)
+
+    @property
+    def terminal_age_seconds(self) -> float | None:
+        if self._terminal_at_mono is None:
+            return None
+        return max(0.0, time.monotonic() - self._terminal_at_mono)
+
+    def subscribe(
+        self, *, max_non_terminal: int | None = None
+    ) -> tuple[UUID, asyncio.Queue[dict[str, Any]], int]:
+        """Atomically register an independent subscriber queue and return snapshot_seq watermark."""
+        sub_id = uuid4()
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+            maxsize=max_non_terminal or self._max_non_terminal
+        )
+        self._subscribers[sub_id] = q
+        return sub_id, q, self._seq
+
+    def unsubscribe(self, sub_id: UUID) -> None:
+        """Remove a single subscriber without affecting the run or other subscribers."""
+        self._subscribers.pop(sub_id, None)
+
+    def _stamp_event(self, event: dict[str, Any], *, is_terminal: bool = False) -> dict[str, Any]:
+        self._seq += 1
+        if not self._stamp_envelope:
+            return event
+        raw_data = event.get("data")
+        data = dict(raw_data) if isinstance(raw_data, dict) else {}
+        data["stream_instance_id"] = self.stream_instance_id
+        data["seq"] = self._seq
+        if is_terminal:
+            data.setdefault("is_snapshot_terminal", False)
+        return {"event": event.get("event", "message"), "data": data}
+
+    def emit_non_terminal(self, event: dict[str, Any]) -> int:
+        """Broadcast a non-terminal event to every subscriber queue independently."""
         if self._terminal_ready.is_set():
-            return
-        if self._queue.full():
-            try:
-                self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-        try:
-            self._queue.put_nowait(event)
-        except asyncio.QueueFull:
-            pass
+            return self._seq
+        stamped = self._stamp_event(event, is_terminal=False)
+        if not self._stamp_envelope or not self._subscribers:
+            _push_evicting_oldest(self._default_queue, stamped)
+        for q in list(self._subscribers.values()):
+            _push_evicting_oldest(q, stamped)
+        return self._seq
 
-    def emit_terminal(self, event: dict[str, Any]) -> None:
-        """Record the terminal event on a dedicated slot so it can never be dropped."""
-        if self._terminal_event is None:
-            self._terminal_event = event
-            self._terminal_ready.set()
+    def emit_terminal(self, event: dict[str, Any]) -> bool:
+        """Record the terminal event once on a dedicated slot so it can never be dropped."""
+        if self._terminal_event is not None:
+            return False
+        self._terminal_event = self._stamp_event(event, is_terminal=True)
+        self._terminal_at_mono = time.monotonic()
+        self._terminal_ready.set()
+        return True
 
     async def iter_events(
         self,
@@ -238,80 +314,185 @@ class RunStreamChannel:
         is_disconnected: Callable[[], Awaitable[bool]],
         poll_interval: float = 0.25,
         heartbeat_interval: float = 15.0,
+        subscriber_id: UUID | None = None,
+        queue: asyncio.Queue[dict[str, Any]] | None = None,
+        reconcile_fn: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
+        reconcile_interval: float = 2.0,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Yield non-terminal events, periodic heartbeats, and terminal event; disconnect wins."""
+        """Yield queued events, heartbeats (no seq), and terminal event; disconnect wins."""
+        target_q = queue if queue is not None else self._default_queue
         last_emit_mono = time.monotonic()
-        while True:
-            if await is_disconnected():
-                return
+        last_reconcile_mono = time.monotonic()
+        terminal_emitted = False
+        try:
+            while True:
+                if await is_disconnected():
+                    return
 
-            if self._terminal_ready.is_set():
-                while not self._queue.empty():
+                if self._terminal_ready.is_set():
+                    while not target_q.empty():
+                        if await is_disconnected():
+                            return
+                        yield target_q.get_nowait()
                     if await is_disconnected():
                         return
-                    yield self._queue.get_nowait()
-                if await is_disconnected():
-                    return
-                if self._terminal_event is not None:
-                    yield self._terminal_event
-                return
-
-            get_task = asyncio.create_task(self._queue.get())
-            term_task = asyncio.create_task(self._terminal_ready.wait())
-            try:
-                done, pending = await asyncio.wait(
-                    {get_task, term_task},
-                    timeout=poll_interval,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for p in pending:
-                    p.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-
-                if await is_disconnected():
+                    if self._terminal_event is not None and not terminal_emitted:
+                        terminal_emitted = True
+                        yield self._terminal_event
                     return
 
-                if get_task in done and not get_task.cancelled():
-                    last_emit_mono = time.monotonic()
-                    yield get_task.result()
-                elif time.monotonic() - last_emit_mono >= heartbeat_interval:
-                    last_emit_mono = time.monotonic()
-                    yield {
-                        "event": "heartbeat",
-                        "data": {"ts": datetime.now(timezone.utc).isoformat()},
-                    }
-            except asyncio.CancelledError:
-                get_task.cancel()
-                term_task.cancel()
-                raise
+                get_task = asyncio.create_task(target_q.get())
+                term_task = asyncio.create_task(self._terminal_ready.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {get_task, term_task},
+                        timeout=poll_interval,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for p in pending:
+                        p.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+
+                    if await is_disconnected():
+                        return
+
+                    if get_task in done and not get_task.cancelled():
+                        last_emit_mono = time.monotonic()
+                        yield get_task.result()
+                        continue
+
+                    now_mono = time.monotonic()
+                    if (
+                        reconcile_fn is not None
+                        and not terminal_emitted
+                        and now_mono - last_reconcile_mono >= reconcile_interval
+                    ):
+                        last_reconcile_mono = now_mono
+                        try:
+                            reconciled = await reconcile_fn()
+                        except Exception as exc:
+                            logger.warning(
+                                "SSE DB reconciliation transient error: %s",
+                                type(exc).__name__,
+                            )
+                            reconciled = None
+                        if reconciled is not None:
+                            if await is_disconnected():
+                                return
+                            terminal_emitted = True
+                            yield reconciled
+                            return
+
+                    if now_mono - last_emit_mono >= heartbeat_interval:
+                        last_emit_mono = now_mono
+                        yield {
+                            "event": "heartbeat",
+                            "data": {"ts": datetime.now(timezone.utc).isoformat()},
+                        }
+                except asyncio.CancelledError:
+                    get_task.cancel()
+                    term_task.cancel()
+                    raise
+        finally:
+            if subscriber_id is not None:
+                self.unsubscribe(subscriber_id)
+
+
+@dataclass
+class RunControlHandle:
+    """Shared in-process execution control handle stored on ResearchEventBus."""
+
+    task: asyncio.Task[Any] | None
+    cancel_event: asyncio.Event | None = None
 
 
 class ResearchEventBus:
-    """In-process registry of active per-run SSE channels and background tasks."""
+    """In-process registry of per-run broadcast SSE channels and shared task controls."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        terminal_channel_ttl_seconds: float = 60.0,
+        max_channels: int = 512,
+    ) -> None:
         self._channels: dict[UUID, RunStreamChannel] = {}
-        self._tasks: dict[UUID, asyncio.Task[Any]] = {}
+        self._controls: dict[UUID, RunControlHandle] = {}
+        self._terminal_channel_ttl_seconds = terminal_channel_ttl_seconds
+        self._max_channels = max_channels
 
-    def get_or_create_channel(self, run_id: UUID) -> RunStreamChannel:
+    def _evict_idle_terminal_channels(self) -> None:
+        evict_ids: list[UUID] = []
+        for rid, ch in self._channels.items():
+            age = ch.terminal_age_seconds
+            if (
+                ch.has_terminal
+                and ch.subscriber_count == 0
+                and age is not None
+                and age >= self._terminal_channel_ttl_seconds
+            ):
+                evict_ids.append(rid)
+        for rid in evict_ids:
+            self._channels.pop(rid, None)
+
+        if len(self._channels) > self._max_channels:
+            overflow = len(self._channels) - self._max_channels
+            idle_terminal = [
+                (ch.terminal_age_seconds or 0.0, rid)
+                for rid, ch in self._channels.items()
+                if ch.has_terminal and ch.subscriber_count == 0
+            ]
+            idle_terminal.sort(reverse=True)
+            for _, rid in idle_terminal[:overflow]:
+                self._channels.pop(rid, None)
+
+    def get_or_create_channel(
+        self, run_id: UUID, *, stamp_envelope: bool = False
+    ) -> RunStreamChannel:
+        self._evict_idle_terminal_channels()
         ch = self._channels.get(run_id)
         if ch is None:
-            ch = RunStreamChannel()
+            ch = RunStreamChannel(stamp_envelope=stamp_envelope)
             self._channels[run_id] = ch
+        elif stamp_envelope and not ch._stamp_envelope:
+            ch._stamp_envelope = True
         return ch
 
     def get_channel(self, run_id: UUID) -> RunStreamChannel | None:
         return self._channels.get(run_id)
 
+    def register_run_control(
+        self,
+        run_id: UUID,
+        task: asyncio.Task[Any] | None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> None:
+        self._controls[run_id] = RunControlHandle(task=task, cancel_event=cancel_event)
+
+    def get_run_control(self, run_id: UUID) -> RunControlHandle | None:
+        return self._controls.get(run_id)
+
+    def clear_run_control(
+        self, run_id: UUID, *, expected_task: asyncio.Task[Any] | None = None
+    ) -> None:
+        handle = self._controls.get(run_id)
+        if handle is None:
+            return
+        if expected_task is not None and handle.task is not expected_task:
+            return
+        self._controls.pop(run_id, None)
+
     def register_task(self, run_id: UUID, task: asyncio.Task[Any]) -> None:
-        self._tasks[run_id] = task
+        existing = self._controls.get(run_id)
+        cancel_evt = existing.cancel_event if existing is not None else None
+        self._controls[run_id] = RunControlHandle(task=task, cancel_event=cancel_evt)
 
     def get_task(self, run_id: UUID) -> asyncio.Task[Any] | None:
-        return self._tasks.get(run_id)
+        handle = self._controls.get(run_id)
+        return handle.task if handle is not None else None
 
     def clear_task(self, run_id: UUID) -> None:
-        self._tasks.pop(run_id, None)
+        self._controls.pop(run_id, None)
 
 
 def default_llm_client_factory(
@@ -1128,6 +1309,7 @@ class ResearchOrchestrator:
                 update(ResearchRun)
                 .where(
                     ResearchRun.status == "running",
+                    ResearchRun.execution_mode == "single",
                     ResearchRun.created_at < cutoff,
                 )
                 .values(
