@@ -600,7 +600,7 @@ async def test_a31_rev1_dns_tls_fatal_empty_history_and_batch_deadline_pg(
             dns_resolver=_public_dns,
         ),
         max_concurrency=2,
-        batch_timeout_seconds=0.05,
+        batch_timeout_seconds=0.25,
     )
     with pytest.raises(ProviderTransientError) as exc_dl:
         await svc.sync_prices(
