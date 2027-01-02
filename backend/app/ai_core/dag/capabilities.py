@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 from datetime import date, datetime, timezone
@@ -29,6 +30,7 @@ from app.api.deps import AuthenticatedContext
 from app.config.settings import Settings
 from app.core.audit import append_audit_event, verify_audit_chain
 from app.core.exceptions import AuthorizationError
+from app.core.logging import redact_text
 from app.db.models.accounting import (
     AssetCategory,
     ExternalImport,
@@ -109,8 +111,22 @@ def compute_vda_legal_facts_sha256(facts: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _extract_and_verify_legal_document(document_bytes: bytes) -> dict[str, Any]:
-    """Parse authenticated legal document bytes and extract its attested legal facts."""
+class HumanLegalReviewDecision(BaseModel):
+    """Explicit auditable human-verifier review decision & independently confirmed legal facts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_authenticity_confirmed: bool
+    reviewed_evidence_summary: str = Field(min_length=10, max_length=1000)
+    confirmed_facts: dict[str, Any]
+
+
+def _extract_and_verify_legal_document(
+    document_bytes: bytes,
+    *,
+    issuer_hmac_key: bytes | None = None,
+) -> tuple[dict[str, Any], Literal["hmac_sha256_issuer_verified", "authorized_human_review"]]:
+    """Parse supporting document bytes & verify cryptographic issuer signature if key is configured."""
     try:
         parsed = json.loads(document_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
@@ -122,11 +138,69 @@ def _extract_and_verify_legal_document(document_bytes: bytes) -> dict[str, Any]:
     doc_facts = parsed.get("legal_facts")
     if not isinstance(doc_facts, dict):
         raise EvidenceValidationError("Supporting legal document missing 'legal_facts' object.")
-    return doc_facts
+
+    if issuer_hmac_key is not None:
+        sig = str(parsed.get("issuer_hmac_sha256") or "").strip().lower()
+        canonical_facts = json.dumps(
+            {k: doc_facts.get(k) for k in _LEGAL_FACT_KEYS},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        expected_sig = hmac.new(issuer_hmac_key, canonical_facts, hashlib.sha256).hexdigest()
+        if not sig or not hmac.compare_digest(sig, expected_sig):
+            raise EvidenceValidationError(
+                "Supporting legal document failed cryptographic issuer_hmac_sha256 authentication."
+            )
+        return doc_facts, "hmac_sha256_issuer_verified"
+
+    return doc_facts, "authorized_human_review"
+
+
+def _validate_substantiated_legal_facts(
+    facts: dict[str, Any], *, ledger_gross_inr: Decimal
+) -> None:
+    """Reject fabricated, contradictory, or unsupported legal assertions even if hash matches."""
+    txn_type = str(facts.get("txn_type") or "").strip().lower()
+    beneficial_changed = facts.get("beneficial_ownership_changed")
+    if txn_type in {"self_custody_transfer", "wallet_transfer"} and beneficial_changed is False:
+        return
+
+    transferor = str(facts.get("transferor") or "").strip()
+    transferee = str(facts.get("transferee") or "").strip()
+    legal_payer = str(facts.get("legal_payer") or "").strip()
+    legal_payee = str(facts.get("legal_payee") or "").strip()
+    payer_class = str(facts.get("payer_classification") or "").strip().lower()
+    payee_residency = str(facts.get("payee_residency") or "").strip().lower()
+    raw_cons = facts.get("consideration_paid_or_payable_inr")
+
+    if (
+        beneficial_changed is not True
+        or not transferor
+        or not transferee
+        or transferor.lower() == transferee.lower()
+        or not legal_payer
+        or not legal_payee
+        or legal_payer.lower() == legal_payee.lower()
+        or payer_class not in {"specified_person", "other"}
+        or payee_residency not in {"resident", "non_resident"}
+        or raw_cons is None
+    ):
+        raise EvidenceValidationError(
+            "Supporting document legal assertions are incomplete or contradictory (e.g. identical payer/payee)."
+        )
+    try:
+        cons_dec = Decimal(str(raw_cons))
+    except Exception as exc:
+        raise EvidenceValidationError("Invalid consideration amount in legal document.") from exc
+    if cons_dec <= Decimal("0") or abs(cons_dec - ledger_gross_inr) > Decimal("0.01"):
+        raise EvidenceValidationError(
+            "Supporting document consideration is non-positive or contradicts persisted ledger amount."
+        )
 
 
 class VdaLegalVerificationService:
-    """Server-side controlled VDA legal-evidence verifier with auth, doc parsing, & row locking."""
+    """Server-side controlled VDA legal-evidence verifier with auth, authenticity, & row locking."""
 
     def __init__(self, db: AsyncSession, *, settings: Settings) -> None:
         self._db = db
@@ -138,10 +212,16 @@ class VdaLegalVerificationService:
         auth_ctx: AuthenticatedContext,
         transaction_id: UUID,
         document_bytes: bytes,
+        review_decision: HumanLegalReviewDecision,
+        issuer_hmac_key: bytes | None = None,
     ) -> AuditEvent:
-        """Authenticate verifier & document, lock Transaction, check facts, & append AuditEvent."""
+        """Authenticate verifier, verify document authenticity & legal facts, & append AuditEvent."""
         if not document_bytes:
             raise EvidenceValidationError("Supporting legal document bytes cannot be empty.")
+        if review_decision.document_authenticity_confirmed is not True:
+            raise EvidenceValidationError(
+                "Verifier did not confirm supporting document authenticity."
+            )
 
         # Verify active authenticated session & server-configured verifier allowlist
         now = datetime.now(timezone.utc)
@@ -212,18 +292,27 @@ class VdaLegalVerificationService:
         if ei is None or ir is None or not isinstance(ir.normalized_json, dict):
             raise EvidenceValidationError("Committed ImportRecord/ExternalImport linkage not found.")
 
-        # Authenticate document bytes against ExternalImport.file_sha256 AND verify extracted facts
+        # Authenticate document bytes against ExternalImport.file_sha256 & optional issuer HMAC
         actual_doc_sha256 = hashlib.sha256(document_bytes).hexdigest()
         if actual_doc_sha256 != ei.file_sha256:
             raise EvidenceValidationError(
                 "Supporting document bytes do not match ExternalImport.file_sha256."
             )
 
-        doc_facts = _extract_and_verify_legal_document(document_bytes)
+        doc_facts, auth_method = _extract_and_verify_legal_document(
+            document_bytes, issuer_hmac_key=issuer_hmac_key
+        )
+        ledger_gross_inr = Decimal(str(tx.gross_amount)) * Decimal(str(tx.fx_rate_to_base))
+        _validate_substantiated_legal_facts(doc_facts, ledger_gross_inr=ledger_gross_inr)
+
         for key in _LEGAL_FACT_KEYS:
             if doc_facts.get(key) != ir.normalized_json.get(key):
                 raise EvidenceValidationError(
                     f"Supporting document legal fact {key!r} does not match ImportRecord.normalized_json."
+                )
+            if review_decision.confirmed_facts.get(key) != doc_facts.get(key):
+                raise EvidenceValidationError(
+                    f"Verifier confirmed_facts[{key!r}] does not match supporting document."
                 )
 
         # Prevent silent superseding atomically under the Transaction FOR UPDATE lock
@@ -255,6 +344,11 @@ class VdaLegalVerificationService:
                 "document_sha256": actual_doc_sha256,
                 "verified_facts_sha256": facts_sha,
                 "verifier_role": "authorized_independent_verifier",
+                "document_authenticity_confirmed": True,
+                "document_authenticity_method": auth_method,
+                "reviewed_evidence_summary": redact_text(
+                    review_decision.reviewed_evidence_summary.strip()
+                ),
                 "classifier_rule_version": CLASSIFIER_194S_VERSION,
             },
         )
@@ -789,10 +883,19 @@ def build_dag_read_only_tool_registry(
                 )
             ).scalars().all()
             for ae in ae_rows:
-                # Reject self-attestations and verifiers not in server-configured allowlist
+                # Reject self-attestations, unconfirmed authenticity, and unconfigured verifiers
                 if ae.actor_id is None or ae.actor_id == ctx.user_id:
                     continue
                 if ae.actor_id not in authorized_vda_verifiers:
+                    continue
+                if ae.action_metadata.get("document_authenticity_confirmed") is not True:
+                    continue
+                if ae.action_metadata.get("document_authenticity_method") not in {
+                    "hmac_sha256_issuer_verified",
+                    "authorized_human_review",
+                }:
+                    continue
+                if not str(ae.action_metadata.get("reviewed_evidence_summary") or "").strip():
                     continue
                 if ae.resource_id and ae.resource_id not in attest_map:
                     attest_map[ae.resource_id] = ae

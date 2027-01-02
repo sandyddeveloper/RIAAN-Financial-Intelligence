@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -13,6 +14,7 @@ from typing import Any
 import pytest
 from app.accounting.services.market_data_providers.credentials import KeyringSecretCipher
 from app.ai_core.dag.capabilities import (
+    HumanLegalReviewDecision,
     VdaLegalVerificationService,
     build_dag_read_only_tool_registry,
 )
@@ -686,19 +688,32 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
     )
     user, port = await _seed_owner_and_portfolio(factory)
 
-    legal_facts_doc = {
-        "legal_facts": {
-            "txn_type": "vda_sale",
-            "beneficial_ownership_changed": True,
-            "transferor": "Alice",
-            "transferee": "Bob",
-            "legal_payer": "Bob",
-            "legal_payee": "Alice",
-            "payer_classification": "other",
-            "payee_residency": "resident",
-            "consideration_paid_or_payable_inr": "25000",
-        }
+    issuer_hmac_key = b"test-issuer-hmac-key-32-bytes-01"
+    raw_facts = {
+        "txn_type": "vda_sale",
+        "beneficial_ownership_changed": True,
+        "transferor": "Alice",
+        "transferee": "Bob",
+        "legal_payer": "Bob",
+        "legal_payee": "Alice",
+        "payer_classification": "other",
+        "payee_residency": "resident",
+        "consideration_paid_or_payable_inr": "25000",
     }
+    canonical_facts_bytes = json.dumps(
+        raw_facts, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    legal_facts_doc = {
+        "legal_facts": raw_facts,
+        "issuer_hmac_sha256": hmac.new(
+            issuer_hmac_key, canonical_facts_bytes, hashlib.sha256
+        ).hexdigest(),
+    }
+    review_decision = HumanLegalReviewDecision(
+        document_authenticity_confirmed=True,
+        reviewed_evidence_summary="Verified signed CoinDCX contract note & settlement ledger.",
+        confirmed_facts=raw_facts,
+    )
     doc_bytes = json.dumps(legal_facts_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
     doc_sha = hashlib.sha256(doc_bytes).hexdigest()
 
@@ -922,13 +937,21 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
         svc_unauth = VdaLegalVerificationService(db, settings=settings)
         with pytest.raises(AuthorizationError, match="vda_authorized_verifier_ids"):
             await svc_unauth.verify_and_attest(
-                auth_ctx=verifier_ctx, transaction_id=tx_verified.id, document_bytes=doc_bytes
+                auth_ctx=verifier_ctx,
+                transaction_id=tx_verified.id,
+                document_bytes=doc_bytes,
+                review_decision=review_decision,
+                issuer_hmac_key=issuer_hmac_key,
             )
 
         svc_auth = VdaLegalVerificationService(db, settings=verifier_settings)
         with pytest.raises(AuthorizationError, match="vda_authorized_verifier_ids"):
             await svc_auth.verify_and_attest(
-                auth_ctx=owner_ctx, transaction_id=tx_verified.id, document_bytes=doc_bytes
+                auth_ctx=owner_ctx,
+                transaction_id=tx_verified.id,
+                document_bytes=doc_bytes,
+                review_decision=review_decision,
+                issuer_hmac_key=issuer_hmac_key,
             )
 
         with pytest.raises(EvidenceValidationError, match="file_sha256"):
@@ -936,6 +959,33 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
                 auth_ctx=verifier_ctx,
                 transaction_id=tx_verified.id,
                 document_bytes=b"WRONG_DOCUMENT_BYTES",
+                review_decision=review_decision,
+                issuer_hmac_key=issuer_hmac_key,
+            )
+
+        # C-41 adversarial: matching file_sha256 but forged/invalid HMAC fails authentication
+        with pytest.raises(EvidenceValidationError, match="issuer_hmac_sha256"):
+            await svc_auth.verify_and_attest(
+                auth_ctx=verifier_ctx,
+                transaction_id=tx_verified.id,
+                document_bytes=doc_bytes,
+                review_decision=review_decision,
+                issuer_hmac_key=b"wrong-issuer-hmac-key-0000000000",
+            )
+
+        # C-41 adversarial: unconfirmed document authenticity fails even with valid HMAC & hash
+        unconfirmed_decision = HumanLegalReviewDecision(
+            document_authenticity_confirmed=False,
+            reviewed_evidence_summary="Verifier did not confirm authenticity of the document.",
+            confirmed_facts=raw_facts,
+        )
+        with pytest.raises(EvidenceValidationError, match="supporting document authenticity"):
+            await svc_auth.verify_and_attest(
+                auth_ctx=verifier_ctx,
+                transaction_id=tx_verified.id,
+                document_bytes=doc_bytes,
+                review_decision=unconfirmed_decision,
+                issuer_hmac_key=issuer_hmac_key,
             )
 
     # Concurrent verification race: exactly ONE succeeds and the second fails (C-41 P2)
@@ -947,6 +997,8 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
                 auth_ctx=verifier_ctx,
                 transaction_id=tx_verified.id,
                 document_bytes=doc_bytes,
+                review_decision=review_decision,
+                issuer_hmac_key=issuer_hmac_key,
             )
             await vdb.commit()
             return str(ae_row.id)
@@ -1081,3 +1133,121 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
         ).sanitized_payload
         assert vda2["tds_applicable"] is None
         assert any(c["classification"] == "indeterminate" for c in vda2["classifications"])
+
+    # 3) C-41 adversarial: valid file_sha256 & valid HMAC, but fabricated/contradictory assertions
+    bad_facts = {
+        "txn_type": "vda_sale",
+        "beneficial_ownership_changed": True,
+        "transferor": "Alice",
+        "transferee": "Bob",
+        "legal_payer": "Alice",
+        "legal_payee": "Alice",
+        "payer_classification": "other",
+        "payee_residency": "resident",
+        "consideration_paid_or_payable_inr": "12000",
+    }
+    bad_canonical = json.dumps(
+        bad_facts, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    bad_doc = {
+        "legal_facts": bad_facts,
+        "issuer_hmac_sha256": hmac.new(
+            issuer_hmac_key, bad_canonical, hashlib.sha256
+        ).hexdigest(),
+    }
+    bad_doc_bytes = json.dumps(bad_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    bad_doc_sha = hashlib.sha256(bad_doc_bytes).hexdigest()
+    bad_decision = HumanLegalReviewDecision(
+        document_authenticity_confirmed=True,
+        reviewed_evidence_summary="Reviewed document with contradictory payer/payee.",
+        confirmed_facts=bad_facts,
+    )
+    async with factory() as db:
+        imp_bad = ExternalImport(
+            user_id=user.id,
+            portfolio_id=port.id,
+            account_id=acct.id,
+            source_type="broker_sync",
+            parser_version="v1",
+            file_sha256=bad_doc_sha,
+            file_size_bytes=len(bad_doc_bytes),
+            status="COMMITTED",
+        )
+        db.add(imp_bad)
+        await db.flush()
+        ir_bad = ImportRecord(
+            import_id=imp_bad.id,
+            user_id=user.id,
+            portfolio_id=port.id,
+            row_number=1,
+            record_kind="transaction",
+            raw_payload_encrypted="enc_bad",
+            normalized_json=bad_facts,
+            status="COMMITTED",
+        )
+        db.add(ir_bad)
+        await db.flush()
+        tx_bad = Transaction(
+            user_id=user.id,
+            portfolio_id=port.id,
+            account_id=acct.id,
+            import_id=imp_bad.id,
+            import_record_id=ir_bad.id,
+            txn_type="SELL",
+            trade_date=date(2025, 8, 5),
+            settlement_date=date(2025, 8, 5),
+            settlement_status="CONFIRMED",
+            effective_at=datetime(2025, 8, 5, 10, 0, tzinfo=UTC),
+            currency="INR",
+            base_currency="INR",
+            fx_rate_to_base=Decimal("1"),
+            gross_amount=Decimal("12000"),
+            net_amount=Decimal("12000"),
+            source_type="broker_sync",
+            sequence_no=3,
+            dedup_hash="d3" + "0" * 62,
+            created_txid=3,
+        )
+        db.add(tx_bad)
+        await db.flush()
+        ir_bad.posted_txn_id = tx_bad.id
+        db.add_all(
+            [
+                TransactionEntry(
+                    transaction_id=tx_bad.id,
+                    line_no=1,
+                    entry_account_type="ASSET_POSITION",
+                    direction="CREDIT",
+                    instrument_id=btc.id,
+                    quantity=Decimal("1"),
+                    currency="INR",
+                    fx_rate_to_base=Decimal("1"),
+                    amount=Decimal("12000"),
+                    base_currency="INR",
+                    base_amount=Decimal("12000"),
+                ),
+                TransactionEntry(
+                    transaction_id=tx_bad.id,
+                    line_no=2,
+                    entry_account_type="CASH",
+                    direction="DEBIT",
+                    instrument_id=None,
+                    quantity=Decimal("0"),
+                    currency="INR",
+                    fx_rate_to_base=Decimal("1"),
+                    amount=Decimal("12000"),
+                    base_currency="INR",
+                    base_amount=Decimal("12000"),
+                ),
+            ]
+        )
+        await db.commit()
+
+        with pytest.raises(EvidenceValidationError, match="contradictory"):
+            await VdaLegalVerificationService(db, settings=verifier_settings).verify_and_attest(
+                auth_ctx=verifier_ctx,
+                transaction_id=tx_bad.id,
+                document_bytes=bad_doc_bytes,
+                review_decision=bad_decision,
+                issuer_hmac_key=issuer_hmac_key,
+            )
