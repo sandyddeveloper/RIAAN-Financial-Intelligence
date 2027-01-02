@@ -462,7 +462,7 @@ async def test_a8_cross_provider_ingestion_resilience_and_selection_pg(
     """Pillar 1 + Amendments 1, 2, 3: AMFI resilience contract, deterministic transport errors, & competing quote selection."""
     ctx = await _seed_a8_context(db_engine)
     factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
-    resilience = ProviderResilienceCoordinator(factory)
+    resilience = ProviderResilienceCoordinator(factory, failure_threshold=6)
 
     # Amendment 1: Verify AmfiNavAdapter.manages_own_resilience is False (bulk single-request)
     # while per-request adapters manage resilience internally (True).
@@ -480,7 +480,7 @@ async def test_a8_cross_provider_ingestion_resilience_and_selection_pg(
             prov = (
                 await s.execute(select(DataProvider).where(DataProvider.code == code))
             ).scalar_one()
-            prov.circuit_failure_threshold = 2
+            prov.circuit_failure_threshold = 6
             prov.circuit_cooldown_seconds = 60
             prov.rate_limit_rpm = 60
             prov.rate_window_count = 0
@@ -517,20 +517,27 @@ async def test_a8_cross_provider_ingestion_resilience_and_selection_pg(
     keyring = KeyringSecretCipher(
         {1: Fernet.generate_key().decode("utf-8")}, primary_version=1
     )
-    sync_svc = MarketDataSyncService(factory, keyring=keyring)
+    sync_svc = MarketDataSyncService(factory, keyring=keyring, resilience=resilience)
 
     async with factory() as s:
         pre_fail_snap = await _snapshot_protected_tables(s)
 
-    with pytest.raises(ProviderTransientError):
-        await sync_svc.sync_prices(
-            adapter=amfi_adapter,
-            user_id=ctx["owner_a_id"],
-            instrument_ids=[ctx["inst_mf_id"]],
-            preferred_id_types=("amfi_code", "isin"),
-            from_date=today_ist,
-            to_date=today_ist,
-        )
+    for attempt_idx in range(2):
+        with pytest.raises(ProviderTransientError):
+            await sync_svc.sync_prices(
+                adapter=amfi_adapter,
+                user_id=ctx["owner_a_id"],
+                instrument_ids=[ctx["inst_mf_id"]],
+                preferred_id_types=("amfi_code", "isin"),
+                from_date=today_ist,
+                to_date=today_ist,
+            )
+        async with factory() as s:
+            prov_state = (
+                await s.execute(select(DataProvider).where(DataProvider.code == "amfi_nav"))
+            ).scalar_one()
+            expected_state = "closed" if attempt_idx == 0 else "open"
+            assert prov_state.circuit_state == expected_state
 
     with pytest.raises(ProviderCircuitOpenError):
         await sync_svc.sync_prices(
@@ -605,15 +612,22 @@ async def test_a8_cross_provider_ingestion_resilience_and_selection_pg(
     async with factory() as s:
         pre_yf_fail_snap = await _snapshot_protected_tables(s)
 
-    with pytest.raises(ProviderTransientError):
-        await sync_svc.sync_prices(
-            adapter=yf_tls_adapter,
-            user_id=ctx["owner_a_id"],
-            instrument_ids=[ctx["inst_aapl_id"]],
-            preferred_id_types=("yahoo_ticker",),
-            from_date=date(2025, 1, 15),
-            to_date=date(2025, 1, 15),
-        )
+    for attempt_idx in range(2):
+        with pytest.raises(ProviderTransientError):
+            await sync_svc.sync_prices(
+                adapter=yf_tls_adapter,
+                user_id=ctx["owner_a_id"],
+                instrument_ids=[ctx["inst_aapl_id"]],
+                preferred_id_types=("yahoo_ticker",),
+                from_date=date(2025, 1, 15),
+                to_date=date(2025, 1, 15),
+            )
+        async with factory() as s:
+            prov_state = (
+                await s.execute(select(DataProvider).where(DataProvider.code == "yfinance"))
+            ).scalar_one()
+            expected_state = "closed" if attempt_idx == 0 else "open"
+            assert prov_state.circuit_state == expected_state
 
     # Now yfinance circuit is OPEN; verify ProviderCircuitOpenError
     with pytest.raises(ProviderCircuitOpenError):
