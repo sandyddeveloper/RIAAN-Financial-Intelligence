@@ -167,7 +167,12 @@ class DagResearchOrchestrator:
         self._keyring = keyring
         self._skill_registry = skill_registry or SkillRegistry()
         self._llm_client_factory = llm_client_factory or default_llm_client_factory
-        self._tool_registry_factory = tool_registry_factory or build_dag_read_only_tool_registry
+        self._tool_registry_factory = tool_registry_factory or (
+            lambda session: build_dag_read_only_tool_registry(
+                session,
+                authorized_vda_verifiers=settings.vda_authorized_verifier_uuids,
+            )
+        )
         self._edges = edges or DAG_EDGES
         self._specs = specs or SPECIALIST_SPECS
         self._topo_order = tuple(validate_dag_topology(self._edges, self._specs))

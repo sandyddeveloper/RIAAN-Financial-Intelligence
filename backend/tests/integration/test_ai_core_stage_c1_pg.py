@@ -13,9 +13,8 @@ from typing import Any
 import pytest
 from app.accounting.services.market_data_providers.credentials import KeyringSecretCipher
 from app.ai_core.dag.capabilities import (
-    VerifiedLegalAttestor,
+    VdaLegalVerificationService,
     build_dag_read_only_tool_registry,
-    record_vda_legal_verification,
 )
 from app.ai_core.dag.executor import (
     DagResearchOrchestrator,
@@ -25,6 +24,7 @@ from app.ai_core.evidence import EvidenceLedgerService
 from app.ai_core.llm.base import LlmRequest, LlmResponse, LlmUsage
 from app.ai_core.tools.firewall import ToolFirewall
 from app.ai_core.tools.registry import ToolExecutionContext
+from app.api.deps import AuthenticatedContext
 from app.config.settings import Settings
 from app.core.exceptions import AuthorizationError
 from app.core.security import hash_password
@@ -45,7 +45,7 @@ from app.db.models.ai_core import (
     ReviewerVerdict,
     SpecialistNodeRun,
 )
-from app.db.models.user import User
+from app.db.models.user import AuthSession, User
 from cryptography.fernet import Fernet
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -686,7 +686,45 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
     )
     user, port = await _seed_owner_and_portfolio(factory)
 
+    legal_facts_doc = {
+        "legal_facts": {
+            "txn_type": "vda_sale",
+            "beneficial_ownership_changed": True,
+            "transferor": "Alice",
+            "transferee": "Bob",
+            "legal_payer": "Bob",
+            "legal_payee": "Alice",
+            "payer_classification": "other",
+            "payee_residency": "resident",
+            "consideration_paid_or_payable_inr": "25000",
+        }
+    }
+    doc_bytes = json.dumps(legal_facts_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    doc_sha = hashlib.sha256(doc_bytes).hexdigest()
+
     async with factory() as db:
+        verifier_user = User(
+            email=f"ca_{uuid.uuid4().hex[:8]}@example.com",
+            display_name="Independent CA Verifier",
+            password_hash=hash_password("StrongPass123!"),
+            role="owner",
+            is_active=True,
+        )
+        db.add(verifier_user)
+        await db.flush()
+        verifier_sess = AuthSession(
+            user_id=verifier_user.id,
+            refresh_token_hash=uuid.uuid4().hex,
+            expires_at=datetime.now(UTC) + timedelta(hours=2),
+        )
+        owner_sess = AuthSession(
+            user_id=user.id,
+            refresh_token_hash=uuid.uuid4().hex,
+            expires_at=datetime.now(UTC) + timedelta(hours=2),
+        )
+        db.add_all([verifier_sess, owner_sess])
+        await db.flush()
+
         acct = Account(
             user_id=user.id,
             portfolio_id=port.id,
@@ -742,8 +780,6 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
         )
 
         # 1) Committed ImportRecord with verified legal evidence -> qualifies
-        doc_bytes = b"SIGNED_VDA_CONTRACT_NOTE_2025_07_15"
-        doc_sha = hashlib.sha256(doc_bytes).hexdigest()
         imp = ExternalImport(
             user_id=user.id,
             portfolio_id=port.id,
@@ -844,8 +880,19 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
     prep = await orch.prepare_dag_run(
         user_id=user.id, query_text="Verify ImportRecord 194S.", portfolio_id=port.id
     )
+    verifier_settings = Settings(
+        database_url=settings.database_url,
+        encryption_master_key=settings.encryption_master_key.get_secret_value(),
+        jwt_secret_key="j" * 32,
+        vda_authorized_verifier_ids=str(verifier_user.id),
+    )
+    owner_ctx = AuthenticatedContext(user=user, session=owner_sess)
+    verifier_ctx = AuthenticatedContext(user=verifier_user, session=verifier_sess)
+
     async with factory() as db:
-        reg = build_dag_read_only_tool_registry(db)
+        reg = build_dag_read_only_tool_registry(
+            db, authorized_vda_verifiers=verifier_settings.vda_authorized_verifier_uuids
+        )
         fw = ToolFirewall(
             db=db,
             registry=reg,
@@ -861,8 +908,7 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
         assert bd["concentration_status"] == "unavailable"
         assert bd["hhi_concentration"] is None
 
-        # C-44 / C-41: Without an immutable AuditEvent attestation, self-attested
-        # ImportRecord.normalized_json MUST remain indeterminate!
+        # C-44 / C-41: Without an immutable AuditEvent attestation, ImportRecord.normalized_json MUST remain indeterminate
         vda_unattested = (
             await fw.invoke(
                 ctx=ctx,
@@ -873,57 +919,49 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
         assert vda_unattested["tds_applicable"] is None
         assert vda_unattested["classifications"][0]["classification"] == "indeterminate"
 
-        # Now record an immutable hash-chained AuditEvent attestation binding the exact legal facts
-        # Portfolio owner self-attestation MUST be rejected (AuthorizationError)
-        with pytest.raises(AuthorizationError, match="self-attesting"):
-            await record_vda_legal_verification(
-                db,
-                attestor=VerifiedLegalAttestor(
-                    actor_type="user",
-                    verifier_role="independent_ca_verifier",
-                    verifier_user_id=user.id,
-                ),
-                transaction_id=tx_verified.id,
-                document_bytes=doc_bytes,
+        svc_unauth = VdaLegalVerificationService(db, settings=settings)
+        with pytest.raises(AuthorizationError, match="vda_authorized_verifier_ids"):
+            await svc_unauth.verify_and_attest(
+                auth_ctx=verifier_ctx, transaction_id=tx_verified.id, document_bytes=doc_bytes
             )
 
-        # Wrong document bytes MUST be rejected (EvidenceValidationError)
+        svc_auth = VdaLegalVerificationService(db, settings=verifier_settings)
+        with pytest.raises(AuthorizationError, match="vda_authorized_verifier_ids"):
+            await svc_auth.verify_and_attest(
+                auth_ctx=owner_ctx, transaction_id=tx_verified.id, document_bytes=doc_bytes
+            )
+
         with pytest.raises(EvidenceValidationError, match="file_sha256"):
-            await record_vda_legal_verification(
-                db,
-                attestor=VerifiedLegalAttestor(
-                    actor_type="system",
-                    verifier_role="system_document_verifier",
-                ),
+            await svc_auth.verify_and_attest(
+                auth_ctx=verifier_ctx,
                 transaction_id=tx_verified.id,
                 document_bytes=b"WRONG_DOCUMENT_BYTES",
             )
 
-        # Now record an immutable hash-chained AuditEvent attestation from authorized system verifier
-        ae = await record_vda_legal_verification(
-            db,
-            attestor=VerifiedLegalAttestor(
-                actor_type="system",
-                verifier_role="system_document_verifier",
-            ),
-            transaction_id=tx_verified.id,
-            document_bytes=doc_bytes,
-        )
-        # Silent superseding MUST be rejected
-        with pytest.raises(EvidenceValidationError, match="superseded"):
-            await record_vda_legal_verification(
-                db,
-                attestor=VerifiedLegalAttestor(
-                    actor_type="system",
-                    verifier_role="system_document_verifier",
-                ),
+    # Concurrent verification race: exactly ONE succeeds and the second fails (C-41 P2)
+    async def _attempt_verify() -> str:
+        async with factory() as vdb:
+            ae_row = await VdaLegalVerificationService(
+                vdb, settings=verifier_settings
+            ).verify_and_attest(
+                auth_ctx=verifier_ctx,
                 transaction_id=tx_verified.id,
                 document_bytes=doc_bytes,
             )
-        await db.commit()
+            await vdb.commit()
+            return str(ae_row.id)
+
+    race_res = await asyncio.gather(_attempt_verify(), _attempt_verify(), return_exceptions=True)
+    successes = [r for r in race_res if isinstance(r, str)]
+    failures = [r for r in race_res if isinstance(r, EvidenceValidationError)]
+    assert len(successes) == 1
+    assert len(failures) == 1
+    ae_id_str = successes[0]
 
     async with factory() as db:
-        reg_after = build_dag_read_only_tool_registry(db)
+        reg_after = build_dag_read_only_tool_registry(
+            db, authorized_vda_verifiers=verifier_settings.vda_authorized_verifier_uuids
+        )
         fw_after = ToolFirewall(
             db=db,
             registry=reg_after,
@@ -939,9 +977,8 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
         ).sanitized_payload
         assert vda1["tds_applicable"] is True
         assert vda1["classifications"][0]["classification"] == "qualifying_transfer_for_consideration"
-        assert vda1["classifications"][0]["supporting_evidence_ref"] == str(ae.id)
+        assert vda1["classifications"][0]["supporting_evidence_ref"] == ae_id_str
 
-        # Tampering with ImportRecord.normalized_json after attestation -> hash mismatch -> indeterminate!
         await db.execute(
             text(
                 "UPDATE import_records SET normalized_json = jsonb_set(normalized_json, '{legal_payer}', '\"Mallory\"') "
@@ -952,7 +989,9 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
         await db.commit()
 
     async with factory() as db:
-        reg_tamper = build_dag_read_only_tool_registry(db)
+        reg_tamper = build_dag_read_only_tool_registry(
+            db, authorized_vda_verifiers=verifier_settings.vda_authorized_verifier_uuids
+        )
         fw_tamper = ToolFirewall(
             db=db,
             registry=reg_tamper,

@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from cryptography.fernet import Fernet
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -98,6 +99,7 @@ class Settings(BaseSettings):
     # Phase B: RIAAN Core AI (Ollama zero-egress default + gated BYOK cloud)
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_allow_non_loopback: bool = False
+    vda_authorized_verifier_ids: str = ""
     ollama_default_model: str = "qwen2.5:7b-instruct"
     ollama_timeout_seconds: int = Field(default=60, ge=5, le=600)
     ollama_max_concurrency: int = Field(default=1, ge=1, le=1)
@@ -145,6 +147,18 @@ class Settings(BaseSettings):
         if "*" in origins:
             raise ValueError("Wildcard '*' is forbidden in cors_origins while credentials are enabled.")
         return origins
+
+    @property
+    def vda_authorized_verifier_uuids(self) -> frozenset[UUID]:
+        out: set[UUID] = set()
+        for item in _parse_csv(self.vda_authorized_verifier_ids):
+            try:
+                out.add(UUID(item))
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid UUID in vda_authorized_verifier_ids: {item!r}"
+                ) from exc
+        return frozenset(out)
 
     @model_validator(mode="after")
     def _validate_security_invariants(self) -> Settings:
