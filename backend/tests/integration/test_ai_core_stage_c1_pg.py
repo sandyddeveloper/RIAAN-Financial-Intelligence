@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -12,6 +13,7 @@ from typing import Any
 import pytest
 from app.accounting.services.market_data_providers.credentials import KeyringSecretCipher
 from app.ai_core.dag.capabilities import (
+    VerifiedLegalAttestor,
     build_dag_read_only_tool_registry,
     record_vda_legal_verification,
 )
@@ -24,6 +26,7 @@ from app.ai_core.llm.base import LlmRequest, LlmResponse, LlmUsage
 from app.ai_core.tools.firewall import ToolFirewall
 from app.ai_core.tools.registry import ToolExecutionContext
 from app.config.settings import Settings
+from app.core.exceptions import AuthorizationError
 from app.core.security import hash_password
 from app.db.models.accounting import (
     Account,
@@ -739,14 +742,16 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
         )
 
         # 1) Committed ImportRecord with verified legal evidence -> qualifies
+        doc_bytes = b"SIGNED_VDA_CONTRACT_NOTE_2025_07_15"
+        doc_sha = hashlib.sha256(doc_bytes).hexdigest()
         imp = ExternalImport(
             user_id=user.id,
             portfolio_id=port.id,
             account_id=acct.id,
             source_type="broker_sync",
             parser_version="v1",
-            file_sha256="a" * 64,
-            file_size_bytes=128,
+            file_sha256=doc_sha,
+            file_size_bytes=len(doc_bytes),
             status="COMMITTED",
         )
         db.add(imp)
@@ -869,15 +874,52 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
         assert vda_unattested["classifications"][0]["classification"] == "indeterminate"
 
         # Now record an immutable hash-chained AuditEvent attestation binding the exact legal facts
+        # Portfolio owner self-attestation MUST be rejected (AuthorizationError)
+        with pytest.raises(AuthorizationError, match="self-attesting"):
+            await record_vda_legal_verification(
+                db,
+                attestor=VerifiedLegalAttestor(
+                    actor_type="user",
+                    verifier_role="independent_ca_verifier",
+                    verifier_user_id=user.id,
+                ),
+                transaction_id=tx_verified.id,
+                document_bytes=doc_bytes,
+            )
+
+        # Wrong document bytes MUST be rejected (EvidenceValidationError)
+        with pytest.raises(EvidenceValidationError, match="file_sha256"):
+            await record_vda_legal_verification(
+                db,
+                attestor=VerifiedLegalAttestor(
+                    actor_type="system",
+                    verifier_role="system_document_verifier",
+                ),
+                transaction_id=tx_verified.id,
+                document_bytes=b"WRONG_DOCUMENT_BYTES",
+            )
+
+        # Now record an immutable hash-chained AuditEvent attestation from authorized system verifier
         ae = await record_vda_legal_verification(
             db,
-            verifier_user_id=user.id,
+            attestor=VerifiedLegalAttestor(
+                actor_type="system",
+                verifier_role="system_document_verifier",
+            ),
             transaction_id=tx_verified.id,
-            import_id=imp.id,
-            import_record_id=ir_verified.id,
-            document_sha256="a" * 64,
-            facts=ir_verified.normalized_json,
+            document_bytes=doc_bytes,
         )
+        # Silent superseding MUST be rejected
+        with pytest.raises(EvidenceValidationError, match="superseded"):
+            await record_vda_legal_verification(
+                db,
+                attestor=VerifiedLegalAttestor(
+                    actor_type="system",
+                    verifier_role="system_document_verifier",
+                ),
+                transaction_id=tx_verified.id,
+                document_bytes=doc_bytes,
+            )
         await db.commit()
 
     async with factory() as db:

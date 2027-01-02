@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Literal
@@ -23,8 +24,10 @@ from app.accounting.tax_rules import (
     SUPPORTED_TAX_RULE_VERSIONS,
     TAX_RULE_VALIDITY_WINDOWS,
 )
+from app.ai_core.errors import EvidenceValidationError
 from app.ai_core.tools.registry import ToolDefinition, ToolExecutionContext, ToolRegistry
-from app.core.audit import append_audit_event
+from app.core.audit import append_audit_event, verify_audit_chain
+from app.core.exceptions import AuthorizationError
 from app.db.models.accounting import (
     AssetCategory,
     ExternalImport,
@@ -35,6 +38,7 @@ from app.db.models.accounting import (
     TransactionEntry,
 )
 from app.db.models.audit import AuditEvent
+from app.db.models.user import User
 
 CLASSIFIER_194S_VERSION = "in_194s_classifier_v1"
 EQUITY_CONCENTRATION_THRESHOLD_PCT = Decimal("15")
@@ -97,6 +101,20 @@ _LEGAL_FACT_KEYS = (
 )
 
 
+_ALLOWED_VERIFIER_ROLES = frozenset(
+    {"system_document_verifier", "independent_ca_verifier"}
+)
+
+
+@dataclass(frozen=True)
+class VerifiedLegalAttestor:
+    """Authorized server-side or independent CA verifier identity (never the portfolio owner)."""
+
+    actor_type: Literal["system", "user"]
+    verifier_role: Literal["system_document_verifier", "independent_ca_verifier"]
+    verifier_user_id: UUID | None = None
+
+
 def compute_vda_legal_facts_sha256(facts: dict[str, Any]) -> str:
     """Compute canonical SHA-256 of the exact legal facts covered by verification."""
     canonical_subset = {k: facts.get(k) for k in _LEGAL_FACT_KEYS}
@@ -107,30 +125,101 @@ def compute_vda_legal_facts_sha256(facts: dict[str, Any]) -> str:
 async def record_vda_legal_verification(
     db: AsyncSession,
     *,
-    verifier_user_id: UUID,
+    attestor: VerifiedLegalAttestor,
     transaction_id: UUID,
-    import_id: UUID,
-    import_record_id: UUID,
-    document_sha256: str,
-    facts: dict[str, Any],
-    actor_type: Literal["user", "system"] = "user",
+    document_bytes: bytes,
 ) -> AuditEvent:
-    """Append an immutable hash-chained AuditEvent attesting verified VDA legal facts."""
-    if len(document_sha256) != 64:
-        raise ValueError("document_sha256 must be a 64-char SHA-256 hex digest.")
-    facts_sha = compute_vda_legal_facts_sha256(facts)
+    """Controlled legal-evidence verification: authenticates verifier, document bytes, & linkage."""
+    if attestor.verifier_role not in _ALLOWED_VERIFIER_ROLES:
+        raise AuthorizationError("Unauthorized legal verifier role.")
+    if not document_bytes:
+        raise EvidenceValidationError("Supporting legal document bytes cannot be empty.")
+
+    tx = (
+        await db.execute(select(Transaction).where(Transaction.id == transaction_id))
+    ).scalar_one_or_none()
+    if tx is None:
+        raise EvidenceValidationError("Transaction not found for legal verification.")
+
+    # Anti-self-attestation: portfolio owner can NEVER verify their own transaction
+    if attestor.verifier_user_id is not None and attestor.verifier_user_id == tx.user_id:
+        raise AuthorizationError(
+            "Portfolio owner is forbidden from self-attesting VDA legal evidence."
+        )
+    if attestor.actor_type == "user":
+        if attestor.verifier_user_id is None:
+            raise AuthorizationError("User-type verifier requires verifier_user_id.")
+        verifier = (
+            await db.execute(select(User).where(User.id == attestor.verifier_user_id))
+        ).scalar_one_or_none()
+        if verifier is None or not verifier.is_active or verifier.role != "owner":
+            raise AuthorizationError("Independent verifier user is inactive or unauthorized.")
+
+    if tx.import_id is None or tx.import_record_id is None:
+        raise EvidenceValidationError(
+            "Transaction lacks linked ExternalImport and ImportRecord for legal verification."
+        )
+
+    ei = (
+        await db.execute(
+            select(ExternalImport).where(
+                ExternalImport.id == tx.import_id,
+                ExternalImport.user_id == tx.user_id,
+                ExternalImport.portfolio_id == tx.portfolio_id,
+            )
+        )
+    ).scalar_one_or_none()
+    ir = (
+        await db.execute(
+            select(ImportRecord).where(
+                ImportRecord.id == tx.import_record_id,
+                ImportRecord.import_id == tx.import_id,
+                ImportRecord.user_id == tx.user_id,
+                ImportRecord.portfolio_id == tx.portfolio_id,
+                ImportRecord.status == "COMMITTED",
+                ImportRecord.posted_txn_id == tx.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if ei is None or ir is None or not isinstance(ir.normalized_json, dict):
+        raise EvidenceValidationError("Committed ImportRecord/ExternalImport linkage not found.")
+
+    # Authenticate raw document bytes against ExternalImport.file_sha256
+    actual_doc_sha256 = hashlib.sha256(document_bytes).hexdigest()
+    if actual_doc_sha256 != ei.file_sha256:
+        raise EvidenceValidationError(
+            "Supporting document bytes do not match ExternalImport.file_sha256."
+        )
+
+    # Prevent silent superseding of an existing legal attestation
+    existing_ae = (
+        await db.execute(
+            select(AuditEvent.id).where(
+                AuditEvent.event_type == "vda_legal_evidence_verified",
+                AuditEvent.resource_type == "transaction",
+                AuditEvent.resource_id == str(tx.id),
+            )
+        )
+    ).scalar_one_or_none()
+    if existing_ae is not None:
+        raise EvidenceValidationError(
+            "Legal attestation already exists for this transaction and cannot be superseded."
+        )
+
+    facts_sha = compute_vda_legal_facts_sha256(ir.normalized_json)
     return await append_audit_event(
         db,
         event_type="vda_legal_evidence_verified",
-        actor_type=actor_type,
-        actor_id=verifier_user_id,
+        actor_type=attestor.actor_type,
+        actor_id=attestor.verifier_user_id,
         resource_type="transaction",
-        resource_id=str(transaction_id),
+        resource_id=str(tx.id),
         action_metadata={
-            "import_id": str(import_id),
-            "import_record_id": str(import_record_id),
-            "document_sha256": document_sha256,
+            "import_id": str(ei.id),
+            "import_record_id": str(ir.id),
+            "document_sha256": actual_doc_sha256,
             "verified_facts_sha256": facts_sha,
+            "verifier_role": attestor.verifier_role,
             "classifier_rule_version": CLASSIFIER_194S_VERSION,
         },
     )
@@ -645,8 +734,10 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
             ).scalars().all()
             ext_imp_map = {e.id: e for e in ei_rows}
 
+        # Verify audit hash-chain integrity before trusting any AuditEvent attestation
+        chain_check = await verify_audit_chain(db)
         attest_map: dict[str, AuditEvent] = {}
-        if txn_id_strs:
+        if chain_check.valid and txn_id_strs:
             ae_rows = (
                 await db.execute(
                     select(AuditEvent)
@@ -654,12 +745,16 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
                         AuditEvent.event_type == "vda_legal_evidence_verified",
                         AuditEvent.resource_type == "transaction",
                         AuditEvent.resource_id.in_(txn_id_strs),
-                        AuditEvent.actor_id == ctx.user_id,
                     )
-                    .order_by(AuditEvent.seq.desc())
+                    .order_by(AuditEvent.seq.asc())
                 )
             ).scalars().all()
             for ae in ae_rows:
+                # Reject self-attestations and unauthorized verifier roles
+                if ae.actor_id == ctx.user_id:
+                    continue
+                if ae.action_metadata.get("verifier_role") not in _ALLOWED_VERIFIER_ROLES:
+                    continue
                 if ae.resource_id and ae.resource_id not in attest_map:
                     attest_map[ae.resource_id] = ae
 
