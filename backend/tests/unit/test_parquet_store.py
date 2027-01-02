@@ -508,6 +508,14 @@ def _mp_hold_tmp_lock(tmp_path_str: str, ready_evt: object, release_evt: object)
         release_evt.wait(timeout=10.0)  # type: ignore[attr-defined]
 
 
+def _mp_cleanup_race_worker(root_dir: str, iterations: int) -> None:
+    store = ParquetMarketDataStore(root_dir)
+    for _ in range(iterations):
+        store.cleanup_orphan_generations(
+            referenced_relative_paths=set(), stale_tmp_max_age_seconds=0
+        )
+
+
 def test_parquet_multiprocess_lock_and_cleanup_race() -> None:
     import multiprocessing
     import time
@@ -603,3 +611,31 @@ def test_parquet_multiprocess_lock_and_cleanup_race() -> None:
             referenced_relative_paths=set(), stale_tmp_max_age_seconds=3600
         )
         assert not pre_lock.exists()
+
+        # Concurrent cleanup + lock reacquisition across two processes under coord lock
+        from app.accounting.services.parquet_store import _active_tmp_writer_lock
+
+        race_tmp = Path(tmp_dir) / "prices" / ".tmp_race_reacquire.parquet"
+        coord_lock = Path(tmp_dir) / ".parquet_gc_coord.lock"
+        race_proc = ctx.Process(
+            target=_mp_cleanup_race_worker,
+            args=(tmp_dir, 25),
+            daemon=True,
+        )
+        race_proc.start()
+        try:
+            for _ in range(25):
+                with _active_tmp_writer_lock(race_tmp, coord_lock_path=coord_lock):
+                    assert race_tmp.with_suffix(".lock").exists()
+            race_proc.join(timeout=15.0)
+            assert race_proc.exitcode == 0
+        finally:
+            if race_proc.is_alive():
+                race_proc.kill()
+                race_proc.join(timeout=2.0)
+
+        store.cleanup_orphan_generations(
+            referenced_relative_paths=set(), stale_tmp_max_age_seconds=0
+        )
+        assert not race_tmp.with_suffix(".lock").exists()
+        assert coord_lock.exists()

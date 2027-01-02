@@ -232,10 +232,36 @@ def _release_lock_fd(fd: int) -> None:
 
 
 @contextmanager
-def _active_tmp_writer_lock(tmp_path: Path) -> Iterator[None]:
+def _blocking_coord_lock(coord_lock_path: Path) -> Iterator[None]:
+    """Acquire a stable, never-unlinked coordination lock for sidecar lock lifecycle."""
+    coord_lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(coord_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        elif os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        yield
+    finally:
+        _release_lock_fd(fd)
+
+
+@contextmanager
+def _active_tmp_writer_lock(
+    tmp_path: Path, *, coord_lock_path: Path | None = None
+) -> Iterator[None]:
     """Hold an OS-level exclusive lock on ``tmp_path``'s sidecar ``.lock`` during write."""
     lock_path = tmp_path.with_suffix(".lock")
-    fd = _acquire_nonblocking_lock(lock_path)
+    if coord_lock_path is not None:
+        with _blocking_coord_lock(coord_lock_path):
+            fd = _acquire_nonblocking_lock(lock_path)
+    else:
+        fd = _acquire_nonblocking_lock(lock_path)
     if fd is None:
         raise ConflictError(f"Temporary generation lock is already held: {lock_path.name}")
     try:
@@ -375,7 +401,8 @@ class ParquetMarketDataStore:
             raise ConflictError(f"Immutable generation path already exists: {rel_path}")
 
         tmp_path = dest_path.parent / f".tmp_{uuid4().hex}.parquet"
-        with _active_tmp_writer_lock(tmp_path):
+        coord_lock_path = root / ".parquet_gc_coord.lock"
+        with _active_tmp_writer_lock(tmp_path, coord_lock_path=coord_lock_path):
             try:
                 with open(tmp_path, "wb") as tmp_f:
                     pq.write_table(
@@ -753,38 +780,33 @@ class ParquetMarketDataStore:
                 continue
             self._resolve_safe_relative_path(rel).unlink(missing_ok=True)
             removed += 1
-        # Reclaim aged .lock sidecars only while holding their exclusive lock and
-        # only after their corresponding .parquet is gone.
+        # Reclaim aged .lock sidecars only under the stable coordination lock while
+        # verifying no active writer holds the sidecar and .parquet is absent.
+        coord_lock_path = root / ".parquet_gc_coord.lock"
         for lp in sorted(root.rglob(".tmp_*.lock")):
             if lp.is_symlink():
                 continue
-            lock_fd = _acquire_nonblocking_lock(lp)
-            if lock_fd is None:
-                continue
-            reclaim_after_close = False
-            try:
-                if lp.with_suffix(".parquet").exists():
+            with _blocking_coord_lock(coord_lock_path):
+                lock_fd = _acquire_nonblocking_lock(lp)
+                if lock_fd is None:
                     continue
+                should_unlink = False
                 try:
-                    age = now_ts - lp.stat().st_mtime
-                except OSError:
-                    continue
-                if age >= stale_tmp_max_age_seconds:
+                    if not lp.with_suffix(".parquet").exists():
+                        try:
+                            age = now_ts - lp.stat().st_mtime
+                        except OSError:
+                            age = -1
+                        if age >= stale_tmp_max_age_seconds:
+                            should_unlink = True
+                finally:
+                    _release_lock_fd(lock_fd)
+                if should_unlink:
                     rel_lp = lp.relative_to(root).as_posix()
-                    safe_lp = self._resolve_safe_relative_path(rel_lp)
-                    if os.name == "posix":
-                        # Unlink while still holding flock; _acquire_nonblocking_lock's
-                        # inode check prevents another process from treating the old inode as valid.
-                        safe_lp.unlink(missing_ok=True)
-                    else:
-                        reclaim_after_close = True
-            finally:
-                _release_lock_fd(lock_fd)
-            if reclaim_after_close:
-                try:
-                    safe_lp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    try:
+                        self._resolve_safe_relative_path(rel_lp).unlink(missing_ok=True)
+                    except OSError:
+                        pass
         return removed
 
 
