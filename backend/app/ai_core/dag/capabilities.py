@@ -442,6 +442,11 @@ def classify_vda_transfer_194s(
                     "Verified consideration contradicts persisted ledger transaction amount.",
                 )
             if cons_dec > Decimal("0"):
+                if payee_residency == "non_resident":
+                    return (
+                        "non_qualifying_transfer",
+                        "Verified transfer to a non-resident payee; excluded from Section 194S (applies only to resident payees).",
+                    )
                 return (
                     "qualifying_transfer_for_consideration",
                     "Verified transfer of beneficial ownership for positive consideration corroborated by evidence.",
@@ -479,9 +484,15 @@ def evaluate_vda_194s_aggregation(
     limitations: list[str] = []
     classifications: list[dict[str, Any]] = []
     indeterminate_count = 0
+    non_qualifying_count = 0
     deducted_total = Decimal("0")
     has_deducted = False
     deposited_all: bool | None = None
+
+    non_resident_limitation = (
+        "Non-resident payee consideration is excluded from Section 194S threshold aggregation "
+        "(Section 194S applies only to payments to a resident)."
+    )
 
     fy_start, fy_end = _parse_indian_fy_window(financial_year)
 
@@ -523,6 +534,13 @@ def evaluate_vda_194s_aggregation(
             }
         )
         if cls_status == "non_qualifying_transfer":
+            non_qualifying_count += 1
+            ve_nq = rec.get("verified_evidence") if isinstance(rec.get("verified_evidence"), dict) else {}
+            if (
+                str(ve_nq.get("payee_residency") or "").strip().lower() == "non_resident"
+                and non_resident_limitation not in limitations
+            ):
+                limitations.append(non_resident_limitation)
             continue
         if cls_status == "indeterminate":
             indeterminate_count += 1
@@ -530,6 +548,11 @@ def evaluate_vda_194s_aggregation(
             continue
 
         ve = rec.get("verified_evidence") if isinstance(rec.get("verified_evidence"), dict) else {}
+        if str(ve.get("payee_residency") or "").strip().lower() != "resident":
+            non_qualifying_count += 1
+            if non_resident_limitation not in limitations:
+                limitations.append(non_resident_limitation)
+            continue
         key = (
             str(ve["legal_payer"]).strip(),
             str(ve["legal_payee"]).strip(),
@@ -546,7 +569,7 @@ def evaluate_vda_194s_aggregation(
             val_dep = bool(rec["tds_deposited_confirmed"])
             deposited_all = val_dep if deposited_all is None else (deposited_all and val_dep)
 
-    if indeterminate_count > 0 or not buckets:
+    if indeterminate_count > 0 or (not buckets and non_qualifying_count == 0):
         return {
             "financial_year": financial_year,
             "classifier_rule_version": CLASSIFIER_194S_VERSION,
@@ -568,6 +591,19 @@ def evaluate_vda_194s_aggregation(
             ],
             "limitations": limitations
             or ["Insufficient qualifying VDA transfer records for Section 194S determination."],
+        }
+
+    if not buckets:
+        return {
+            "financial_year": financial_year,
+            "classifier_rule_version": CLASSIFIER_194S_VERSION,
+            "tds_applicable": False,
+            "tds_deducted_inr": str(deducted_total) if has_deducted else None,
+            "tds_deposited_confirmed": deposited_all,
+            "qualifying_consideration_inr": "0",
+            "classifications": classifications,
+            "aggregations": [],
+            "limitations": limitations,
         }
 
     any_applicable = False
@@ -599,7 +635,7 @@ def evaluate_vda_194s_aggregation(
         "qualifying_consideration_inr": str(sum(buckets.values(), Decimal("0"))),
         "classifications": classifications,
         "aggregations": agg_out,
-        "limitations": [],
+        "limitations": limitations,
     }
 
 

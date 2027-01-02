@@ -310,6 +310,110 @@ def test_section_194s_server_derived_tri_state_classifier() -> None:
     with pytest.raises(ValidationError):
         Vda194SAssessmentArgs(financial_year="FY 2025-26", records=[{"txn_type": "vda_sale"}])  # type: ignore[call-arg]
 
+    # 7) C-46: Non-resident payees are excluded from Section 194S threshold aggregation
+    f_nr = {
+        "txn_type": "vda_sale",
+        "beneficial_ownership_changed": True,
+        "transferor": "NRI Seller",
+        "transferee": "Bob",
+        "legal_payer": "Bob",
+        "legal_payee": "NRI Seller",
+        "payer_classification": "other",
+        "payee_residency": "non_resident",
+        "consideration_paid_or_payable_inr": "25000",
+    }
+    agg_nr_only = evaluate_vda_194s_aggregation(
+        financial_year="FY 2025-26",
+        records=[
+            {
+                "transaction_id": "tx-nr",
+                "trade_date": "2025-07-16",
+                "source_type": "broker_sync",
+                "supporting_evidence_ref": "ae-nr",
+                "ledger_gross_inr": "25000",
+                "verified_evidence": f_nr,
+                "verified_attestation": _attest(f_nr),
+            }
+        ],
+    )
+    assert agg_nr_only["tds_applicable"] is False
+    assert agg_nr_only["qualifying_consideration_inr"] == "0"
+    assert agg_nr_only["aggregations"] == []
+    assert agg_nr_only["classifications"][0]["classification"] == "non_qualifying_transfer"
+    assert any("Non-resident payee" in m for m in agg_nr_only["limitations"])
+
+    # Mixed resident (below ₹10,000) + non-resident (₹25,000) in same FY -> tds_applicable=False
+    f_res_below = {
+        "txn_type": "vda_sale",
+        "beneficial_ownership_changed": True,
+        "transferor": "Alice",
+        "transferee": "Bob",
+        "legal_payer": "Bob",
+        "legal_payee": "Alice",
+        "payer_classification": "other",
+        "payee_residency": "resident",
+        "consideration_paid_or_payable_inr": "8000",
+    }
+    agg_mixed_below = evaluate_vda_194s_aggregation(
+        financial_year="FY 2025-26",
+        records=[
+            {
+                "transaction_id": "tx-res-below",
+                "trade_date": "2025-07-15",
+                "source_type": "broker_sync",
+                "supporting_evidence_ref": "ae-res-b",
+                "ledger_gross_inr": "8000",
+                "verified_evidence": f_res_below,
+                "verified_attestation": _attest(f_res_below),
+            },
+            {
+                "transaction_id": "tx-nr-mix",
+                "trade_date": "2025-07-16",
+                "source_type": "broker_sync",
+                "supporting_evidence_ref": "ae-nr-mix",
+                "ledger_gross_inr": "25000",
+                "verified_evidence": f_nr,
+                "verified_attestation": _attest(f_nr),
+            },
+        ],
+    )
+    assert agg_mixed_below["tds_applicable"] is False
+    assert agg_mixed_below["qualifying_consideration_inr"] == "8000"
+    assert len(agg_mixed_below["aggregations"]) == 1
+    assert agg_mixed_below["aggregations"][0]["payee_residency"] == "resident"
+    assert any("Non-resident payee" in m for m in agg_mixed_below["limitations"])
+
+    # Mixed resident (above ₹10,000) + non-resident (₹25,000) -> only resident counts toward total
+    f_res_above = {**f_res_below, "consideration_paid_or_payable_inr": "15000"}
+    agg_mixed_above = evaluate_vda_194s_aggregation(
+        financial_year="FY 2025-26",
+        records=[
+            {
+                "transaction_id": "tx-res-above",
+                "trade_date": "2025-07-15",
+                "source_type": "broker_sync",
+                "supporting_evidence_ref": "ae-res-a",
+                "ledger_gross_inr": "15000",
+                "verified_evidence": f_res_above,
+                "verified_attestation": _attest(f_res_above),
+            },
+            {
+                "transaction_id": "tx-nr-mix2",
+                "trade_date": "2025-07-16",
+                "source_type": "broker_sync",
+                "supporting_evidence_ref": "ae-nr-mix2",
+                "ledger_gross_inr": "25000",
+                "verified_evidence": f_nr,
+                "verified_attestation": _attest(f_nr),
+            },
+        ],
+    )
+    assert agg_mixed_above["tds_applicable"] is True
+    assert agg_mixed_above["qualifying_consideration_inr"] == "15000"
+    assert len(agg_mixed_above["aggregations"]) == 1
+    assert agg_mixed_above["aggregations"][0]["payee_residency"] == "resident"
+    assert any("Non-resident payee" in m for m in agg_mixed_above["limitations"])
+
 
 @pytest.mark.asyncio
 async def test_dag_budget_tracker_non_transferable_reservations() -> None:
