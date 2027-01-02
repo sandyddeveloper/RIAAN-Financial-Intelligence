@@ -690,7 +690,12 @@ class ParquetMarketDataStore:
                     f"Parquet checksum mismatch for {relative_path}."
                 )
             f.seek(0)
-            table = pq.read_table(f)
+            try:
+                table = pq.read_table(f)
+            except (pa.ArrowException, OSError, ValueError) as exc:
+                raise InvalidFinancialValueError(
+                    f"Malformed Parquet content for {relative_path}."
+                ) from exc
         if not table.schema.equals(expected_schema, check_metadata=False):
             raise ParquetSchemaMismatchError(
                 f"Parquet schema mismatch for {relative_path}."
@@ -707,29 +712,34 @@ class ParquetMarketDataStore:
             expected_schema=PRICES_PARQUET_SCHEMA_V1,
         )
         rows: list[ParquetPriceRow] = []
-        for idx, rec in enumerate(table.to_pylist()):
-            rows.append(
-                ParquetPriceRow(
-                    instrument_id=UUID(rec["instrument_id"]),
-                    provider_id=UUID(rec["provider_id"]),
-                    price_date=rec["price_date"],
-                    price_timestamp=_ensure_utc(
-                        rec["price_timestamp"], field_name="price_timestamp"
-                    ),
-                    interval=rec["interval"],
-                    price_type=rec["price_type"],
-                    is_adjusted=bool(rec["is_adjusted"]),
-                    open_price=rec["open_price"],
-                    high_price=rec["high_price"],
-                    low_price=rec["low_price"],
-                    close_price=rec["close_price"],
-                    volume=rec["volume"],
-                    currency=rec["currency"],
-                    checksum_sha256=rec["checksum_sha256"],
-                    fetched_at=_ensure_utc(rec["fetched_at"], field_name="fetched_at"),
-                    row_id=idx,
+        try:
+            for idx, rec in enumerate(table.to_pylist()):
+                rows.append(
+                    ParquetPriceRow(
+                        instrument_id=UUID(rec["instrument_id"]),
+                        provider_id=UUID(rec["provider_id"]),
+                        price_date=rec["price_date"],
+                        price_timestamp=_ensure_utc(
+                            rec["price_timestamp"], field_name="price_timestamp"
+                        ),
+                        interval=rec["interval"],
+                        price_type=rec["price_type"],
+                        is_adjusted=bool(rec["is_adjusted"]),
+                        open_price=rec["open_price"],
+                        high_price=rec["high_price"],
+                        low_price=rec["low_price"],
+                        close_price=rec["close_price"],
+                        volume=rec["volume"],
+                        currency=rec["currency"],
+                        checksum_sha256=rec["checksum_sha256"],
+                        fetched_at=_ensure_utc(rec["fetched_at"], field_name="fetched_at"),
+                        row_id=idx,
+                    )
                 )
-            )
+        except (ValueError, TypeError, KeyError, pa.ArrowException) as exc:
+            raise InvalidFinancialValueError(
+                f"Malformed Parquet row data in {relative_path}."
+            ) from exc
         return rows
 
     def read_fx_generation(
@@ -742,22 +752,27 @@ class ParquetMarketDataStore:
             expected_schema=FX_RATES_PARQUET_SCHEMA_V1,
         )
         rows: list[ParquetFxRow] = []
-        for idx, rec in enumerate(table.to_pylist()):
-            rows.append(
-                ParquetFxRow(
-                    base_currency=rec["base_currency"],
-                    quote_currency=rec["quote_currency"],
-                    rate_date=rec["rate_date"],
-                    rate_timestamp=_ensure_utc(
-                        rec["rate_timestamp"], field_name="rate_timestamp"
-                    ),
-                    provider_id=UUID(rec["provider_id"]),
-                    rate_type=rec["rate_type"],
-                    rate=rec["rate"],
-                    fetched_at=_ensure_utc(rec["fetched_at"], field_name="fetched_at"),
-                    row_id=idx,
+        try:
+            for idx, rec in enumerate(table.to_pylist()):
+                rows.append(
+                    ParquetFxRow(
+                        base_currency=rec["base_currency"],
+                        quote_currency=rec["quote_currency"],
+                        rate_date=rec["rate_date"],
+                        rate_timestamp=_ensure_utc(
+                            rec["rate_timestamp"], field_name="rate_timestamp"
+                        ),
+                        provider_id=UUID(rec["provider_id"]),
+                        rate_type=rec["rate_type"],
+                        rate=rec["rate"],
+                        fetched_at=_ensure_utc(rec["fetched_at"], field_name="fetched_at"),
+                        row_id=idx,
+                    )
                 )
-            )
+        except (ValueError, TypeError, KeyError, pa.ArrowException) as exc:
+            raise InvalidFinancialValueError(
+                f"Malformed Parquet row data in {relative_path}."
+            ) from exc
         return rows
 
     def cleanup_orphan_generations(

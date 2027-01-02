@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from uuid import UUID
 
+import pyarrow as pa
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -643,7 +644,7 @@ class ParquetExportService:
                 status_str = exc.integrity_status
                 detail = exc.message
                 failed_count += 1
-            except (OSError, InvalidFinancialValueError) as exc:
+            except (OSError, InvalidFinancialValueError, pa.ArrowException, ValueError) as exc:
                 status_str = "IO_ERROR"
                 detail = str(exc)
                 failed_count += 1

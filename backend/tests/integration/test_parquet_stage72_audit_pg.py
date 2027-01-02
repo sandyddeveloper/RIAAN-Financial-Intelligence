@@ -794,6 +794,65 @@ async def test_a72_verify_integrity_and_fail_closed_reads_pg(
                     partition_year=2025,
                 )
 
+        # 4b. IO_ERROR on malformed Parquet bytes with matching catalog checksum
+        malformed_bytes = b"NOT_A_VALID_PARQUET_FILE"
+        malformed_sha = hashlib.sha256(malformed_bytes).hexdigest()
+        target_file.write_bytes(malformed_bytes)
+        async with factory() as s:
+            entry = (await s.execute(select(MarketDataParquetCatalog))).scalar_one()
+            entry.file_sha256 = malformed_sha
+            entry.file_size_bytes = len(malformed_bytes)
+            await s.commit()
+
+        r_v_mal = await client.post("/api/v1/market-data/parquet/verify", headers=owner_headers)
+        assert r_v_mal.status_code == 200, r_v_mal.text
+        v_mal = r_v_mal.json()["data"]
+        assert v_mal["failed_count"] == 1
+        assert v_mal["items"][0]["status"] == "IO_ERROR"
+        assert str(parquet_dir) not in r_v_mal.text
+
+        # Confirm verify remained read-only and read endpoint fails closed (422, not 500)
+        async with factory() as s:
+            entry = (await s.execute(select(MarketDataParquetCatalog))).scalar_one()
+            assert entry.file_sha256 == malformed_sha
+            assert entry.file_size_bytes == len(malformed_bytes)
+
+        r_read_mal = await client.get(
+            "/api/v1/market-data/parquet/prices",
+            headers=owner_headers,
+            params={
+                "instrument_id": str(ctx["inst_infy_id"]),
+                "provider_id": str(ctx["nse_provider_id"]),
+                "interval": "1D",
+                "is_adjusted": "false",
+                "partition_year": 2025,
+            },
+        )
+        assert r_read_mal.status_code == 422
+
+        # 4c. IO_ERROR on malformed UUID in Parquet row data with matching catalog checksum
+        bad_uuid_col = pa.array(["not-a-valid-uuid"] * table.num_rows, type=pa.string())
+        inst_idx = table.schema.get_field_index("instrument_id")
+        bad_uuid_table = table.set_column(inst_idx, table.schema.field(inst_idx), bad_uuid_col)
+        pq.write_table(bad_uuid_table, target_file, compression="zstd")
+        bad_uuid_bytes = target_file.read_bytes()
+        bad_uuid_sha = hashlib.sha256(bad_uuid_bytes).hexdigest()
+        async with factory() as s:
+            entry = (await s.execute(select(MarketDataParquetCatalog))).scalar_one()
+            entry.file_sha256 = bad_uuid_sha
+            entry.file_size_bytes = len(bad_uuid_bytes)
+            await s.commit()
+
+        r_v_uuid = await client.post("/api/v1/market-data/parquet/verify", headers=owner_headers)
+        assert r_v_uuid.status_code == 200, r_v_uuid.text
+        v_uuid = r_v_uuid.json()["data"]
+        assert v_uuid["failed_count"] == 1
+        assert v_uuid["items"][0]["status"] == "IO_ERROR"
+        async with factory() as s:
+            entry = (await s.execute(select(MarketDataParquetCatalog))).scalar_one()
+            assert entry.file_sha256 == bad_uuid_sha
+            assert entry.file_size_bytes == len(bad_uuid_bytes)
+
         # 5. MISSING_FILE (file unlinked)
         target_file.unlink()
         r_v_miss = await client.post("/api/v1/market-data/parquet/verify", headers=owner_headers)
