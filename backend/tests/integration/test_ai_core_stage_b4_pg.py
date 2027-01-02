@@ -431,5 +431,41 @@ async def test_b4_migration_free_schema_terminal_states_stall_timeout_and_cancel
             assert statuses == {"degraded", "failed", "cancelled"}
             assert all(r.completed_at is not None for r in rows)
             assert all(isinstance(r, ResearchRun) for r in rows)
+
+            # 4) Stale-run recovery recovers old 'running' rows to 'failed'
+            stale_run = ResearchRun(
+                user_id=owner.id,
+                llm_provider="ollama",
+                llm_model="qwen2.5:7b",
+                cloud_egress_used=False,
+                query_text="Stale crashed run",
+                query_sha256="a" * 64,
+                status="running",
+                stall_triggered=False,
+                created_at=datetime.now(UTC) - timedelta(hours=2),
+            )
+            db.add(stale_run)
+            await db.commit()
+            stale_id = stale_run.id
+
+        from app.accounting.services.market_data_providers.credentials import KeyringSecretCipher
+        from app.ai_core.orchestrator import ResearchOrchestrator
+
+        orch = ResearchOrchestrator(
+            session_factory=session_factory,
+            settings=settings,
+            keyring=KeyringSecretCipher(
+                {1: settings.encryption_master_key.get_secret_value()}, primary_version=1
+            ),
+        )
+        recovered_count = await orch.recover_stale_running_runs(max_age_seconds=300.0)
+        assert recovered_count == 1
+        async with session_factory() as db:
+            recovered_row = (
+                await db.execute(select(ResearchRun).where(ResearchRun.id == stale_id))
+            ).scalar_one()
+            assert recovered_row.status == "failed"
+            assert recovered_row.error_code == "STALE_RUN_RECOVERED"
+            assert recovered_row.completed_at is not None
     finally:
         await dispose_db()

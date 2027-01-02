@@ -8,7 +8,7 @@ import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 from uuid import UUID
@@ -52,6 +52,8 @@ from app.db.models.accounting import Portfolio
 from app.db.models.ai_core import LlmProviderConfig, ResearchRun
 
 NON_TERMINAL_QUEUE_SIZE = 32
+MAX_MODEL_CALLS = 6
+MAX_TOOL_CALLS = 8
 MAX_CONTEXT_CHARS = 48_000
 MAX_OUTPUT_CHARS = 16_000
 
@@ -588,9 +590,25 @@ class ResearchOrchestrator:
                 tool_outputs: list[dict[str, Any]] = []
                 seen_calls: set[tuple[str, str]] = set()
                 synthesis_payload: dict[str, Any] | None = None
+                model_calls = 0
+                tool_call_count = 0
 
-                # Reserve 1 iteration for final synthesis.
-                planning_steps = max(0, prepared.max_iterations - 1)
+                tool_defs_summary = json.dumps(
+                    [
+                        {
+                            "name": tname,
+                            "description": tdef.description,
+                        }
+                        for tname in sorted(prepared.allowed_tools)
+                        if (tdef := tool_reg.get(tname)) is not None
+                    ],
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+
+                # Reserve 1 model call out of max_iterations (max 6) for final synthesis.
+                planning_steps = max(0, min(MAX_MODEL_CALLS, prepared.max_iterations) - 1)
                 for step_idx in range(planning_steps):
                     remaining = deadline_mono - time.monotonic()
                     if remaining <= 0:
@@ -608,11 +626,13 @@ class ResearchOrchestrator:
                     req = self._build_bounded_request(
                         query_text=run.query_text,
                         model=prepared.model,
+                        tool_defs_summary=tool_defs_summary,
                         skill_blocks=skill_blocks,
                         memory_blocks=memory_blocks,
                         tool_outputs=tool_outputs,
                         schema=None,
                     )
+                    model_calls += 1
                     resp = await asyncio.wait_for(llm_client.generate(req), timeout=remaining)
                     parsed = self._parse_json_object(resp.content_text, resp.parsed_json)
 
@@ -631,7 +651,8 @@ class ResearchOrchestrator:
                     canon_args = json.dumps(
                         raw_args, sort_keys=True, separators=(",", ":"), ensure_ascii=False
                     )
-                    call_sig = (tool_name, canon_args)
+                    args_sha256 = hashlib.sha256(canon_args.encode("utf-8")).hexdigest()
+                    call_sig = (tool_name, args_sha256)
                     if call_sig in seen_calls:
                         stall_triggered = True
                         channel.emit_non_terminal(
@@ -645,13 +666,38 @@ class ResearchOrchestrator:
                             }
                         )
                         break
+                    if tool_call_count >= MAX_TOOL_CALLS:
+                        stall_triggered = True
+                        channel.emit_non_terminal(
+                            {
+                                "event": "stall_detected",
+                                "data": {
+                                    "run_id": str(run.id),
+                                    "reason": "tool_budget_exhausted",
+                                },
+                            }
+                        )
+                        break
                     seen_calls.add(call_sig)
 
-                    inv_res = await firewall.invoke(
-                        ctx=ctx,
-                        tool_name=tool_name,
-                        raw_args=raw_args,
-                    )
+                    # Count failed tool attempts toward the 8 tool-call budget as well.
+                    tool_call_count += 1
+                    try:
+                        inv_res = await firewall.invoke(
+                            ctx=ctx,
+                            tool_name=tool_name,
+                            raw_args=raw_args,
+                        )
+                    except (ToolFirewallError, ToolForbiddenError) as tool_exc:
+                        tool_outputs.append(
+                            {
+                                "tool_name": tool_name,
+                                "error": redact_text(str(tool_exc)),
+                            }
+                        )
+                        last_progress_mono = time.monotonic()
+                        continue
+
                     tool_outputs.append(
                         {
                             "evidence_code": inv_res.evidence_code,
@@ -674,17 +720,21 @@ class ResearchOrchestrator:
                     )
 
                 if synthesis_payload is None:
+                    if model_calls >= min(MAX_MODEL_CALLS, prepared.max_iterations):
+                        raise LlmResponseValidationError("Model call budget exhausted before synthesis.")
                     remaining = deadline_mono - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("Research run exceeded wall-clock timeout.")
                     synth_req = self._build_bounded_request(
                         query_text=run.query_text,
                         model=prepared.model,
+                        tool_defs_summary=tool_defs_summary,
                         skill_blocks=skill_blocks,
                         memory_blocks=memory_blocks,
                         tool_outputs=tool_outputs,
                         schema=FINAL_SYNTHESIS_SCHEMA,
                     )
+                    model_calls += 1
                     synth_resp = await asyncio.wait_for(
                         llm_client.generate(synth_req), timeout=remaining
                     )
@@ -766,7 +816,7 @@ class ResearchOrchestrator:
                 )
 
         except asyncio.CancelledError:
-            await asyncio.shield(
+            cleanup_task = asyncio.create_task(
                 self._finalize_terminal_status(
                     run_id=run.id,
                     user_id=run.user_id,
@@ -777,6 +827,10 @@ class ResearchOrchestrator:
                     error_summary="Research run cancelled.",
                 )
             )
+            try:
+                await asyncio.wait_for(asyncio.shield(cleanup_task), timeout=5.0)
+            except (TimeoutError, asyncio.CancelledError):
+                pass
             channel.emit_terminal(
                 {
                     "event": "cancelled",
@@ -860,51 +914,69 @@ class ResearchOrchestrator:
         *,
         query_text: str,
         model: str,
+        tool_defs_summary: str,
         skill_blocks: list[str],
         memory_blocks: list[str],
         tool_outputs: list[dict[str, Any]],
         schema: dict[str, Any] | None,
     ) -> LlmRequest:
-        """Assemble LlmRequest while continuously enforcing MAX_CONTEXT_CHARS."""
-        base_chars = len(PLANNER_SYSTEM_PROMPT) + len(query_text)
-        if base_chars > MAX_CONTEXT_CHARS:
+        """Assemble LlmRequest while enforcing MAX_CONTEXT_CHARS on full serialized messages."""
+        system_content = (
+            f"{PLANNER_SYSTEM_PROMPT}\nAllowed tools: {tool_defs_summary}"
+            if tool_defs_summary and tool_defs_summary != "[]"
+            else PLANNER_SYSTEM_PROMPT
+        )
+
+        def _make_req(
+            skills: list[str], memories: list[str], tools: list[dict[str, Any]]
+        ) -> tuple[LlmRequest, int]:
+            req = LlmRequest(
+                messages=(
+                    LlmMessage(role="system", content=system_content),
+                    LlmMessage(role="user", content=query_text),
+                ),
+                model=model,
+                temperature=0.0,
+                max_tokens=2048,
+                response_json_schema=schema,
+                skill_context=tuple(skills),
+                memory_context=tuple(memories),
+                tool_outputs=tuple(tools),
+            )
+            serialized_len = len(
+                json.dumps(req.to_ordered_messages(), ensure_ascii=False, separators=(",", ":"))
+            )
+            return req, serialized_len
+
+        _, base_len = _make_req([], [], [])
+        if base_len > MAX_CONTEXT_CHARS:
             raise LlmResponseValidationError("Base prompt exceeds MAX_CONTEXT_CHARS.")
 
-        remaining = MAX_CONTEXT_CHARS - base_chars
         bounded_skills: list[str] = []
         for s in skill_blocks:
-            if len(s) <= remaining:
-                bounded_skills.append(s)
-                remaining -= len(s)
+            candidate = [*bounded_skills, s]
+            _, cand_len = _make_req(candidate, [], [])
+            if cand_len <= MAX_CONTEXT_CHARS:
+                bounded_skills = candidate
 
         bounded_memories: list[str] = []
         for m in memory_blocks:
-            if len(m) <= remaining:
-                bounded_memories.append(m)
-                remaining -= len(m)
+            candidate = [*bounded_memories, m]
+            _, cand_len = _make_req(bounded_skills, candidate, [])
+            if cand_len <= MAX_CONTEXT_CHARS:
+                bounded_memories = candidate
 
         bounded_tools: list[dict[str, Any]] = []
-        # Keep most recent tool outputs within remaining context budget.
         for t in reversed(tool_outputs):
-            t_len = len(json.dumps(t, ensure_ascii=False))
-            if t_len <= remaining:
-                bounded_tools.append(t)
-                remaining -= t_len
-        bounded_tools.reverse()
+            candidate = [t, *bounded_tools]
+            _, cand_len = _make_req(bounded_skills, bounded_memories, candidate)
+            if cand_len <= MAX_CONTEXT_CHARS:
+                bounded_tools = candidate
 
-        return LlmRequest(
-            messages=(
-                LlmMessage(role="system", content=PLANNER_SYSTEM_PROMPT),
-                LlmMessage(role="user", content=query_text),
-            ),
-            model=model,
-            temperature=0.0,
-            max_tokens=2048,
-            response_json_schema=schema,
-            skill_context=tuple(bounded_skills),
-            memory_context=tuple(bounded_memories),
-            tool_outputs=tuple(bounded_tools),
-        )
+        final_req, final_len = _make_req(bounded_skills, bounded_memories, bounded_tools)
+        if final_len > MAX_CONTEXT_CHARS:
+            raise LlmResponseValidationError("Serialized context exceeds MAX_CONTEXT_CHARS.")
+        return final_req
 
     @staticmethod
     def _parse_json_object(
@@ -1033,3 +1105,36 @@ class ResearchOrchestrator:
             }
         )
         return row, True
+
+    async def recover_stale_running_runs(self, *, max_age_seconds: float = 300.0) -> int:
+        """Recover orphaned 'running' runs older than max_age_seconds on a dedicated session."""
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(seconds=max(0.0, max_age_seconds))
+        async with self._session_factory() as term_db:
+            res = await term_db.execute(
+                update(ResearchRun)
+                .where(
+                    ResearchRun.status == "running",
+                    ResearchRun.created_at < cutoff,
+                )
+                .values(
+                    status="failed",
+                    error_code="STALE_RUN_RECOVERED",
+                    error_summary="Recovered stale running research run.",
+                    completed_at=now,
+                )
+                .returning(ResearchRun.id, ResearchRun.user_id)
+            )
+            recovered = res.all()
+            for run_id, uid in recovered:
+                await append_audit_event(
+                    term_db,
+                    event_type="research_run_stale_recovered",
+                    actor_type="system",
+                    actor_id=uid,
+                    resource_type="research_run",
+                    resource_id=str(run_id),
+                    action_metadata={"error_code": "STALE_RUN_RECOVERED"},
+                )
+            await term_db.commit()
+            return len(recovered)

@@ -369,6 +369,8 @@ async def stream_research_run(
     request: Request,
     ctx: AuthenticatedContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db_session, scope="function"),
+    settings: Settings = Depends(get_app_settings),
+    keyring: KeyringSecretCipher = Depends(_get_provider_keyring),
     event_bus: ResearchEventBus = Depends(_get_event_bus),
 ) -> StreamingResponse:
     row = (
@@ -400,12 +402,34 @@ async def stream_research_run(
         return StreamingResponse(_already_terminal_gen(), media_type="text/event-stream")
 
     channel = event_bus.get_or_create_channel(run_id)
+    orchestrator = ResearchOrchestrator(
+        session_factory=get_session_factory(),
+        settings=settings,
+        keyring=keyring,
+        event_bus=event_bus,
+    )
 
     async def _live_gen() -> AsyncIterator[str]:
-        async for evt in channel.iter_events(is_disconnected=request.is_disconnected):
-            if await request.is_disconnected():
-                return
-            yield _format_sse(str(evt.get("event") or "message"), dict(evt.get("data") or {}))
+        stop_monitor = asyncio.Event()
+
+        async def _disconnect_monitor() -> None:
+            while not stop_monitor.is_set():
+                if await request.is_disconnected():
+                    await orchestrator.cancel_run(run_id=run_id, user_id=ctx.user.id)
+                    return
+                await asyncio.sleep(0.1)
+
+        monitor_task = asyncio.create_task(_disconnect_monitor())
+        try:
+            async for evt in channel.iter_events(is_disconnected=request.is_disconnected):
+                if await request.is_disconnected():
+                    await orchestrator.cancel_run(run_id=run_id, user_id=ctx.user.id)
+                    return
+                yield _format_sse(str(evt.get("event") or "message"), dict(evt.get("data") or {}))
+        finally:
+            stop_monitor.set()
+            monitor_task.cancel()
+            await asyncio.gather(monitor_task, return_exceptions=True)
 
     return StreamingResponse(
         _live_gen(),

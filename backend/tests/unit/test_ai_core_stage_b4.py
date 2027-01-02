@@ -250,3 +250,33 @@ def test_parse_claims_handles_valid_and_malformed() -> None:
     valid2, bad2 = _parse_claims([{"claim_text": "Bad", "value": "not_a_num", "evidence_refs": ["E1"]}])
     assert len(valid2) == 0
     assert bad2
+
+
+def test_context_accounting_includes_tool_defs_and_serialized_overhead() -> None:
+    import json
+    from unittest.mock import MagicMock
+
+    from app.accounting.services.market_data_providers.credentials import KeyringSecretCipher
+    from app.ai_core.orchestrator import MAX_CONTEXT_CHARS, ResearchOrchestrator
+
+    orch = ResearchOrchestrator(
+        session_factory=MagicMock(),
+        settings=_test_settings(),
+        keyring=KeyringSecretCipher({1: Fernet.generate_key().decode()}, primary_version=1),
+    )
+    tool_defs = json.dumps([{"name": "get_portfolio_holdings", "description": "Read holdings."}])
+    oversized_tool_output = {"output": "x" * MAX_CONTEXT_CHARS}
+    req = orch._build_bounded_request(
+        query_text="Summarize holdings",
+        model="qwen2.5",
+        tool_defs_summary=tool_defs,
+        skill_blocks=["skill block"],
+        memory_blocks=["memory block"],
+        tool_outputs=[oversized_tool_output, {"output": "small_ok"}],
+        schema=None,
+    )
+    serialized = json.dumps(req.to_ordered_messages(), ensure_ascii=False, separators=(",", ":"))
+    assert len(serialized) <= MAX_CONTEXT_CHARS
+    assert len(req.tool_outputs) == 1
+    assert req.tool_outputs[0]["output"] == "small_ok"
+
