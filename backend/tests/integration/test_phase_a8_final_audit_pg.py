@@ -10,6 +10,7 @@ import ssl
 import subprocess
 import sys
 import uuid
+import zipfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -26,6 +27,7 @@ from app.accounting.services.market_data_providers import (
     FredFxAdapter,
     KeyringSecretCipher,
     MarketDataAdapterRegistry,
+    MarketDataProviderManagementService,
     MarketDataSyncService,
     MfapiNavAdapter,
     NseBhavcopyAdapter,
@@ -33,6 +35,7 @@ from app.accounting.services.market_data_providers import (
     ProviderDataValidationError,
     ProviderResilienceCoordinator,
     ProviderSsrfBlockedError,
+    ProviderTransientError,
     RbiDbieFxAdapter,
     SecureProviderHttpClient,
     YfinanceEquityAdapter,
@@ -152,6 +155,13 @@ async def _reset_all_tables(db_engine: AsyncEngine) -> None:
                 "audit_events, auth_sessions, broker_connections, "
                 "user_settings, users "
                 "RESTART IDENTITY CASCADE"
+            )
+        )
+        await conn.execute(
+            text(
+                "UPDATE data_providers SET "
+                "circuit_state = 'closed', consecutive_failures = 0, "
+                "cooldown_until = NULL, rate_window_count = 0, rate_window_started_at = NULL"
             )
         )
 
@@ -509,16 +519,18 @@ async def test_a8_cross_provider_ingestion_resilience_and_selection_pg(
     )
     sync_svc = MarketDataSyncService(factory, keyring=keyring)
 
-    for _ in range(2):
-        with pytest.raises(Exception):
-            await sync_svc.sync_prices(
-                adapter=amfi_adapter,
-                user_id=ctx["owner_a_id"],
-                instrument_ids=[ctx["inst_mf_id"]],
-                preferred_id_types=("amfi_code", "isin"),
-                from_date=today_ist,
-                to_date=today_ist,
-            )
+    async with factory() as s:
+        pre_fail_snap = await _snapshot_protected_tables(s)
+
+    with pytest.raises(ProviderTransientError):
+        await sync_svc.sync_prices(
+            adapter=amfi_adapter,
+            user_id=ctx["owner_a_id"],
+            instrument_ids=[ctx["inst_mf_id"]],
+            preferred_id_types=("amfi_code", "isin"),
+            from_date=today_ist,
+            to_date=today_ist,
+        )
 
     with pytest.raises(ProviderCircuitOpenError):
         await sync_svc.sync_prices(
@@ -529,6 +541,9 @@ async def test_a8_cross_provider_ingestion_resilience_and_selection_pg(
             from_date=today_ist,
             to_date=today_ist,
         )
+
+    async with factory() as s:
+        assert await _snapshot_protected_tables(s) == pre_fail_snap
 
     # Recover AMFI circuit via expired cooldown + healthy response
     amfi_mode = "ok"
@@ -587,16 +602,18 @@ async def test_a8_cross_provider_ingestion_resilience_and_selection_pg(
         ),
         resilience=resilience,
     )
-    for _ in range(2):
-        with pytest.raises(Exception):
-            await sync_svc.sync_prices(
-                adapter=yf_tls_adapter,
-                user_id=ctx["owner_a_id"],
-                instrument_ids=[ctx["inst_aapl_id"]],
-                preferred_id_types=("yahoo_ticker",),
-                from_date=date(2025, 1, 15),
-                to_date=date(2025, 1, 15),
-            )
+    async with factory() as s:
+        pre_yf_fail_snap = await _snapshot_protected_tables(s)
+
+    with pytest.raises(ProviderTransientError):
+        await sync_svc.sync_prices(
+            adapter=yf_tls_adapter,
+            user_id=ctx["owner_a_id"],
+            instrument_ids=[ctx["inst_aapl_id"]],
+            preferred_id_types=("yahoo_ticker",),
+            from_date=date(2025, 1, 15),
+            to_date=date(2025, 1, 15),
+        )
 
     # Now yfinance circuit is OPEN; verify ProviderCircuitOpenError
     with pytest.raises(ProviderCircuitOpenError):
@@ -608,6 +625,216 @@ async def test_a8_cross_provider_ingestion_resilience_and_selection_pg(
             from_date=date(2025, 1, 15),
             to_date=date(2025, 1, 15),
         )
+
+    async with factory() as s:
+        assert await _snapshot_protected_tables(s) == pre_yf_fail_snap
+
+    # Prove provider isolation while yfinance is OPEN:
+    # nse_bhavcopy, mfapi, rbi_dbie, fred (with BYOK), and ccxt_public all succeed!
+    sync_date = date(2025, 1, 15)
+    bhav_buf = io.BytesIO()
+    with zipfile.ZipFile(bhav_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "BhavCopy_NSE_CM_0_0_0_20250115_F_0000.csv",
+            (
+                "TradDt,TckrSymb,SctySrs,ISIN,OpnPric,HghPric,LwPric,ClsPric,TtlTradgVol\n"
+                "2025-01-15,INFY,EQ,INE009A01021,1890.00,1915.00,1885.00,1905.00,123456\n"
+            ),
+        )
+    nse_adapter = NseBhavcopyAdapter(
+        resilience=resilience,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"nsearchives.nseindia.com"}),
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, content=bhav_buf.getvalue())),
+            dns_resolver=_public_dns,
+        ),
+    )
+    r_nse = await sync_svc.sync_prices(
+        adapter=nse_adapter,
+        user_id=ctx["owner_a_id"],
+        instrument_ids=[ctx["inst_infy_id"]],
+        preferred_id_types=("nse_symbol", "isin"),
+        from_date=sync_date,
+        to_date=sync_date,
+    )
+    assert r_nse.status == "COMPLETED"
+    assert r_nse.ingested_count == 1
+
+    mfapi_adapter = MfapiNavAdapter(
+        resilience=resilience,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"api.mfapi.in"}),
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={
+                        "status": "SUCCESS",
+                        "meta": {"scheme_code": 119551, "scheme_name": "Parag Parikh Flexi Cap"},
+                        "data": [
+                            {"date": today_ist.strftime("%d-%m-%Y"), "nav": "81.0000"},
+                            {"date": "14-01-2025", "nav": "80.0000"},
+                        ],
+                    },
+                )
+            ),
+            dns_resolver=_public_dns,
+        ),
+    )
+    r_mfapi = await sync_svc.sync_prices(
+        adapter=mfapi_adapter,
+        user_id=ctx["owner_a_id"],
+        instrument_ids=[ctx["inst_mf_id"]],
+        preferred_id_types=("amfi_code",),
+        from_date=date(2025, 1, 14),
+        to_date=today_ist,
+    )
+    assert r_mfapi.status == "COMPLETED"
+    assert r_mfapi.ingested_count >= 1
+
+    rbi_adapter = RbiDbieFxAdapter(
+        resilience=resilience,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"www.fbil.org.in"}),
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json=[{"processRunDate": "15-01-2025", "currencyPair": "USD / INR", "rate": "86.2500"}],
+                )
+            ),
+            dns_resolver=_public_dns,
+        ),
+    )
+    r_rbi = await sync_svc.sync_fx_rates(
+        adapter=rbi_adapter,
+        user_id=ctx["owner_a_id"],
+        fx_pairs=[("USD", "INR")],
+        from_date=sync_date,
+        to_date=sync_date,
+    )
+    assert r_rbi.status == "COMPLETED"
+    assert r_rbi.ingested_count == 1
+
+    async with factory() as s:
+        await MarketDataProviderManagementService(s).rotate_user_credential(
+            provider_code="fred",
+            user_id=ctx["owner_a_id"],
+            api_key="A8_FRED_BYOK_KEY",
+            keyring=keyring,
+        )
+        await s.commit()
+
+    fred_adapter = FredFxAdapter(
+        resilience=resilience,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"api.stlouisfed.org"}),
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={"observations": [{"date": "2025-01-14", "value": "85.9000"}]},
+                )
+            ),
+            dns_resolver=_public_dns,
+        ),
+    )
+    r_fred = await sync_svc.sync_fx_rates(
+        adapter=fred_adapter,
+        user_id=ctx["owner_a_id"],
+        fx_pairs=[("USD", "INR")],
+        from_date=date(2025, 1, 14),
+        to_date=date(2025, 1, 14),
+    )
+    assert r_fred.status == "COMPLETED"
+    assert r_fred.ingested_count == 1
+
+    open_ms = int(datetime(2025, 1, 15, 0, 0, 0, tzinfo=UTC).timestamp() * 1000)
+    close_ms = int(datetime(2025, 1, 15, 23, 59, 59, 999000, tzinfo=UTC).timestamp() * 1000)
+    ccxt_adapter = CcxtPublicCryptoAdapter(
+        resilience=resilience,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"data-api.binance.vision"}),
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json=[[open_ms, "99000", "101000", "98500", "100500.00", "42", close_ms]],
+                )
+            ),
+            dns_resolver=_public_dns,
+        ),
+        expected_currencies={ctx["inst_btc_id"]: "USD"},
+        allow_usdt_as_usd=True,
+        now_provider=lambda: datetime(2025, 1, 16, 0, 0, 0, tzinfo=UTC),
+    )
+    r_ccxt = await sync_svc.sync_prices(
+        adapter=ccxt_adapter,
+        user_id=ctx["owner_a_id"],
+        instrument_ids=[ctx["inst_btc_id"]],
+        preferred_id_types=("coingecko_id",),
+        from_date=sync_date,
+        to_date=sync_date,
+    )
+    assert r_ccxt.status == "COMPLETED"
+    assert r_ccxt.ingested_count == 1
+
+    # Also exercise successful YfinanceEquityAdapter sync after unblocking circuit
+    async with factory() as s:
+        prov = (
+            await s.execute(select(DataProvider).where(DataProvider.code == "yfinance"))
+        ).scalar_one()
+        prov.circuit_state = "closed"
+        prov.consecutive_failures = 0
+        prov.cooldown_until = None
+        await s.commit()
+
+    yf_ok_ts = int(datetime(2025, 1, 15, 21, 0, 0, tzinfo=UTC).timestamp())
+    yf_ok_adapter = YfinanceEquityAdapter(
+        resilience=resilience,
+        http_client=SecureProviderHttpClient(
+            allowed_hosts=frozenset({"query1.finance.yahoo.com"}),
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={
+                        "chart": {
+                            "result": [
+                                {
+                                    "meta": {
+                                        "currency": "USD",
+                                        "exchangeName": "NMS",
+                                        "regularMarketTime": yf_ok_ts,
+                                    },
+                                    "timestamp": [yf_ok_ts],
+                                    "indicators": {
+                                        "quote": [
+                                            {
+                                                "open": [228.0],
+                                                "high": [232.0],
+                                                "low": [227.0],
+                                                "close": [230.0],
+                                                "volume": [1000000],
+                                            }
+                                        ],
+                                    },
+                                }
+                            ],
+                            "error": None,
+                        }
+                    },
+                )
+            ),
+            dns_resolver=_public_dns,
+        ),
+        now_provider=lambda: datetime(2025, 1, 16, 0, 0, 0, tzinfo=UTC),
+    )
+    r_yf_ok = await sync_svc.sync_prices(
+        adapter=yf_ok_adapter,
+        user_id=ctx["owner_a_id"],
+        instrument_ids=[ctx["inst_aapl_id"]],
+        preferred_id_types=("yahoo_ticker",),
+        from_date=sync_date,
+        to_date=sync_date,
+    )
+    assert r_yf_ok.status == "COMPLETED"
+    assert r_yf_ok.ingested_count == 1
 
     # Malformed JSON payload rejected cleanly by parse/validation
     yf_bad_json_adapter = YfinanceEquityAdapter(
@@ -628,6 +855,9 @@ async def test_a8_cross_provider_ingestion_resilience_and_selection_pg(
         prov.cooldown_until = None
         await s.commit()
 
+    async with factory() as s:
+        pre_bad_json_snap = await _snapshot_protected_tables(s)
+
     with pytest.raises(ProviderDataValidationError):
         await sync_svc.sync_prices(
             adapter=yf_bad_json_adapter,
@@ -639,13 +869,16 @@ async def test_a8_cross_provider_ingestion_resilience_and_selection_pg(
             fail_fast=True,
         )
 
+    async with factory() as s:
+        assert await _snapshot_protected_tables(s) == pre_bad_json_snap
+
     # 3. Amendment 2 — Competing quotes & actual selection in PortfolioValuationService:
-    #    Seed competing quotes for INFY, AAPL, MF1, and direct/inverse FX (USD/INR).
-    val_date = date(2025, 1, 15)
-    ts_eod = datetime(2025, 1, 15, 10, 0, 0, tzinfo=UTC)
-    ts_delayed = datetime(2025, 1, 15, 14, 0, 0, tzinfo=UTC)
-    ts_us_eod = datetime(2025, 1, 15, 21, 0, 0, tzinfo=UTC)
-    ts_us_delayed = datetime(2025, 1, 15, 22, 0, 0, tzinfo=UTC)
+    #    Seed competing quotes on 2025-01-20 for INFY, AAPL, MF1, and direct/inverse FX (USD/INR).
+    val_date = date(2025, 1, 20)
+    ts_eod = datetime(2025, 1, 20, 10, 0, 0, tzinfo=UTC)
+    ts_delayed = datetime(2025, 1, 20, 14, 0, 0, tzinfo=UTC)
+    ts_us_eod = datetime(2025, 1, 20, 21, 0, 0, tzinfo=UTC)
+    ts_us_delayed = datetime(2025, 1, 20, 22, 0, 0, tzinfo=UTC)
 
     async with factory() as s:
         # Hold 10 INFY, 5 AAPL, 100 MF1 for Portfolio A
@@ -827,35 +1060,35 @@ async def test_a8_cross_provider_ingestion_resilience_and_selection_pg(
                 PriceHistory(
                     instrument_id=ctx["inst_mf_id"],
                     provider_id=ctx["providers"]["mfapi"],
-                    price_timestamp=datetime(2025, 1, 14, 10, 0, tzinfo=UTC),
-                    price_date=date(2025, 1, 14),
+                    price_timestamp=datetime(2025, 1, 19, 10, 0, tzinfo=UTC),
+                    price_date=date(2025, 1, 19),
                     interval="NAV",
                     price_type="NAV",
                     close_price=Decimal("81.00"),
                     currency="INR",
                     is_adjusted=False,
-                    fetched_at=datetime(2025, 1, 14, 10, 0, tzinfo=UTC),
+                    fetched_at=datetime(2025, 1, 19, 10, 0, tzinfo=UTC),
                 ),
                 # Competing FX: FRED (87.00, 23:59:59 UTC -> excluded at 22:30 UTC) vs RBI (86.00, 07:30 UTC)
                 CurrencyExchangeRate(
                     base_currency="USD",
                     quote_currency="INR",
                     rate_date=val_date,
-                    rate_timestamp=datetime(2025, 1, 15, 7, 30, tzinfo=UTC),
+                    rate_timestamp=datetime(2025, 1, 20, 7, 30, tzinfo=UTC),
                     rate=Decimal("86.0000000000"),
                     provider_id=ctx["providers"]["rbi_dbie"],
                     rate_type="REFERENCE_EOD",
-                    fetched_at=datetime(2025, 1, 15, 7, 30, tzinfo=UTC),
+                    fetched_at=datetime(2025, 1, 20, 7, 30, tzinfo=UTC),
                 ),
                 CurrencyExchangeRate(
                     base_currency="USD",
                     quote_currency="INR",
                     rate_date=val_date,
-                    rate_timestamp=datetime(2025, 1, 15, 23, 59, 59, tzinfo=UTC),
+                    rate_timestamp=datetime(2025, 1, 20, 23, 59, 59, tzinfo=UTC),
                     rate=Decimal("87.0000000000"),
                     provider_id=ctx["providers"]["fred"],
                     rate_type="REFERENCE_EOD",
-                    fetched_at=datetime(2025, 1, 15, 23, 59, 59, tzinfo=UTC),
+                    fetched_at=datetime(2025, 1, 20, 23, 59, 59, tzinfo=UTC),
                 ),
             ]
         )
@@ -866,7 +1099,7 @@ async def test_a8_cross_provider_ingestion_resilience_and_selection_pg(
             user_id=ctx["owner_a_id"],
             portfolio_id=ctx["portfolio_a_id"],
             valuation_date=val_date,
-            as_of_ts=datetime(2025, 1, 15, 22, 30, tzinfo=UTC),
+            as_of_ts=datetime(2025, 1, 20, 22, 30, tzinfo=UTC),
             valuation_mode="daily_snapshot",
         )
         await s.commit()
@@ -891,17 +1124,29 @@ async def test_a8_cross_provider_ingestion_resilience_and_selection_pg(
                 base_currency="USD",
                 quote_currency="INR",
                 rate_date=val_date,
-                rate_timestamp=datetime(2025, 1, 15, 7, 30, tzinfo=UTC),
+                rate_timestamp=datetime(2025, 1, 20, 7, 30, tzinfo=UTC),
                 rate=Decimal("86.0000000000"),
                 provider_code="rbi_dbie",
                 rate_type="REFERENCE_EOD",
             ),
             valuation_date=val_date,
-            as_of_ts=datetime(2025, 1, 15, 22, 30, tzinfo=UTC),
+            as_of_ts=datetime(2025, 1, 20, 22, 30, tzinfo=UTC),
         )
         assert fx_inv.from_currency == "INR"
         assert fx_inv.to_currency == "USD"
         assert abs(fx_inv.rate_used - (Decimal("1") / Decimal("86"))) < Decimal("1e-9")
+
+        # AMFI (priority 100, 85.50) vs MFAPI (priority 80, 81.00) on today_ist -> AMFI must win!
+        val_today = await val_svc.compute_valuation(
+            user_id=ctx["owner_a_id"],
+            portfolio_id=ctx["portfolio_a_id"],
+            valuation_date=today_ist,
+            as_of_ts=datetime(today_ist.year, today_ist.month, today_ist.day, 23, 59, 59, tzinfo=UTC),
+            valuation_mode="daily_snapshot",
+        )
+        await s.commit()
+        by_inst_today = {h.instrument_id: h for h in val_today.holdings}
+        assert by_inst_today[ctx["inst_mf_id"]].market_value_base == Decimal("8550.000000")
 
 
 async def test_a8_end_to_end_valuation_tax_lots_cas_and_parquet_authority_pg(
@@ -1033,6 +1278,42 @@ async def test_a8_end_to_end_valuation_tax_lots_cas_and_parquet_authority_pg(
             )
         )
 
+        # Buy 100 MF1 @ 80 on 2025-01-05 for CAS reconciliation test
+        await posting.post_transaction(
+            PostTransactionCommand(
+                user_id=ctx["owner_a_id"],
+                portfolio_id=ctx["portfolio_a_id"],
+                account_id=ctx["account_a_id"],
+                txn_type=TxnType.BUY,
+                trade_date=date(2025, 1, 5),
+                settlement_date=date(2025, 1, 5),
+                settlement_status=SettlementStatus.CONFIRMED,
+                effective_at=datetime(2025, 1, 5, 10, 0, tzinfo=UTC),
+                currency="INR",
+                gross_amount=Decimal("8000.00"),
+                net_amount=Decimal("8000.00"),
+                source_type=SourceType.MANUAL,
+                idempotency_key="a8-cas-buy-mf1",
+                legs=(
+                    JournalLegInput(
+                        entry_account_type="ASSET_POSITION",
+                        direction="DEBIT",
+                        amount=Decimal("8000.00"),
+                        currency="INR",
+                        instrument_id=ctx["inst_mf_id"],
+                        quantity=Decimal("100"),
+                        unit_price=Decimal("80.00"),
+                    ),
+                    JournalLegInput(
+                        entry_account_type="CASH",
+                        direction="CREDIT",
+                        amount=Decimal("8000.00"),
+                        currency="INR",
+                    ),
+                ),
+            )
+        )
+
         # Seed Market Data (raw + adjusted INFY, FX USD/INR)
         ts_p = datetime(2025, 1, 15, 10, 0, tzinfo=UTC)
         ts_fx = datetime(2025, 1, 15, 7, 30, tzinfo=UTC)
@@ -1087,7 +1368,7 @@ async def test_a8_end_to_end_valuation_tax_lots_cas_and_parquet_authority_pg(
             trigger_reason="A8_AUDIT",
         )
         await s.commit()
-        assert lot_res.open_lot_count == 1
+        assert lot_res.open_lot_count == 2
         assert lot_res.disposal_count == 1
 
         val_res = await PortfolioValuationService(s).compute_valuation(
@@ -1102,13 +1383,18 @@ async def test_a8_end_to_end_valuation_tax_lots_cas_and_parquet_authority_pg(
         infy_h = next(h for h in val_res.holdings if h.instrument_id == ctx["inst_infy_id"])
         assert infy_h.quantity == Decimal("15.000000000000")
 
-    # Upload + parse CAS PDF via API and verify ledger/tax-lots are untouched
+    # Upload + parse + reconcile encrypted CAMS CAS PDF via API and verify ledger/tax-lots untouched
     owner_headers = {"Authorization": f"Bearer {ctx['token_a']}"}
     cas_bytes = _make_cas_pdf_bytes(
         [
-            "NSDL e-CAS Statement",
-            "Folio No: 12345678",
-            "INE009A01021 Infosys Ltd 15.000 1900.12 28501.80",
+            "CAMS Consolidated Account Statement",
+            "01-Jan-2025 to 31-Jan-2025",
+            "Folio No: 91029384/12",
+            "Parag Parikh Flexi Cap - ISIN: INF879O01027",
+            "05-Jan-2025 | SIP Purchase | 8,000.00 | 80.000 | 100.0000",
+            "Closing Unit Balance: 100.000",
+            "Total Cost Value: 8,000.00",
+            "Market Value on 31-Jan-2025: 8,550.00",
         ],
         password="A8CASPASSWORD",
     )
@@ -1120,7 +1406,7 @@ async def test_a8_end_to_end_valuation_tax_lots_cas_and_parquet_authority_pg(
             f"/api/v1/portfolios/{ctx['portfolio_a_id']}/imports",
             headers=owner_headers,
             params={
-                "source_type": "cas_nsdl_cdsl",
+                "source_type": "cas_cams",
                 "original_filename": "cas_a8.pdf",
                 "account_id": str(ctx["account_a_id"]),
             },
@@ -1131,16 +1417,33 @@ async def test_a8_end_to_end_valuation_tax_lots_cas_and_parquet_authority_pg(
 
         r_parse = await client.post(
             f"/api/v1/portfolios/{ctx['portfolio_a_id']}/imports/{import_id}/parse",
-            headers=owner_headers,
-            json={"pdf_password": "A8CASPASSWORD"},
+            headers={**owner_headers, "X-PDF-Password": "A8CASPASSWORD"},
         )
-        assert r_parse.status_code in (200, 422), r_parse.text
+        assert r_parse.status_code == 200, r_parse.text
+        parse_data = r_parse.json()["data"]
+        assert parse_data["status"] == "VALIDATED"
+        assert parse_data["valid_rows"] >= 1
+
+        r_rec = await client.post(
+            f"/api/v1/portfolios/{ctx['portfolio_a_id']}/imports/{import_id}/reconcile",
+            headers=owner_headers,
+            json={"include_cost_basis": False},
+        )
+        assert r_rec.status_code == 200, r_rec.text
+        rec_data = r_rec.json()["data"]
+        assert rec_data["counts_by_scope"] == {"HOLDING_QTY": 1}
+        assert rec_data["counts_by_status"] == {"MATCHED": 1}
+        qty_rec = next(
+            r for r in rec_data["records"] if r["reconciliation_scope"] == "HOLDING_QTY"
+        )
+        assert Decimal(qty_rec["ledger_value"]) == Decimal("100")
 
     async with factory() as s:
         post_cas_snap = await _snapshot_protected_tables(s)
         assert post_cas_snap == pre_cas_snap
 
-    # Export raw + adjusted prices and FX to Parquet, verify OK, then corrupt/delete Parquet
+    # Export raw + adjusted prices and FX to Parquet, verify OK, cleanup-orphans, & assert non-mutation
+    pre_parquet_snap = post_cas_snap
     async with _test_client(db_engine, settings) as client:
         for payload in (
             {
@@ -1235,6 +1538,14 @@ async def test_a8_end_to_end_valuation_tax_lots_cas_and_parquet_authority_pg(
         assert ("PRICES", "CHECKSUM_MISMATCH") in statuses
         assert ("PRICES", "IO_ERROR") in statuses
 
+        r_clean = await client.post(
+            "/api/v1/market-data/parquet/cleanup-orphans", headers=owner_headers
+        )
+        assert r_clean.status_code == 200
+
+    async with factory() as s:
+        assert await _snapshot_protected_tables(s) == pre_parquet_snap
+
     # Prove valuation & tax-lot queries still succeed identically from PostgreSQL
     async with factory() as s:
         val_after = await PortfolioValuationService(s).compute_valuation(
@@ -1248,8 +1559,9 @@ async def test_a8_end_to_end_valuation_tax_lots_cas_and_parquet_authority_pg(
             user_id=ctx["owner_a_id"],
             portfolio_id=ctx["portfolio_a_id"],
         )
-        assert total_lots == 1
-        assert lots_after[0].remaining_qty == "15.000000000000"
+        assert total_lots == 2
+        infy_lot = next(lot for lot in lots_after if lot.instrument_id == ctx["inst_infy_id"])
+        assert infy_lot.remaining_qty == "15.000000000000"
         infy_h2 = next(h for h in val_after.holdings if h.instrument_id == ctx["inst_infy_id"])
         assert infy_h2.market_value_base == infy_h.market_value_base
 
