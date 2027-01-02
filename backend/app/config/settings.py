@@ -95,6 +95,14 @@ class Settings(BaseSettings):
         default=100 * 1024 * 1024, ge=1024, le=1024 * 1024 * 1024
     )
 
+    # Phase B: RIAAN Core AI (Ollama zero-egress default + gated BYOK cloud)
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_allow_non_loopback: bool = False
+    ollama_default_model: str = "qwen2.5:7b-instruct"
+    ollama_timeout_seconds: int = Field(default=60, ge=5, le=600)
+    ollama_max_concurrency: int = Field(default=1, ge=1, le=1)
+    cloud_llm_egress_enabled: bool = False
+
     @field_validator("api_prefix")
     @classmethod
     def _validate_api_prefix(cls, value: str) -> str:
@@ -149,6 +157,14 @@ class Settings(BaseSettings):
             raise ValueError("Wildcard '*' is forbidden in allowed_hosts.")
         if self.redis_enabled and not self.redis_url.startswith(("redis://", "rediss://")):
             raise ValueError("redis_url must use redis:// or rediss:// when redis_enabled is True.")
+        parsed_ollama = urlsplit(self.ollama_base_url.strip())
+        if parsed_ollama.scheme not in ("http", "https") or not parsed_ollama.hostname:
+            raise ValueError("ollama_base_url must be a valid http:// or https:// URL.")
+        ollama_host = parsed_ollama.hostname.lower()
+        if not self.ollama_allow_non_loopback and ollama_host not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError(
+                "ollama_base_url must target a loopback host unless ollama_allow_non_loopback=True."
+            )
         if self.env == "production":
             if self.cookie_secure is not True:
                 raise ValueError("Production requires cookie_secure=True for authentication cookies.")

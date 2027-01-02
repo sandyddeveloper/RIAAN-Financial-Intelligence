@@ -114,6 +114,12 @@ def test_schema_contains_approved_foundation_and_core_accounting_tables() -> Non
         "provider_instrument_mappings",
         "market_data_parquet_catalog",
     }
+    expected_ai_core_tables = {
+        "llm_provider_configs",
+        "research_runs",
+        "evidence_ledger",
+        "research_memory",
+    }
     actual = set(Base.metadata.tables.keys())
     assert (
         actual
@@ -121,6 +127,7 @@ def test_schema_contains_approved_foundation_and_core_accounting_tables() -> Non
         | expected_core_accounting
         | expected_tax_lot_tables
         | expected_market_data_provider_tables
+        | expected_ai_core_tables
     )
     # Forbidden trading/order tables MUST NOT exist.
     disallowed = {

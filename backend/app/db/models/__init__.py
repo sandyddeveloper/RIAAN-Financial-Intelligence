@@ -21,6 +21,12 @@ from app.db.models.accounting import (
     TransactionEntry,
     TransactionFee,
 )
+from app.db.models.ai_core import (
+    EvidenceLedgerEntry,
+    LlmProviderConfig,
+    ResearchMemoryEntry,
+    ResearchRun,
+)
 from app.db.models.audit import AuditEvent
 from app.db.models.connections import BrokerConnection, DataProvider
 from app.db.models.system_config import SystemConfig
@@ -38,15 +44,19 @@ __all__ = [
     "CurrencyExchangeRate",
     "DataProvider",
     "DividendRecord",
+    "EvidenceLedgerEntry",
     "ExternalImport",
     "FinancialInstrument",
     "ImportRecord",
     "InstrumentIdentifier",
+    "LlmProviderConfig",
     "Portfolio",
     "PortfolioValuation",
     "PositionSnapshot",
     "PriceHistory",
     "ReconciliationRecord",
+    "ResearchMemoryEntry",
+    "ResearchRun",
     "SystemConfig",
     "Transaction",
     "TransactionEntry",

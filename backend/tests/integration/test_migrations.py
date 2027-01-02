@@ -79,6 +79,13 @@ MARKET_DATA_PROVIDER_TABLES = {
     "market_data_parquet_catalog",
 }
 
+AI_CORE_TABLES = {
+    "llm_provider_configs",
+    "research_runs",
+    "evidence_ledger",
+    "research_memory",
+}
+
 
 async def test_alembic_upgrade_downgrade_cycle(db_engine: AsyncEngine) -> None:
     _run_alembic("downgrade", "base")
@@ -118,6 +125,7 @@ async def test_alembic_upgrade_downgrade_cycle(db_engine: AsyncEngine) -> None:
             | CORE_ACCOUNTING_TABLES
             | TAX_LOT_TABLES
             | MARKET_DATA_PROVIDER_TABLES
+            | AI_CORE_TABLES
         )
         provider_count = (await conn.execute(text("SELECT count(*) FROM data_providers"))).scalar_one()
         assert provider_count == 12
