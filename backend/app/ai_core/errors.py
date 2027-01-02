@@ -58,3 +58,28 @@ class LlmProviderTransientError(RiaanError):
 class LlmResponseValidationError(RiaanError):
     status_code = 502
     error_code = "LLM_RESPONSE_VALIDATION_ERROR"
+
+
+class ToolFirewallError(RiaanError):
+    status_code = 422
+    error_code = "TOOL_FIREWALL_ERROR"
+
+
+class ToolForbiddenError(RiaanError):
+    status_code = 403
+    error_code = "TOOL_FORBIDDEN"
+
+
+class EvidenceValidationError(RiaanError):
+    status_code = 422
+    error_code = "EVIDENCE_VALIDATION_ERROR"
+
+
+class PiiMemoryBlockedError(RiaanError):
+    status_code = 422
+    error_code = "PII_MEMORY_BLOCKED"
+
+
+class SkillLoadError(RiaanError):
+    status_code = 422
+    error_code = "SKILL_LOAD_ERROR"
