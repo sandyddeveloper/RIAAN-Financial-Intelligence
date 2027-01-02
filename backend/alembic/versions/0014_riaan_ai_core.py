@@ -54,6 +54,7 @@ def upgrade() -> None:
             nullable=False,
             server_default=sa.text("now()"),
         ),
+        sa.UniqueConstraint("id", "user_id", name="uq_llm_provider_configs_id_user"),
         sa.UniqueConstraint(
             "user_id",
             "provider_code",
@@ -97,12 +98,7 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("portfolio_id", postgresql.UUID(as_uuid=True), nullable=True),
-        sa.Column(
-            "provider_config_id",
-            postgresql.UUID(as_uuid=True),
-            sa.ForeignKey("llm_provider_configs.id", ondelete="SET NULL"),
-            nullable=True,
-        ),
+        sa.Column("provider_config_id", postgresql.UUID(as_uuid=True), nullable=True),
         sa.Column("llm_provider", sa.String(length=32), nullable=False),
         sa.Column("llm_model", sa.String(length=120), nullable=False),
         sa.Column("cloud_egress_used", sa.Boolean(), nullable=False, server_default=sa.text("false")),
@@ -132,6 +128,16 @@ def upgrade() -> None:
             ["portfolios.id", "portfolios.user_id"],
             ondelete="RESTRICT",
             name="fk_research_runs_portfolio_user",
+        ),
+        sa.ForeignKeyConstraint(
+            ["provider_config_id", "user_id"],
+            ["llm_provider_configs.id", "llm_provider_configs.user_id"],
+            ondelete="RESTRICT",
+            name="fk_research_runs_provider_config_user",
+        ),
+        sa.CheckConstraint(
+            "char_length(query_text) >= 1 AND char_length(query_text) <= 8000",
+            name="ck_research_runs_query_text_len",
         ),
         sa.CheckConstraint(
             "llm_provider IN ('ollama', 'gemini', 'anthropic', 'openai_compatible')",

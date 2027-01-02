@@ -297,7 +297,7 @@ async def test_b1_provider_config_lifecycle_keyring_and_provenance_pg(
         assert g2.encryption_key_version == 2
         assert await svc_v1_v2.resolve_cloud_api_key(user_id=u1.id, provider_code="gemini") == secret_2
 
-        # Create a ResearchRun tied to this config, then delete config -> provenance retained!
+        # Create a ResearchRun tied to this config, deactivate config, & verify provenance retained
         run = ResearchRun(
             id=uuid.uuid4(),
             user_id=u1.id,
@@ -314,7 +314,7 @@ async def test_b1_provider_config_lifecycle_keyring_and_provenance_pg(
         s.add(run)
         await s.flush()
 
-        # Deactivate credential -> ciphertext cleared, resolve fails
+        # Deactivate credential -> ciphertext cleared, resolve fails, config retained for provenance
         deact = await svc_v1_v2.deactivate_cloud_credential(user_id=u1.id, provider_code="gemini")
         assert deact.is_active is False
         assert deact.has_credential is False
@@ -322,18 +322,52 @@ async def test_b1_provider_config_lifecycle_keyring_and_provenance_pg(
         with pytest.raises(LlmCredentialNotFoundError):
             await svc_v1_v2.resolve_cloud_api_key(user_id=u1.id, provider_code="gemini")
 
-        # Delete config row -> ResearchRun retains llm_provider and llm_model
+        await s.commit()
+
+    # Deleting a referenced config is blocked by RESTRICT, preserving run provenance
+    async with factory() as s:
         cfg_row = (
             await s.execute(select(LlmProviderConfig).where(LlmProviderConfig.id == g2.id))
         ).scalar_one()
         await s.delete(cfg_row)
-        await s.commit()
+        with pytest.raises(IntegrityError):
+            await s.commit()
+        await s.rollback()
+
+    # Cross-tenant provider_config_id on research_runs rejected at DB boundary
+    async with factory() as s:
+        u2 = User(
+            id=uuid.uuid4(),
+            email="b1_cross_cfg@example.com",
+            display_name="B1 Cross Cfg",
+            password_hash="x",
+            role="owner",
+            is_active=True,
+        )
+        s.add(u2)
+        await s.flush()
+        s.add(
+            ResearchRun(
+                id=uuid.uuid4(),
+                user_id=u2.id,
+                portfolio_id=None,
+                provider_config_id=g2.id,
+                llm_provider="gemini",
+                llm_model="gemini-2.5-flash",
+                query_text="Cross-tenant config hijack",
+                query_sha256=hashlib.sha256(b"Cross-tenant config hijack").hexdigest(),
+                status="running",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await s.commit()
+        await s.rollback()
 
     async with factory() as s:
         persisted_run = (
             await s.execute(select(ResearchRun).where(ResearchRun.id == run.id))
         ).scalar_one()
-        assert persisted_run.provider_config_id is None
+        assert persisted_run.provider_config_id == g2.id
         assert persisted_run.llm_provider == "gemini"
         assert persisted_run.llm_model == "gemini-2.5-flash"
 

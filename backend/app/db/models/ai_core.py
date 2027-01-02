@@ -30,6 +30,7 @@ class LlmProviderConfig(Base, UtcTimestampMixin):
 
     __tablename__ = "llm_provider_configs"
     __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uq_llm_provider_configs_id_user"),
         UniqueConstraint(
             "user_id",
             "provider_code",
@@ -92,6 +93,16 @@ class ResearchRun(Base, UtcTimestampMixin):
             ondelete="RESTRICT",
             name="fk_research_runs_portfolio_user",
         ),
+        ForeignKeyConstraint(
+            ["provider_config_id", "user_id"],
+            ["llm_provider_configs.id", "llm_provider_configs.user_id"],
+            ondelete="RESTRICT",
+            name="fk_research_runs_provider_config_user",
+        ),
+        CheckConstraint(
+            "char_length(query_text) >= 1 AND char_length(query_text) <= 8000",
+            name="ck_research_runs_query_text_len",
+        ),
         CheckConstraint(
             "llm_provider IN ('ollama', 'gemini', 'anthropic', 'openai_compatible')",
             name="ck_research_runs_valid_provider",
@@ -122,11 +133,7 @@ class ResearchRun(Base, UtcTimestampMixin):
         nullable=False,
     )
     portfolio_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
-    provider_config_id: Mapped[UUID | None] = mapped_column(
-        PG_UUID(as_uuid=True),
-        ForeignKey("llm_provider_configs.id", ondelete="SET NULL"),
-        nullable=True,
-    )
+    provider_config_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
     llm_provider: Mapped[str] = mapped_column(String(32), nullable=False)
     llm_model: Mapped[str] = mapped_column(String(120), nullable=False)
     cloud_egress_used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
