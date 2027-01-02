@@ -24,11 +24,12 @@ import os
 import re
 import stat
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Iterator, Literal
 from uuid import UUID, uuid4
 
 import pyarrow as pa
@@ -176,6 +177,67 @@ def _fsync_directory(dir_path: Path) -> None:
         os.close(dir_fd)
 
 
+def _acquire_nonblocking_lock(lock_path: Path) -> int | None:
+    """Try to acquire an OS-level non-blocking exclusive lock on ``lock_path``.
+
+    Returns the open file descriptor on success, or ``None`` if another active
+    writer holds the lock. Kernel automatically releases the lock on crash/exit.
+    """
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _release_lock_fd(fd: int, lock_path: Path | None = None) -> None:
+    try:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        elif os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if lock_path is not None:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+@contextmanager
+def _active_tmp_writer_lock(tmp_path: Path) -> Iterator[None]:
+    """Hold an OS-level exclusive lock on ``tmp_path``'s sidecar ``.lock`` during write."""
+    lock_path = tmp_path.with_suffix(".lock")
+    fd = _acquire_nonblocking_lock(lock_path)
+    if fd is None:
+        raise ConflictError(f"Temporary generation lock is already held: {lock_path.name}")
+    try:
+        yield
+    finally:
+        _release_lock_fd(fd, lock_path)
+
+
 def _open_regular_readonly(path: Path) -> int:
     """Open ``path`` read-only with ``O_NOFOLLOW`` and verify it is a regular file."""
     flags = os.O_RDONLY
@@ -307,39 +369,44 @@ class ParquetMarketDataStore:
             raise ConflictError(f"Immutable generation path already exists: {rel_path}")
 
         tmp_path = dest_path.parent / f".tmp_{uuid4().hex}.parquet"
-        try:
-            with open(tmp_path, "wb") as tmp_f:
-                pq.write_table(
-                    table,
-                    tmp_f,
-                    compression=self._compression,
-                    use_dictionary=True,
-                    write_statistics=True,
-                )
-                tmp_f.flush()
-                os.fsync(tmp_f.fileno())
-            file_sha256, file_size = _compute_file_sha256(tmp_path)
-            if file_size > self._max_file_bytes:
-                raise InvalidFinancialValueError(
-                    f"Parquet generation exceeds max_file_bytes ({self._max_file_bytes})."
-                )
-            verified_table = pq.read_table(tmp_path)
-            if not verified_table.schema.equals(expected_schema, check_metadata=False):
-                raise InvalidFinancialValueError("Written Parquet schema verification failed.")
-            if verified_table.num_rows != table.num_rows:
-                raise InvalidFinancialValueError("Written Parquet row_count verification failed.")
-
-            # Re-check containment immediately before atomic rename into immutable path.
-            if not tmp_path.resolve().is_relative_to(root):
-                raise InvalidFinancialValueError("Temporary Parquet path escaped root.")
-            os.replace(tmp_path, dest_path)
-            _fsync_directory(dest_path.parent)
-        except Exception:
+        with _active_tmp_writer_lock(tmp_path):
             try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+                with open(tmp_path, "wb") as tmp_f:
+                    pq.write_table(
+                        table,
+                        tmp_f,
+                        compression=self._compression,
+                        use_dictionary=True,
+                        write_statistics=True,
+                    )
+                    tmp_f.flush()
+                    os.fsync(tmp_f.fileno())
+                file_sha256, file_size = _compute_file_sha256(tmp_path)
+                if file_size > self._max_file_bytes:
+                    raise InvalidFinancialValueError(
+                        f"Parquet generation exceeds max_file_bytes ({self._max_file_bytes})."
+                    )
+                verified_table = pq.read_table(tmp_path)
+                if not verified_table.schema.equals(expected_schema, check_metadata=False):
+                    raise InvalidFinancialValueError(
+                        "Written Parquet schema verification failed."
+                    )
+                if verified_table.num_rows != table.num_rows:
+                    raise InvalidFinancialValueError(
+                        "Written Parquet row_count verification failed."
+                    )
+
+                # Re-check containment immediately before atomic rename into immutable path.
+                if not tmp_path.resolve().is_relative_to(root):
+                    raise InvalidFinancialValueError("Temporary Parquet path escaped root.")
+                os.replace(tmp_path, dest_path)
+                _fsync_directory(dest_path.parent)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
 
         return WrittenGenerationArtifact(
             dataset_kind=dataset_kind,
@@ -386,10 +453,10 @@ class ParquetMarketDataStore:
                 r.price_type,
                 r.is_adjusted,
                 r.close_price,
-                r.open_price if r.open_price is not None else _zero,
-                r.high_price if r.high_price is not None else _zero,
-                r.low_price if r.low_price is not None else _zero,
-                r.volume if r.volume is not None else _zero,
+                (r.open_price is not None, r.open_price if r.open_price is not None else _zero),
+                (r.high_price is not None, r.high_price if r.high_price is not None else _zero),
+                (r.low_price is not None, r.low_price if r.low_price is not None else _zero),
+                (r.volume is not None, r.volume if r.volume is not None else _zero),
                 r.currency.upper(),
                 r.checksum_sha256,
                 _ensure_utc(r.fetched_at, field_name="fetched_at"),
@@ -660,13 +727,21 @@ class ParquetMarketDataStore:
                 continue
             rel = p.relative_to(root).as_posix()
             if p.name.startswith(".tmp_"):
-                try:
-                    age = now_ts - p.stat().st_mtime
-                except OSError:
+                lock_path = p.with_suffix(".lock")
+                lock_fd = _acquire_nonblocking_lock(lock_path)
+                if lock_fd is None:
+                    # Active writer still holds the lock; never delete.
                     continue
-                if age >= stale_tmp_max_age_seconds:
-                    self._resolve_safe_relative_path(rel).unlink(missing_ok=True)
-                    removed += 1
+                try:
+                    try:
+                        age = now_ts - p.stat().st_mtime
+                    except OSError:
+                        continue
+                    if age >= stale_tmp_max_age_seconds:
+                        self._resolve_safe_relative_path(rel).unlink(missing_ok=True)
+                        removed += 1
+                finally:
+                    _release_lock_fd(lock_fd, lock_path)
                 continue
             if rel in referenced_relative_paths:
                 continue

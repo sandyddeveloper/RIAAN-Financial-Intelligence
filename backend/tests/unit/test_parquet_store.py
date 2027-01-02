@@ -440,3 +440,61 @@ def test_parquet_exact_decimal_rejection_stale_tmp_cleanup_and_tie_breakers() ->
         assert removed == 1
         assert not tmp_old.exists()
         assert tmp_new.exists()
+
+        # Null-vs-zero tie-breaker: None and Decimal("0") must sort deterministically
+        r_vol_none = _p(Decimal("100.00"), vol=None)
+        r_vol_zero = _p(Decimal("100.00"), vol=Decimal("0"))
+        art_nz = store.write_price_generation(
+            instrument_id=inst_id,
+            provider_id=prov_id,
+            interval="1D",
+            is_adjusted=False,
+            partition_year=2025,
+            rows=[r_vol_none, r_vol_zero],
+        )
+        art_zn = store.write_price_generation(
+            instrument_id=inst_id,
+            provider_id=prov_id,
+            interval="1D",
+            is_adjusted=False,
+            partition_year=2025,
+            rows=[r_vol_zero, r_vol_none],
+        )
+        assert art_nz.file_sha256 == art_zn.file_sha256
+        read_nz = store.read_price_generation(
+            relative_path=art_nz.relative_path, expected_sha256=art_nz.file_sha256
+        )
+        assert [r.volume for r in read_nz] == [None, Decimal("0.000000")]
+
+        # Active writer holding sidecar lock protects old .tmp_ from cleanup
+        from app.accounting.services.parquet_store import _active_tmp_writer_lock
+
+        tmp_slow = Path(tmp_dir) / "prices" / ".tmp_slow_active.parquet"
+        tmp_slow.write_bytes(b"in-progress")
+        os.utime(tmp_slow, (old_time, old_time))
+
+        with _active_tmp_writer_lock(tmp_slow):
+            removed_while_locked = store.cleanup_orphan_generations(
+                referenced_relative_paths={
+                    art_fwd.relative_path,
+                    art_rev.relative_path,
+                    art_nz.relative_path,
+                    art_zn.relative_path,
+                },
+                stale_tmp_max_age_seconds=3600,
+            )
+            assert removed_while_locked == 0
+            assert tmp_slow.exists()
+
+        # Once writer lock is released, stale .tmp_ is safely reclaimed
+        removed_after_release = store.cleanup_orphan_generations(
+            referenced_relative_paths={
+                art_fwd.relative_path,
+                art_rev.relative_path,
+                art_nz.relative_path,
+                art_zn.relative_path,
+            },
+            stale_tmp_max_age_seconds=3600,
+        )
+        assert removed_after_release == 1
+        assert not tmp_slow.exists()
