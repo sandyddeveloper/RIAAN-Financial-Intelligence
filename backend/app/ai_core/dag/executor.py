@@ -317,22 +317,22 @@ class DagResearchOrchestrator:
             )
         )
 
+        timeout_cm: asyncio.Timeout | None = None
         try:
             remaining_global = deadline_mono - time.monotonic()
             if remaining_global <= 0:
                 raise DagGlobalTimeoutError("Global DAG deadline expired before execution.")
 
+            timeout_cm = asyncio.timeout(remaining_global)
             try:
-                await asyncio.wait_for(
-                    self._run_dag_waves(
+                async with timeout_cm:
+                    await self._run_dag_waves(
                         prepared=prepared,
                         budget=budget,
                         outcomes=outcomes,
                         cloud_sem=cloud_sem,
                         deadline_mono=deadline_mono,
-                    ),
-                    timeout=remaining_global,
-                )
+                    )
             except TimeoutError as exc:
                 raise DagGlobalTimeoutError("Global DAG deadline expired.") from exc
 
@@ -446,7 +446,9 @@ class DagResearchOrchestrator:
             )
         except BaseExceptionGroup as eg:
             leaves = self._flatten_exception_group(eg)
-            if any(isinstance(x, DagGlobalTimeoutError) for x in leaves):
+            if any(isinstance(x, DagGlobalTimeoutError) for x in leaves) or (
+                timeout_cm is not None and timeout_cm.expired()
+            ):
                 err_code, err_msg = "DAG_TIMEOUT", "DAG research run exceeded global timeout."
             else:
                 err_code, err_msg = "DAG_INFRASTRUCTURE_ERROR", "DAG infrastructure failure."
@@ -658,7 +660,10 @@ class DagResearchOrchestrator:
                     timeout=node_budget,
                 )
             except TimeoutError as exc:
-                if deadline_mono - time.monotonic() <= 0:
+                if (
+                    remaining_global < prepared.node_timeout_seconds
+                    or deadline_mono - time.monotonic() <= 0
+                ):
                     raise DagGlobalTimeoutError("Global DAG deadline expired.") from exc
                 raise DagNodeTimeoutError(f"Node {code!r} exceeded node timeout.") from exc
 

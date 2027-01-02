@@ -900,6 +900,9 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
         encryption_master_key=settings.encryption_master_key.get_secret_value(),
         jwt_secret_key="j" * 32,
         vda_authorized_verifier_ids=str(verifier_user.id),
+        vda_trusted_issuer_hmac_keys_json=json.dumps(
+            {"coindcx_v1": issuer_hmac_key.decode("utf-8")}
+        ),
     )
     owner_ctx = AuthenticatedContext(user=user, session=owner_sess)
     verifier_ctx = AuthenticatedContext(user=verifier_user, session=verifier_sess)
@@ -941,7 +944,7 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
                 transaction_id=tx_verified.id,
                 document_bytes=doc_bytes,
                 review_decision=review_decision,
-                issuer_hmac_key=issuer_hmac_key,
+                trusted_issuer_id="coindcx_v1",
             )
 
         svc_auth = VdaLegalVerificationService(db, settings=verifier_settings)
@@ -951,7 +954,7 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
                 transaction_id=tx_verified.id,
                 document_bytes=doc_bytes,
                 review_decision=review_decision,
-                issuer_hmac_key=issuer_hmac_key,
+                trusted_issuer_id="coindcx_v1",
             )
 
         with pytest.raises(EvidenceValidationError, match="file_sha256"):
@@ -960,17 +963,25 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
                 transaction_id=tx_verified.id,
                 document_bytes=b"WRONG_DOCUMENT_BYTES",
                 review_decision=review_decision,
-                issuer_hmac_key=issuer_hmac_key,
+                trusted_issuer_id="coindcx_v1",
             )
 
-        # C-41 adversarial: matching file_sha256 but forged/invalid HMAC fails authentication
-        with pytest.raises(EvidenceValidationError, match="issuer_hmac_sha256"):
+        # C-41 adversarial: caller cannot supply their own issuer_hmac_key or untrusted issuer_id
+        with pytest.raises(TypeError):
+            await svc_auth.verify_and_attest(  # type: ignore[call-arg]
+                auth_ctx=verifier_ctx,
+                transaction_id=tx_verified.id,
+                document_bytes=doc_bytes,
+                review_decision=review_decision,
+                issuer_hmac_key=issuer_hmac_key,
+            )
+        with pytest.raises(EvidenceValidationError, match="Untrusted or unconfigured VDA issuer_id"):
             await svc_auth.verify_and_attest(
                 auth_ctx=verifier_ctx,
                 transaction_id=tx_verified.id,
                 document_bytes=doc_bytes,
                 review_decision=review_decision,
-                issuer_hmac_key=b"wrong-issuer-hmac-key-0000000000",
+                trusted_issuer_id="attacker_untrusted_issuer",
             )
 
         # C-41 adversarial: unconfirmed document authenticity fails even with valid HMAC & hash
@@ -985,7 +996,7 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
                 transaction_id=tx_verified.id,
                 document_bytes=doc_bytes,
                 review_decision=unconfirmed_decision,
-                issuer_hmac_key=issuer_hmac_key,
+                trusted_issuer_id="coindcx_v1",
             )
 
     # Concurrent verification race: exactly ONE succeeds and the second fails (C-41 P2)
@@ -998,7 +1009,7 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
                 transaction_id=tx_verified.id,
                 document_bytes=doc_bytes,
                 review_decision=review_decision,
-                issuer_hmac_key=issuer_hmac_key,
+                trusted_issuer_id="coindcx_v1",
             )
             await vdb.commit()
             return str(ae_row.id)
@@ -1249,5 +1260,105 @@ async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
                 transaction_id=tx_bad.id,
                 document_bytes=bad_doc_bytes,
                 review_decision=bad_decision,
-                issuer_hmac_key=issuer_hmac_key,
+                trusted_issuer_id="coindcx_v1",
+            )
+
+    # 4) C-41 adversarial: document signed with an attacker-chosen key fails against server key
+    attacker_key = b"attacker-chosen-key-not-in-server-settings"
+    forged_doc = {
+        "legal_facts": bad_facts,
+        "issuer_hmac_sha256": hmac.new(
+            attacker_key, bad_canonical, hashlib.sha256
+        ).hexdigest(),
+    }
+    forged_bytes = json.dumps(forged_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    forged_sha = hashlib.sha256(forged_bytes).hexdigest()
+    async with factory() as db:
+        imp_forged = ExternalImport(
+            user_id=user.id,
+            portfolio_id=port.id,
+            account_id=acct.id,
+            source_type="broker_sync",
+            parser_version="v1",
+            file_sha256=forged_sha,
+            file_size_bytes=len(forged_bytes),
+            status="COMMITTED",
+        )
+        db.add(imp_forged)
+        await db.flush()
+        ir_forged = ImportRecord(
+            import_id=imp_forged.id,
+            user_id=user.id,
+            portfolio_id=port.id,
+            row_number=1,
+            record_kind="transaction",
+            raw_payload_encrypted="enc_forged",
+            normalized_json=bad_facts,
+            status="COMMITTED",
+        )
+        db.add(ir_forged)
+        await db.flush()
+        tx_forged = Transaction(
+            user_id=user.id,
+            portfolio_id=port.id,
+            account_id=acct.id,
+            import_id=imp_forged.id,
+            import_record_id=ir_forged.id,
+            txn_type="SELL",
+            trade_date=date(2025, 8, 6),
+            settlement_date=date(2025, 8, 6),
+            settlement_status="CONFIRMED",
+            effective_at=datetime(2025, 8, 6, 10, 0, tzinfo=UTC),
+            currency="INR",
+            base_currency="INR",
+            fx_rate_to_base=Decimal("1"),
+            gross_amount=Decimal("12000"),
+            net_amount=Decimal("12000"),
+            source_type="broker_sync",
+            sequence_no=4,
+            dedup_hash="d4" + "0" * 62,
+            created_txid=4,
+        )
+        db.add(tx_forged)
+        await db.flush()
+        ir_forged.posted_txn_id = tx_forged.id
+        db.add_all(
+            [
+                TransactionEntry(
+                    transaction_id=tx_forged.id,
+                    line_no=1,
+                    entry_account_type="ASSET_POSITION",
+                    direction="CREDIT",
+                    instrument_id=btc.id,
+                    quantity=Decimal("1"),
+                    currency="INR",
+                    fx_rate_to_base=Decimal("1"),
+                    amount=Decimal("12000"),
+                    base_currency="INR",
+                    base_amount=Decimal("12000"),
+                ),
+                TransactionEntry(
+                    transaction_id=tx_forged.id,
+                    line_no=2,
+                    entry_account_type="CASH",
+                    direction="DEBIT",
+                    instrument_id=None,
+                    quantity=Decimal("0"),
+                    currency="INR",
+                    fx_rate_to_base=Decimal("1"),
+                    amount=Decimal("12000"),
+                    base_currency="INR",
+                    base_amount=Decimal("12000"),
+                ),
+            ]
+        )
+        await db.commit()
+
+        with pytest.raises(EvidenceValidationError, match="issuer_hmac_sha256"):
+            await VdaLegalVerificationService(db, settings=verifier_settings).verify_and_attest(
+                auth_ctx=verifier_ctx,
+                transaction_id=tx_forged.id,
+                document_bytes=forged_bytes,
+                review_decision=bad_decision,
+                trusted_issuer_id="coindcx_v1",
             )

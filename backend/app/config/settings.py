@@ -100,6 +100,7 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_allow_non_loopback: bool = False
     vda_authorized_verifier_ids: str = ""
+    vda_trusted_issuer_hmac_keys_json: SecretStr = SecretStr("{}")
     ollama_default_model: str = "qwen2.5:7b-instruct"
     ollama_timeout_seconds: int = Field(default=60, ge=5, le=600)
     ollama_max_concurrency: int = Field(default=1, ge=1, le=1)
@@ -159,6 +160,31 @@ class Settings(BaseSettings):
                     f"Invalid UUID in vda_authorized_verifier_ids: {item!r}"
                 ) from exc
         return frozenset(out)
+
+    @property
+    def vda_trusted_issuer_hmac_keys(self) -> dict[str, bytes]:
+        """Server-configured trusted VDA issuer HMAC-SHA256 keys keyed by issuer_id."""
+        import json
+
+        raw = self.vda_trusted_issuer_hmac_keys_json.get_secret_value().strip()
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError("vda_trusted_issuer_hmac_keys_json must be valid JSON.") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("vda_trusted_issuer_hmac_keys_json must be a JSON object.")
+        out: dict[str, bytes] = {}
+        for k, v in parsed.items():
+            issuer_id = str(k).strip()
+            secret = str(v).strip()
+            if not issuer_id or len(secret) < 16:
+                raise ValueError(
+                    "Each entry in vda_trusted_issuer_hmac_keys_json must map a non-empty issuer_id to a secret >= 16 chars."
+                )
+            out[issuer_id] = secret.encode("utf-8")
+        return out
 
     @model_validator(mode="after")
     def _validate_security_invariants(self) -> Settings:

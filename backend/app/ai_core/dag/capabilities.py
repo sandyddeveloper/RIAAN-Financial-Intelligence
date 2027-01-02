@@ -213,7 +213,7 @@ class VdaLegalVerificationService:
         transaction_id: UUID,
         document_bytes: bytes,
         review_decision: HumanLegalReviewDecision,
-        issuer_hmac_key: bytes | None = None,
+        trusted_issuer_id: str | None = None,
     ) -> AuditEvent:
         """Authenticate verifier, verify document authenticity & legal facts, & append AuditEvent."""
         if not document_bytes:
@@ -299,8 +299,20 @@ class VdaLegalVerificationService:
                 "Supporting document bytes do not match ExternalImport.file_sha256."
             )
 
+        server_issuer_key: bytes | None = None
+        normalized_issuer_id: str | None = None
+        if trusted_issuer_id is not None:
+            normalized_issuer_id = trusted_issuer_id.strip()
+            server_issuer_key = self._settings.vda_trusted_issuer_hmac_keys.get(
+                normalized_issuer_id
+            )
+            if server_issuer_key is None:
+                raise EvidenceValidationError(
+                    f"Untrusted or unconfigured VDA issuer_id {normalized_issuer_id!r}."
+                )
+
         doc_facts, auth_method = _extract_and_verify_legal_document(
-            document_bytes, issuer_hmac_key=issuer_hmac_key
+            document_bytes, issuer_hmac_key=server_issuer_key
         )
         ledger_gross_inr = Decimal(str(tx.gross_amount)) * Decimal(str(tx.fx_rate_to_base))
         _validate_substantiated_legal_facts(doc_facts, ledger_gross_inr=ledger_gross_inr)
@@ -346,6 +358,7 @@ class VdaLegalVerificationService:
                 "verifier_role": "authorized_independent_verifier",
                 "document_authenticity_confirmed": True,
                 "document_authenticity_method": auth_method,
+                "trusted_issuer_id": normalized_issuer_id,
                 "reviewed_evidence_summary": redact_text(
                     review_decision.reviewed_evidence_summary.strip()
                 ),
