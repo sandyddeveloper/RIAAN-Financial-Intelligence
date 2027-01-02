@@ -260,6 +260,8 @@ async def test_b2_dual_egress_gate_ownership_retry_revocation_and_scrubbing_pg(
             assert r_oai.content_text == "OpenAI ok"
 
         assert len(transport_calls) == 2
+        assert '"model":"claude-3-5-sonnet-latest"' in transport_calls[0]["body"]
+        assert '"model":"gpt-4o-mini"' in transport_calls[1]["body"]
         for call in transport_calls:
             body_str = call["body"]
             for pii in (

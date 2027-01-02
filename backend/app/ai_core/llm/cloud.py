@@ -117,10 +117,16 @@ class _BaseCloudLlmAdapter:
 
         last_exc: Exception | None = None
         for attempt in range(1, self._max_attempts + 1):
-            # Re-verify dual egress gate & scrub final provider payload on EVERY attempt.
-            # First build payload with requested/default model; config lookup validates ownership.
-            preliminary_model = request.model
-            payload_dict = self._build_provider_payload(request, model=preliminary_model)
+            # Resolve owned config & effective model first, then re-verify dual egress gate
+            # and scrub the final provider payload on EVERY attempt before transmission.
+            cfg = await self._gate.resolve_authorized_config(
+                user_id=self._user_id,
+                provider_code=self.provider_code,
+                config_id=self._config_id,
+                config_name=self._config_name,
+            )
+            effective_model = request.model.strip() or cfg.default_model
+            payload_dict = self._build_provider_payload(request, model=effective_model)
             cfg, scrubbed_body = await self._gate.authorize_and_prepare_body(
                 user_id=self._user_id,
                 provider_code=self.provider_code,
@@ -128,7 +134,6 @@ class _BaseCloudLlmAdapter:
                 config_id=self._config_id,
                 config_name=self._config_name,
             )
-            effective_model = request.model or cfg.default_model
             api_key = await self._cred_svc.resolve_cloud_api_key(
                 user_id=self._user_id,
                 provider_code=self.provider_code,

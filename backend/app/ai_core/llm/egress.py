@@ -110,16 +110,15 @@ class CloudEgressGate:
         self._db = db
         self._settings = settings
 
-    async def authorize_and_prepare_body(
+    async def resolve_authorized_config(
         self,
         *,
         user_id: UUID,
         provider_code: str,
-        provider_payload: dict[str, Any],
         config_id: UUID | None = None,
         config_name: str = "default",
-    ) -> tuple[LlmProviderConfig, bytes]:
-        """Verify dual egress opt-in and scrub the final provider payload immediately before send."""
+    ) -> LlmProviderConfig:
+        """Verify global + owner-scoped per-user cloud egress opt-in and return the config."""
         if not self._settings.cloud_llm_egress_enabled:
             raise CloudEgressBlockedError(
                 "Cloud LLM egress is disabled by global configuration (cloud_llm_egress_enabled=False)."
@@ -149,6 +148,23 @@ class CloudEgressGate:
             raise CloudEgressBlockedError(
                 f"Cloud egress is not opted in for provider {provider_code!r} ({cfg.config_name!r})."
             )
+        return cfg
 
+    async def authorize_and_prepare_body(
+        self,
+        *,
+        user_id: UUID,
+        provider_code: str,
+        provider_payload: dict[str, Any],
+        config_id: UUID | None = None,
+        config_name: str = "default",
+    ) -> tuple[LlmProviderConfig, bytes]:
+        """Verify dual egress opt-in and scrub the final provider payload immediately before send."""
+        cfg = await self.resolve_authorized_config(
+            user_id=user_id,
+            provider_code=provider_code,
+            config_id=config_id,
+            config_name=config_name,
+        )
         body_bytes = scrub_outbound_payload(provider_payload)
         return cfg, body_bytes
