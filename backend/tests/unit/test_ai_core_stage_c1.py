@@ -8,6 +8,7 @@ from decimal import Decimal
 
 import pytest
 from app.ai_core.dag.capabilities import (
+    Vda194SAssessmentArgs,
     classify_vda_transfer_194s,
     evaluate_vda_194s_aggregation,
 )
@@ -238,6 +239,9 @@ def test_section_194s_server_derived_tri_state_classifier() -> None:
         financial_year="FY 2025-26",
         records=[
             {
+                "transaction_id": "tx-1",
+                "trade_date": "2025-07-15",
+                "source_type": "manual",
                 "txn_type": "vda_sale",
                 "beneficial_ownership_changed": True,
                 "transferor": "Alice",
@@ -255,14 +259,26 @@ def test_section_194s_server_derived_tri_state_classifier() -> None:
     assert agg["tds_applicable"] is True
     assert agg["tds_deducted_inr"] == "0"
     assert agg["tds_deposited_confirmed"] is False
+    assert agg["classifications"][0]["classification"] == "qualifying_transfer_for_consideration"
 
     # 5) Missing legal-party/consideration evidence -> tds_applicable=None + limitation
     agg_ind = evaluate_vda_194s_aggregation(
         financial_year="FY 2025-26",
-        records=[{"txn_type": "exchange_withdrawal"}],
+        records=[
+            {
+                "transaction_id": "tx-2",
+                "trade_date": "2025-07-15",
+                "source_type": "manual",
+                "txn_type": "exchange_withdrawal",
+            }
+        ],
     )
     assert agg_ind["tds_applicable"] is None
     assert agg_ind["limitations"]
+
+    # 6) Model cannot pass arbitrary records into Vda194SAssessmentArgs
+    with pytest.raises(ValidationError):
+        Vda194SAssessmentArgs(financial_year="FY 2025-26", records=[{"txn_type": "vda_sale"}])  # type: ignore[call-arg]
 
 
 @pytest.mark.asyncio

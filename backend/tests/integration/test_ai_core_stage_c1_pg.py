@@ -5,20 +5,30 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
 from app.accounting.services.market_data_providers.credentials import KeyringSecretCipher
+from app.ai_core.dag.capabilities import build_dag_read_only_tool_registry
 from app.ai_core.dag.executor import (
     DagResearchOrchestrator,
 )
-from app.ai_core.errors import EvidenceValidationError
+from app.ai_core.errors import EvidenceValidationError, ToolFirewallError
 from app.ai_core.evidence import EvidenceLedgerService
 from app.ai_core.llm.base import LlmRequest, LlmResponse, LlmUsage
+from app.ai_core.tools.firewall import ToolFirewall
+from app.ai_core.tools.registry import ToolExecutionContext
 from app.config.settings import Settings
 from app.core.security import hash_password
-from app.db.models.accounting import Portfolio
+from app.db.models.accounting import (
+    Account,
+    AssetCategory,
+    FinancialInstrument,
+    Portfolio,
+    PositionSnapshot,
+)
 from app.db.models.ai_core import (
     EvidenceLedgerEntry,
     ResearchRun,
@@ -40,7 +50,9 @@ async def _reset_c1_tables(db_engine: AsyncEngine) -> None:
                 "TRUNCATE TABLE "
                 "reviewer_verdicts, specialist_node_runs, "
                 "research_memory, evidence_ledger, research_runs, llm_provider_configs, "
-                "portfolios, audit_events, auth_sessions, users "
+                "position_snapshots, transaction_entries, transactions, "
+                "financial_instruments, accounts, portfolios, "
+                "audit_events, auth_sessions, users "
                 "RESTART IDENTITY CASCADE"
             )
         )
@@ -386,3 +398,214 @@ async def test_c1_timeouts_parent_cancel_and_stale_recovery_pg(db_engine: AsyncE
         assert by_code["portfolio_holdings_analyst"] == "completed"
         assert by_code["indian_equity_specialist"] == "failed"
         assert by_code["independent_reviewer"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_c1_rev1_market_value_concentration_vda_provenance_and_cancel_dag_run_pg(
+    db_engine: AsyncEngine,
+) -> None:
+    """Verify C-38 (DB-backed VDA), C-39 (market value & equity-only flag), and C-40 (cancel_dag_run)."""
+    await _reset_c1_tables(db_engine)
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+    settings = _make_settings(db_engine)
+    keyring = KeyringSecretCipher(
+        {1: settings.encryption_master_key.get_secret_value()}, primary_version=1
+    )
+    user, port = await _seed_owner_and_portfolio(factory)
+
+    async with factory() as db:
+        acct = Account(
+            user_id=user.id,
+            portfolio_id=port.id,
+            account_type="demat_equity",
+            institution_name="Zerodha",
+            label="Primary",
+            base_currency="INR",
+        )
+        cat_eq = (
+            await db.execute(
+                select(AssetCategory).where(AssetCategory.asset_group == "equity").limit(1)
+            )
+        ).scalar_one()
+        cat_vda = (
+            await db.execute(
+                select(AssetCategory).where(AssetCategory.asset_group == "crypto").limit(1)
+            )
+        ).scalar_one()
+        db.add(acct)
+        await db.flush()
+
+        eq_inst = FinancialInstrument(
+            canonical_symbol="RELIANCE",
+            name="Reliance Industries",
+            category_id=cat_eq.id,
+            exchange_code="NSE",
+            currency="INR",
+            allows_fractional=False,
+            quantity_scale=0,
+            valuation_basis="market_close",
+        )
+        vda_inst = FinancialInstrument(
+            canonical_symbol="BTC",
+            name="Bitcoin",
+            category_id=cat_vda.id,
+            exchange_code="CRYPTO",
+            currency="INR",
+            allows_fractional=True,
+            quantity_scale=8,
+            valuation_basis="market_close",
+        )
+        missing_inst = FinancialInstrument(
+            canonical_symbol="UNPRICED",
+            name="Unpriced Equity",
+            category_id=cat_eq.id,
+            exchange_code="NSE",
+            currency="INR",
+            allows_fractional=False,
+            quantity_scale=0,
+            valuation_basis="market_close",
+        )
+        db.add_all([eq_inst, vda_inst, missing_inst])
+        await db.flush()
+
+        now_utc = datetime.now(UTC)
+        db.add_all(
+            [
+                PositionSnapshot(
+                    user_id=user.id,
+                    portfolio_id=port.id,
+                    account_id=acct.id,
+                    instrument_id=eq_inst.id,
+                    as_of_date=date(2026, 3, 31),
+                    is_latest=True,
+                    quantity=Decimal("10"),
+                    avg_cost_native=Decimal("1"),
+                    avg_cost_base=Decimal("1"),
+                    cost_basis_native=Decimal("10"),
+                    cost_basis_base=Decimal("10"),
+                    native_currency="INR",
+                    base_currency="INR",
+                    market_price_native=Decimal("800"),
+                    market_value_native=Decimal("8000"),
+                    market_value_base=Decimal("8000"),
+                    freshness_status="FRESH",
+                    valuation_status="COMPLETE",
+                    recomputed_at=now_utc,
+                ),
+                PositionSnapshot(
+                    user_id=user.id,
+                    portfolio_id=port.id,
+                    account_id=acct.id,
+                    instrument_id=vda_inst.id,
+                    as_of_date=date(2026, 3, 31),
+                    is_latest=True,
+                    quantity=Decimal("1"),
+                    avg_cost_native=Decimal("5000"),
+                    avg_cost_base=Decimal("5000"),
+                    cost_basis_native=Decimal("5000"),
+                    cost_basis_base=Decimal("5000"),
+                    native_currency="INR",
+                    base_currency="INR",
+                    market_price_native=Decimal("2000"),
+                    market_value_native=Decimal("2000"),
+                    market_value_base=Decimal("2000"),
+                    freshness_status="FRESH",
+                    valuation_status="COMPLETE",
+                    recomputed_at=now_utc,
+                ),
+                PositionSnapshot(
+                    user_id=user.id,
+                    portfolio_id=port.id,
+                    account_id=acct.id,
+                    instrument_id=missing_inst.id,
+                    as_of_date=date(2026, 3, 31),
+                    is_latest=True,
+                    quantity=Decimal("10"),
+                    avg_cost_native=Decimal("99999"),
+                    avg_cost_base=Decimal("99999"),
+                    cost_basis_native=Decimal("999990"),
+                    cost_basis_base=Decimal("999990"),
+                    native_currency="INR",
+                    base_currency="INR",
+                    market_price_native=None,
+                    market_value_native=None,
+                    market_value_base=None,
+                    freshness_status="MISSING",
+                    valuation_status="INCOMPLETE",
+                    recomputed_at=now_utc,
+                ),
+            ]
+        )
+        await db.commit()
+
+    orch = DagResearchOrchestrator(
+        session_factory=factory,
+        settings=settings,
+        keyring=keyring,
+        llm_client_factory=lambda **_kw: _DagMockLlmClient(
+            delay_by_agent={"indian_equity_specialist": 2.0}
+        ),
+    )
+    prep_tools = await orch.prepare_dag_run(
+        user_id=user.id, query_text="Check tools.", portfolio_id=port.id
+    )
+    async with factory() as db:
+        reg = build_dag_read_only_tool_registry(db)
+        fw = ToolFirewall(
+            db=db,
+            registry=reg,
+            allowed_tools=frozenset({"dag_portfolio_breakdown", "dag_vda_194s_assessment"}),
+            evidence_session_factory=factory,
+        )
+        ctx = ToolExecutionContext(
+            user_id=user.id, portfolio_id=port.id, research_run_id=prep_tools.run.id
+        )
+
+        # C-39: Market-value weights (80% RELIANCE, 20% BTC), equity-only flag, no cost-basis fallback
+        bd = (await fw.invoke(ctx=ctx, tool_name="dag_portfolio_breakdown", raw_args={})).sanitized_payload
+        assert Decimal(bd["total_market_value_inr"]) == Decimal("10000")
+        assert len(bd["concentration_flags"]) == 1
+        assert bd["concentration_flags"][0]["symbol"] == "RELIANCE"
+        assert bd["concentration_flags"][0]["weight_pct"] == "80.00"
+        assert any("UNPRICED" in lim for lim in bd["limitations"])
+
+        # C-38: Fabricated model records rejected by ToolFirewall; empty DB -> indeterminate
+        with pytest.raises(ToolFirewallError):
+            await fw.invoke(
+                ctx=ctx,
+                tool_name="dag_vda_194s_assessment",
+                raw_args={"financial_year": "FY 2025-26", "records": [{"txn_type": "vda_sale"}]},
+            )
+        vda_res = (
+            await fw.invoke(
+                ctx=ctx,
+                tool_name="dag_vda_194s_assessment",
+                raw_args={"financial_year": "FY 2025-26"},
+            )
+        ).sanitized_payload
+        assert vda_res["tds_applicable"] is None
+
+    # C-40: cancel_dag_run() cancels active task and leaves ZERO nodes in 'running' status
+    prep_c40 = await orch.prepare_dag_run(
+        user_id=user.id, query_text="Cancel via cancel_dag_run.", portfolio_id=port.id
+    )
+    run_task = asyncio.create_task(orch.execute_prepared_dag(prep_c40))
+    await asyncio.sleep(0.15)
+    status_after, won = await orch.cancel_dag_run(run_id=prep_c40.run.id, user_id=user.id)
+    assert won is True
+    assert status_after == "cancelled"
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+
+    async with factory() as db:
+        nodes = (
+            await db.execute(
+                select(SpecialistNodeRun).where(
+                    SpecialistNodeRun.research_run_id == prep_c40.run.id
+                )
+            )
+        ).scalars().all()
+        assert len(nodes) == 13
+        assert all(n.status != "running" for n in nodes)
+        assert any(n.status == "completed" for n in nodes)
+        assert any(n.status == "cancelled" for n in nodes)

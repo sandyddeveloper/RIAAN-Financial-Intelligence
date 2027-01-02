@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,10 +21,19 @@ from app.accounting.tax_rules import (
     TAX_RULE_VALIDITY_WINDOWS,
 )
 from app.ai_core.tools.registry import ToolDefinition, ToolExecutionContext, ToolRegistry
-from app.db.models.accounting import FinancialInstrument
+from app.db.models.accounting import (
+    AssetCategory,
+    FinancialInstrument,
+    PositionSnapshot,
+    Transaction,
+    TransactionEntry,
+)
 
 CLASSIFIER_194S_VERSION = "in_194s_classifier_v1"
 EQUITY_CONCENTRATION_THRESHOLD_PCT = Decimal("15")
+_EQUITY_ASSET_GROUPS = frozenset({"equity"})
+_VDA_ASSET_GROUPS = frozenset({"crypto", "crypto_vda", "vda"})
+_FY_RE = re.compile(r"^FY\s+(\d{4})-(\d{2})$")
 
 
 class PortfolioBreakdownArgs(BaseModel):
@@ -39,8 +49,26 @@ class TaxAgingAndHarvestingArgs(BaseModel):
 
 class Vda194SAssessmentArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    financial_year: str = Field(default="FY 2025-26", min_length=4, max_length=16)
-    records: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
+    financial_year: str = Field(default="FY 2025-26", min_length=9, max_length=10)
+
+    @field_validator("financial_year")
+    @classmethod
+    def _validate_fy(cls, value: str) -> str:
+        cleaned = " ".join(value.strip().split())
+        if not _FY_RE.fullmatch(cleaned):
+            raise ValueError("financial_year must match 'FY YYYY-YY' (e.g. 'FY 2025-26').")
+        return cleaned
+
+
+def _parse_indian_fy_window(financial_year: str) -> tuple[date, date]:
+    m = _FY_RE.fullmatch(" ".join(financial_year.strip().split()))
+    if not m:
+        raise ValueError(f"Invalid Indian financial year: {financial_year!r}")
+    start_year = int(m.group(1))
+    end_suffix = int(m.group(2))
+    if (start_year + 1) % 100 != end_suffix:
+        raise ValueError(f"Inconsistent Indian financial year: {financial_year!r}")
+    return date(start_year, 4, 1), date(start_year + 1, 3, 31)
 
 
 class MarketRegimeArgs(BaseModel):
@@ -126,13 +154,49 @@ def evaluate_vda_194s_aggregation(
 
     buckets: dict[tuple[str, str, str, str, str], Decimal] = {}
     limitations: list[str] = []
+    classifications: list[dict[str, Any]] = []
     indeterminate_count = 0
     deducted_total = Decimal("0")
     has_deducted = False
     deposited_all: bool | None = None
 
+    fy_start, fy_end = _parse_indian_fy_window(financial_year)
+
     for rec in records:
+        raw_date = rec.get("trade_date")
+        tx_date = raw_date if isinstance(raw_date, date) else None
+        if isinstance(raw_date, str):
+            try:
+                tx_date = date.fromisoformat(raw_date)
+            except ValueError:
+                tx_date = None
+        if tx_date is None or not (fy_start <= tx_date <= fy_end):
+            indeterminate_count += 1
+            msg = "Transaction missing valid trade_date within requested financial year."
+            limitations.append(msg)
+            classifications.append(
+                {
+                    "transaction_id": str(rec.get("transaction_id") or ""),
+                    "trade_date": tx_date.isoformat() if tx_date else None,
+                    "classification": "indeterminate",
+                    "classifier_rule_version": CLASSIFIER_194S_VERSION,
+                    "provenance": rec.get("source_type"),
+                    "rationale": msg,
+                }
+            )
+            continue
+
         cls_status, reason = classify_vda_transfer_194s(rec)
+        classifications.append(
+            {
+                "transaction_id": str(rec.get("transaction_id") or ""),
+                "trade_date": tx_date.isoformat(),
+                "classification": cls_status,
+                "classifier_rule_version": CLASSIFIER_194S_VERSION,
+                "provenance": rec.get("source_type"),
+                "rationale": reason,
+            }
+        )
         if cls_status == "non_qualifying_transfer":
             continue
         if cls_status == "indeterminate":
@@ -164,6 +228,7 @@ def evaluate_vda_194s_aggregation(
             "tds_deducted_inr": str(deducted_total) if has_deducted else None,
             "tds_deposited_confirmed": deposited_all,
             "qualifying_consideration_inr": str(sum(buckets.values(), Decimal("0"))),
+            "classifications": classifications,
             "aggregations": [
                 {
                     "legal_payer": k[0],
@@ -206,6 +271,7 @@ def evaluate_vda_194s_aggregation(
         "tds_deducted_inr": str(deducted_total) if has_deducted else None,
         "tds_deposited_confirmed": deposited_all,
         "qualifying_consideration_inr": str(sum(buckets.values(), Decimal("0"))),
+        "classifications": classifications,
         "aggregations": agg_out,
         "limitations": [],
     }
@@ -223,63 +289,107 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
     async def _portfolio_breakdown(ctx: ToolExecutionContext, args: BaseModel) -> dict[str, Any]:
         assert isinstance(args, PortfolioBreakdownArgs)
         assert ctx.portfolio_id is not None
-        positions = await proj_svc.list_current_positions(
-            user_id=ctx.user_id, portfolio_id=ctx.portfolio_id, include_zero=args.include_zero
-        )
+        snap_rows = (
+            await db.execute(
+                select(PositionSnapshot).where(
+                    PositionSnapshot.user_id == ctx.user_id,
+                    PositionSnapshot.portfolio_id == ctx.portfolio_id,
+                    PositionSnapshot.is_latest.is_(True),
+                )
+            )
+        ).scalars().all()
+        if not args.include_zero:
+            snap_rows = [s for s in snap_rows if Decimal(str(s.quantity)) > Decimal("0")]
+
         val = await proj_svc.get_latest_valuation(user_id=ctx.user_id, portfolio_id=ctx.portfolio_id)
-        total_mv = Decimal(str(val.total_market_value)) if val is not None else Decimal("0")
-        inst_ids = [p.instrument_id for p in positions]
-        inst_map: dict[Any, FinancialInstrument] = {}
+        inst_ids = [s.instrument_id for s in snap_rows]
+        inst_map: dict[Any, tuple[FinancialInstrument, AssetCategory]] = {}
         if inst_ids:
             rows = (
                 await db.execute(
-                    select(FinancialInstrument).where(FinancialInstrument.id.in_(inst_ids))
+                    select(FinancialInstrument, AssetCategory)
+                    .join(AssetCategory, AssetCategory.id == FinancialInstrument.category_id)
+                    .where(FinancialInstrument.id.in_(inst_ids))
                 )
-            ).scalars().all()
-            inst_map = {r.id: r for r in rows}
+            ).all()
+            inst_map = {inst.id: (inst, cat) for inst, cat in rows}
+
+        # Compute market values strictly from authoritative PositionSnapshot.market_value_base;
+        # never substitute cost basis when market price or FX is missing/stale.
+        limitations: list[str] = []
+        valued_items: list[tuple[PositionSnapshot, FinancialInstrument | None, AssetCategory | None, Decimal]] = []
+        unvalued_symbols: list[str] = []
+        total_mv = Decimal("0")
+        for s in snap_rows:
+            pair = inst_map.get(s.instrument_id)
+            inst = pair[0] if pair else None
+            cat = pair[1] if pair else None
+            if (
+                s.market_value_base is None
+                or s.freshness_status == "MISSING"
+                or s.valuation_status == "INCOMPLETE"
+            ):
+                sym = inst.canonical_symbol if inst else str(s.instrument_id)
+                unvalued_symbols.append(sym)
+                continue
+            mv = Decimal(str(s.market_value_base))
+            if mv < Decimal("0"):
+                mv = Decimal("0")
+            total_mv += mv
+            valued_items.append((s, inst, cat, mv))
+
+        if unvalued_symbols:
+            limitations.append(
+                f"Authoritative market value/FX unavailable or incomplete for: {', '.join(sorted(unvalued_symbols))}; cost basis was not substituted."
+            )
 
         items: list[dict[str, Any]] = []
         hhi = Decimal("0")
         concentration_flags: list[dict[str, Any]] = []
-        for p in positions:
-            inst = inst_map.get(p.instrument_id)
-            qty = Decimal(str(p.quantity))
-            avg_cost = Decimal(str(p.avg_cost_per_unit)) if p.avg_cost_per_unit is not None else Decimal("0")
-            est_val = qty * avg_cost
+        for s, inst, cat, mv in valued_items:
+            asset_group = (cat.asset_group if cat else "unknown").lower()
+            asset_class = (cat.code if cat else "unknown").lower()
             weight_pct = (
-                (est_val / total_mv * Decimal("100")).quantize(Decimal("0.01"))
+                (mv / total_mv * Decimal("100")).quantize(Decimal("0.01"))
                 if total_mv > Decimal("0")
                 else Decimal("0")
             )
             w_frac = weight_pct / Decimal("100")
             hhi += w_frac * w_frac
-            if weight_pct > EQUITY_CONCENTRATION_THRESHOLD_PCT:
+            # Single-stock equity concentration threshold applies ONLY to equity instruments
+            if asset_group in _EQUITY_ASSET_GROUPS and weight_pct > EQUITY_CONCENTRATION_THRESHOLD_PCT:
                 concentration_flags.append(
                     {
-                        "instrument_id": str(p.instrument_id),
-                        "symbol": inst.symbol if inst else None,
+                        "instrument_id": str(s.instrument_id),
+                        "symbol": inst.canonical_symbol if inst else None,
+                        "asset_class": asset_class,
                         "weight_pct": str(weight_pct),
                         "threshold_pct": str(EQUITY_CONCENTRATION_THRESHOLD_PCT),
                     }
                 )
             items.append(
                 {
-                    "instrument_id": str(p.instrument_id),
-                    "symbol": inst.symbol if inst else None,
-                    "isin": inst.isin if inst else None,
-                    "asset_class": inst.asset_class if inst else "unknown",
-                    "currency": p.cost_currency,
-                    "quantity": str(qty),
+                    "instrument_id": str(s.instrument_id),
+                    "symbol": inst.canonical_symbol if inst else None,
+                    "asset_group": asset_group,
+                    "asset_class": asset_class,
+                    "currency": s.base_currency,
+                    "quantity": str(s.quantity),
+                    "market_value_base": str(mv),
+                    "freshness_status": s.freshness_status,
                     "weight_pct": str(weight_pct),
                 }
             )
         return {
-            "holdings_count": len(positions),
+            "holdings_count": len(snap_rows),
+            "valued_holdings_count": len(valued_items),
             "total_market_value_inr": str(total_mv),
+            "valuation_total_market_value_base": str(val.total_market_value) if val else None,
             "hhi_concentration": str(hhi.quantize(Decimal("0.0001"))),
             "equity_concentration_threshold_pct": str(EQUITY_CONCENTRATION_THRESHOLD_PCT),
             "concentration_flags": concentration_flags,
             "positions": items,
+            "limitations": limitations,
         }
 
     async def _tax_aging_and_harvesting(
@@ -340,9 +450,74 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
 
     async def _vda_194s_check(ctx: ToolExecutionContext, args: BaseModel) -> dict[str, Any]:
         assert isinstance(args, Vda194SAssessmentArgs)
+        assert ctx.portfolio_id is not None
+        fy_start, fy_end = _parse_indian_fy_window(args.financial_year)
+
+        # Read owner-scoped persisted VDA transactions from PostgreSQL; never trust model inputs.
+        reversed_targets = (
+            select(Transaction.reverses_txn_id)
+            .where(
+                Transaction.user_id == ctx.user_id,
+                Transaction.portfolio_id == ctx.portfolio_id,
+                Transaction.reverses_txn_id.is_not(None),
+            )
+            .scalar_subquery()
+        )
+        rows = (
+            await db.execute(
+                select(Transaction, FinancialInstrument)
+                .join(
+                    TransactionEntry,
+                    TransactionEntry.transaction_id == Transaction.id,
+                )
+                .join(
+                    FinancialInstrument,
+                    FinancialInstrument.id == TransactionEntry.instrument_id,
+                )
+                .join(
+                    AssetCategory,
+                    AssetCategory.id == FinancialInstrument.category_id,
+                )
+                .where(
+                    Transaction.user_id == ctx.user_id,
+                    Transaction.portfolio_id == ctx.portfolio_id,
+                    Transaction.trade_date >= fy_start,
+                    Transaction.trade_date <= fy_end,
+                    Transaction.txn_type != "REVERSAL",
+                    Transaction.id.not_in(reversed_targets),
+                    AssetCategory.asset_group.in_(tuple(_VDA_ASSET_GROUPS)),
+                )
+                .distinct(Transaction.id)
+            )
+        ).all()
+
+        trusted_records: list[dict[str, Any]] = []
+        for txn, _inst in rows:
+            meta = dict(txn.metadata_json or {})
+            trusted_records.append(
+                {
+                    "transaction_id": str(txn.id),
+                    "trade_date": txn.trade_date,
+                    "source_type": txn.source_type,
+                    "txn_type": meta.get("vda_txn_type") or txn.txn_type.lower(),
+                    "beneficial_ownership_changed": meta.get("beneficial_ownership_changed"),
+                    "transferor": meta.get("transferor"),
+                    "transferee": meta.get("transferee"),
+                    "legal_payer": meta.get("legal_payer"),
+                    "legal_payee": meta.get("legal_payee"),
+                    "payer_classification": meta.get("payer_classification"),
+                    "payee_residency": meta.get("payee_residency"),
+                    "consideration_paid_or_payable_inr": meta.get(
+                        "consideration_paid_or_payable_inr"
+                    ),
+                    "tds_deducted_inr": meta.get("tds_deducted_inr"),
+                    "tds_deposited_confirmed": meta.get("tds_deposited_confirmed"),
+                }
+            )
+
         return evaluate_vda_194s_aggregation(
             financial_year=args.financial_year,
-            records=args.records,
+            records=trusted_records,
         )
 
     async def _market_regime(ctx: ToolExecutionContext, args: BaseModel) -> dict[str, Any]:

@@ -171,6 +171,7 @@ class DagResearchOrchestrator:
         self._edges = edges or DAG_EDGES
         self._specs = specs or SPECIALIST_SPECS
         self._topo_order = tuple(validate_dag_topology(self._edges, self._specs))
+        self._active_runs: dict[UUID, tuple[asyncio.Task[Any] | None, asyncio.Event]] = {}
 
     async def prepare_dag_run(
         self,
@@ -300,6 +301,7 @@ class DagResearchOrchestrator:
         final_recommendation: dict[str, Any] | None = None
         cloud_sem = asyncio.Semaphore(prepared.max_parallel_cloud)
         deadline_mono = time.monotonic() + prepared.global_timeout_seconds
+        self._active_runs[run.id] = (asyncio.current_task(), prepared.cancel_requested)
 
         try:
             remaining_global = deadline_mono - time.monotonic()
@@ -473,6 +475,8 @@ class DagResearchOrchestrator:
                 error_code="DAG_INFRASTRUCTURE_ERROR",
                 completed_at=completed_at,
             )
+        finally:
+            self._active_runs.pop(run.id, None)
 
     @staticmethod
     def _flatten_exception_group(eg: BaseExceptionGroup[BaseException]) -> list[BaseException]:
@@ -1193,6 +1197,34 @@ class DagResearchOrchestrator:
                     )
                 ).scalar_one()
                 if parent is None or parent.status != "running":
+                    if node.status == "running":
+                        lose_status = (
+                            "cancelled"
+                            if (parent is not None and parent.status == "cancelled")
+                            else "failed"
+                        )
+                        lose_code = (
+                            "RUN_CANCELLED"
+                            if lose_status == "cancelled"
+                            else "PARENT_NOT_RUNNING"
+                        )
+                        res_lose = await db.execute(
+                            update(SpecialistNodeRun)
+                            .where(
+                                SpecialistNodeRun.id == node_id,
+                                SpecialistNodeRun.status == "running",
+                            )
+                            .values(
+                                status=lose_status,
+                                error_code=lose_code,
+                                error_summary="Parent run is no longer running.",
+                                completed_at=now,
+                            )
+                            .returning(SpecialistNodeRun.status)
+                        )
+                        lost_st = res_lose.scalar_one_or_none()
+                        await db.commit()
+                        return lost_st or node.status
                     await db.rollback()
                     return node.status
 
@@ -1454,6 +1486,13 @@ class DagResearchOrchestrator:
                     action_metadata={"status": "cancelled"},
                 )
             await db.commit()
+            if won:
+                active = self._active_runs.get(run_id)
+                if active is not None:
+                    active_task, cancel_evt = active
+                    cancel_evt.set()
+                    if active_task is not None and not active_task.done():
+                        active_task.cancel()
             return ("cancelled" if won else parent.status), won
 
     async def recover_stale_running_dag_runs(self, *, max_age_seconds: float = 300.0) -> int:
