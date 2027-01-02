@@ -212,6 +212,19 @@ class EvidenceLedgerService:
 
 
 @dataclass(frozen=True)
+class DerivedOperand:
+    evidence_ref: str
+    field_path: str
+    expected_unit: ClaimUnit = "NONE"
+
+
+@dataclass(frozen=True)
+class DerivationSpec:
+    operation: Literal["add", "subtract", "multiply", "divide", "pct_change"]
+    operands: tuple[DerivedOperand, ...]
+
+
+@dataclass(frozen=True)
 class NumericClaim:
     claim_text: str
     evidence_refs: tuple[str, ...]
@@ -219,6 +232,7 @@ class NumericClaim:
     unit: ClaimUnit = "NONE"
     field_path: str | None = None
     is_derived: bool = False
+    derivation: DerivationSpec | None = None
     tolerance: Decimal = Decimal("0")
 
 
@@ -350,13 +364,115 @@ def validate_citations(
             continue
 
         if claim.is_derived:
-            details.append(
-                ClaimValidationDetail(
-                    claim_text=claim.claim_text,
-                    status="verified_derived",
-                    reason="Derived calculation linked to valid current-run evidence.",
+            if claim.derivation is None or len(claim.derivation.operands) < 2:
+                unverified.append(claim.claim_text)
+                details.append(
+                    ClaimValidationDetail(
+                        claim_text=claim.claim_text,
+                        status="unverified",
+                        reason="Derived claim missing explicit derivation spec or >= 2 operands.",
+                    )
                 )
-            )
+                continue
+
+            operand_vals: list[Decimal] = []
+            operand_units: list[ClaimUnit] = []
+            op_err: str | None = None
+            for op in claim.derivation.operands:
+                if op.evidence_ref not in claim.evidence_refs or op.evidence_ref not in by_code:
+                    op_err = f"Operand evidence_ref {op.evidence_ref!r} not in cited current-run refs."
+                    break
+                entry = by_code[op.evidence_ref]
+                raw_val, sib_ccy = _lookup_field_path(entry.payload_json, op.field_path)
+                cands = _extract_numeric_candidates(
+                    raw_val, prefix=op.field_path, sibling_currency=sib_ccy
+                )
+                if len(cands) != 1:
+                    op_err = f"Operand {op.evidence_ref}:{op.field_path} did not resolve to a single numeric value."
+                    break
+                _p, op_val, op_unit = cands[0]
+                if op.expected_unit != "NONE" and op_unit != op.expected_unit:
+                    op_err = (
+                        f"Operand {op.evidence_ref}:{op.field_path} unit {op_unit} != expected {op.expected_unit}."
+                    )
+                    break
+                operand_vals.append(op_val)
+                operand_units.append(op_unit)
+
+            if op_err is not None:
+                unverified.append(claim.claim_text)
+                details.append(
+                    ClaimValidationDetail(
+                        claim_text=claim.claim_text,
+                        status="unverified",
+                        reason=op_err,
+                    )
+                )
+                continue
+
+            op_kind = claim.derivation.operation
+            computed: Decimal | None = None
+            if op_kind == "add":
+                computed = sum(operand_vals, Decimal("0"))
+            elif op_kind == "subtract":
+                computed = operand_vals[0] - sum(operand_vals[1:], Decimal("0"))
+            elif op_kind == "multiply":
+                computed = Decimal("1")
+                for v in operand_vals:
+                    computed *= v
+            elif op_kind == "divide":
+                if len(operand_vals) != 2 or operand_vals[1] == 0:
+                    op_err = "Invalid divide operands or division by zero."
+                else:
+                    computed = operand_vals[0] / operand_vals[1]
+            elif op_kind == "pct_change":
+                if len(operand_vals) != 2 or operand_vals[0] == 0:
+                    op_err = "Invalid pct_change operands or zero base."
+                elif claim.unit != "PCT":
+                    op_err = f"pct_change derived claim must use unit='PCT', got {claim.unit!r}."
+                else:
+                    computed = ((operand_vals[1] - operand_vals[0]) / operand_vals[0]) * Decimal("100")
+
+            if op_err is not None or computed is None:
+                unverified.append(claim.claim_text)
+                details.append(
+                    ClaimValidationDetail(
+                        claim_text=claim.claim_text,
+                        status="unverified",
+                        reason=op_err or "Derivation failed.",
+                    )
+                )
+                continue
+
+            if op_kind in ("add", "subtract") and claim.unit != "NONE":
+                if any(u != claim.unit for u in operand_units):
+                    unverified.append(claim.claim_text)
+                    details.append(
+                        ClaimValidationDetail(
+                            claim_text=claim.claim_text,
+                            status="unverified",
+                            reason=f"Derived {op_kind} operand units {operand_units} incompatible with {claim.unit}.",
+                        )
+                    )
+                    continue
+
+            if abs(computed - claim.value) <= claim.tolerance:
+                details.append(
+                    ClaimValidationDetail(
+                        claim_text=claim.claim_text,
+                        status="verified_derived",
+                        reason=f"Derived {op_kind} calculation verified ({computed}).",
+                    )
+                )
+            else:
+                unverified.append(claim.claim_text)
+                details.append(
+                    ClaimValidationDetail(
+                        claim_text=claim.claim_text,
+                        status="unverified",
+                        reason=f"Derived {op_kind} computed {computed} != claimed {claim.value}.",
+                    )
+                )
             continue
 
         matched = False
@@ -372,7 +488,7 @@ def validate_citations(
 
             for _path, cand_val, cand_unit in candidates:
                 if abs(cand_val - claim.value) <= claim.tolerance:
-                    if claim.unit == "NONE" or cand_unit == "NONE" or cand_unit == claim.unit:
+                    if claim.unit == "NONE" or cand_unit == claim.unit:
                         matched = True
                         break
             if matched:

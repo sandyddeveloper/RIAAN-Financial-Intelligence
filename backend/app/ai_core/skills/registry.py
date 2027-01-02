@@ -119,8 +119,9 @@ class SkillRegistry:
 
     def __init__(self, catalog_dir: Path | None = None) -> None:
         raw_dir = catalog_dir or (Path(__file__).resolve().parent / "catalog")
-        if raw_dir.is_symlink():
-            raise SkillLoadError("Skill catalog directory cannot be a symlink.")
+        for ancestor in (raw_dir, *raw_dir.parents):
+            if ancestor.is_symlink():
+                raise SkillLoadError("Skill catalog directory or ancestor cannot be a symlink.")
         self._root = raw_dir.resolve()
         self._skills: dict[str, SkillDefinition] = {}
         self.reload()

@@ -17,6 +17,8 @@ from app.ai_core.errors import (
     ToolForbiddenError,
 )
 from app.ai_core.evidence import (
+    DerivationSpec,
+    DerivedOperand,
     NumericClaim,
     prepare_sanitized_evidence_payload,
     validate_citations,
@@ -163,7 +165,12 @@ def test_b3_numeric_citation_validation_contract() -> None:
         source_ref="portfolio:1",
         data_sha256="b" * 64,
         as_of_timestamp=datetime.now(UTC),
-        payload_json={"realized_gain_pct": "12.50"},
+        payload_json={
+            "realized_gain_inr": "20000.00",
+            "realized_gain_pct": "12.50",
+            "unknown_metric": "500.00",
+            "pe_ratio": "25.00",
+        },
     )
 
     res = validate_citations(
@@ -183,6 +190,20 @@ def test_b3_numeric_citation_validation_contract() -> None:
                 field_path="total_market_value",
             ),
             NumericClaim(
+                claim_text="Unknown evidence unit cannot validate INR",
+                evidence_refs=("E2",),
+                value=Decimal("500.00"),
+                unit="INR",
+                field_path="unknown_metric",
+            ),
+            NumericClaim(
+                claim_text="Ratio cannot validate PCT",
+                evidence_refs=("E2",),
+                value=Decimal("25.00"),
+                unit="PCT",
+                field_path="pe_ratio",
+            ),
+            NumericClaim(
                 claim_text="Wrong value 99999",
                 evidence_refs=("E1",),
                 value=Decimal("99999"),
@@ -190,9 +211,37 @@ def test_b3_numeric_citation_validation_contract() -> None:
                 field_path="total_market_value",
             ),
             NumericClaim(
-                claim_text="Derived combined metric",
+                claim_text="Valid derived addition 100000 + 20000 = 120000",
                 evidence_refs=("E1", "E2"),
-                value=Decimal("112500"),
+                value=Decimal("120000.00"),
+                unit="INR",
+                is_derived=True,
+                derivation=DerivationSpec(
+                    operation="add",
+                    operands=(
+                        DerivedOperand("E1", "total_market_value", "INR"),
+                        DerivedOperand("E2", "realized_gain_inr", "INR"),
+                    ),
+                ),
+            ),
+            NumericClaim(
+                claim_text="Bogus derived 999999 rejected",
+                evidence_refs=("E1", "E2"),
+                value=Decimal("999999.00"),
+                unit="INR",
+                is_derived=True,
+                derivation=DerivationSpec(
+                    operation="add",
+                    operands=(
+                        DerivedOperand("E1", "total_market_value", "INR"),
+                        DerivedOperand("E2", "realized_gain_inr", "INR"),
+                    ),
+                ),
+            ),
+            NumericClaim(
+                claim_text="Derived without DerivationSpec rejected",
+                evidence_refs=("E1", "E2"),
+                value=Decimal("120000.00"),
                 unit="INR",
                 is_derived=True,
             ),
@@ -211,8 +260,12 @@ def test_b3_numeric_citation_validation_contract() -> None:
     assert res.details[0].status == "verified_source"
     assert res.details[1].status == "unverified"
     assert res.details[2].status == "unverified"
-    assert res.details[3].status == "verified_derived"
+    assert res.details[3].status == "unverified"
     assert res.details[4].status == "unverified"
+    assert res.details[5].status == "verified_derived"
+    assert res.details[6].status == "unverified"
+    assert res.details[7].status == "unverified"
+    assert res.details[8].status == "unverified"
 
     # Foreign evidence entry fails closed
     foreign_e = EvidenceLedgerEntry(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from dataclasses import dataclass
@@ -9,15 +10,21 @@ from typing import Any
 from uuid import UUID
 
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai_core.errors import ToolFirewallError, ToolForbiddenError
+from app.ai_core.errors import (
+    EvidenceValidationError,
+    ToolFirewallError,
+    ToolForbiddenError,
+)
 from app.ai_core.evidence import (
     EvidenceLedgerService,
     prepare_sanitized_evidence_payload,
 )
 from app.ai_core.tools.registry import ToolExecutionContext, ToolRegistry
 from app.ai_core.untrusted import wrap_untrusted_data
+from app.db.models.ai_core import EvidenceLedgerEntry, ResearchRun
 
 _FORBIDDEN_OVERRIDE_KEYS = frozenset(
     {"user_id", "portfolio_id", "owner_id", "account_owner_id", "research_run_id"}
@@ -90,7 +97,20 @@ class ToolFirewall:
         if tool.read_only is not True:
             raise ToolForbiddenError(f"Tool {tool_name!r} is not read-only.")
 
-        # Layer 3: Scope & strict argument validation (no nested ownership overrides)
+        # Layer 3: Pre-validate ResearchRun ownership, scope & strict arguments
+        run_exists = (
+            await self._db.execute(
+                select(ResearchRun.id).where(
+                    ResearchRun.id == ctx.research_run_id,
+                    ResearchRun.user_id == ctx.user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if run_exists is None:
+            raise EvidenceValidationError(
+                "ResearchRun not found or does not belong to authenticated user."
+            )
+
         if tool.required_scope == "portfolio" and ctx.portfolio_id is None:
             raise ToolFirewallError(
                 f"Tool {tool_name!r} requires portfolio scope (portfolio_id missing)."
@@ -117,22 +137,33 @@ class ToolFirewall:
             args_sha,
         )
 
-        # Layer 4: Run-scoped deterministic cache (never crosses run/user/portfolio)
+        # Layer 4: Run-scoped deterministic cache verified against current DB transaction
         cached = self._cache.get(cache_key)
         if cached is not None:
-            wrapped = wrap_untrusted_data(
-                cached.canonical_json,
-                source=f"tool:{tool_name}",
-                evidence_code=cached.evidence_code,
-            )
-            return ToolInvocationResult(
-                tool_name=tool_name,
-                evidence_code=cached.evidence_code,
-                data_sha256=cached.data_sha256,
-                cache_hit=True,
-                wrapped_output=wrapped,
-                sanitized_payload=cached.sanitized_payload,
-            )
+            persisted_sha = (
+                await self._db.execute(
+                    select(EvidenceLedgerEntry.data_sha256).where(
+                        EvidenceLedgerEntry.research_run_id == ctx.research_run_id,
+                        EvidenceLedgerEntry.user_id == ctx.user_id,
+                        EvidenceLedgerEntry.evidence_code == cached.evidence_code,
+                    )
+                )
+            ).scalar_one_or_none()
+            if persisted_sha == cached.data_sha256:
+                wrapped = wrap_untrusted_data(
+                    cached.canonical_json,
+                    source=f"tool:{tool_name}",
+                    evidence_code=cached.evidence_code,
+                )
+                return ToolInvocationResult(
+                    tool_name=tool_name,
+                    evidence_code=cached.evidence_code,
+                    data_sha256=cached.data_sha256,
+                    cache_hit=True,
+                    wrapped_output=wrapped,
+                    sanitized_payload=copy.deepcopy(cached.sanitized_payload),
+                )
+            self._cache.pop(cache_key, None)
 
         raw_result = await tool.handler(ctx, validated_args)
 
@@ -154,7 +185,7 @@ class ToolFirewall:
         self._cache[cache_key] = _CachedEvidence(
             evidence_code=recorded.evidence_code,
             data_sha256=recorded.data_sha256,
-            sanitized_payload=sanitized,
+            sanitized_payload=copy.deepcopy(sanitized),
             canonical_json=recorded.canonical_json,
         )
         wrapped = wrap_untrusted_data(
@@ -168,5 +199,5 @@ class ToolFirewall:
             data_sha256=recorded.data_sha256,
             cache_hit=False,
             wrapped_output=wrapped,
-            sanitized_payload=sanitized,
+            sanitized_payload=copy.deepcopy(sanitized),
         )

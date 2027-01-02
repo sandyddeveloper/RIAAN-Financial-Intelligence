@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai_core.errors import PiiMemoryBlockedError
@@ -137,6 +137,16 @@ class ResearchMemoryService:
                 raise NotFoundError("Source ResearchRun not found for authenticated user.")
 
         content_sha256 = hashlib.sha256(norm_content.encode("utf-8")).hexdigest()
+
+        # Serialize concurrent first-time upserts for the same (user_id, memory_key).
+        await self._db.execute(
+            select(
+                func.pg_advisory_xact_lock(
+                    func.hashtext("riaan:research_memory"),
+                    func.hashtext(f"{user_id}:{norm_key}"),
+                )
+            )
+        )
 
         existing = (
             await self._db.execute(

@@ -308,11 +308,13 @@ async def test_b3_tool_firewall_all_5_tools_cache_isolation_and_immutability_pg(
         assert r1.wrapped_output.startswith("<untrusted-data ")
         assert r1.sanitized_payload["count"] == 1
 
-        # Deterministic cache hit within same run
+        # Mutating returned sanitized_payload must NOT corrupt the cache
+        r1.sanitized_payload["count"] = 999
         r1_again = await fw.invoke(ctx=run_ctx, tool_name="get_portfolio_holdings")
         assert r1_again.cache_hit is True
         assert r1_again.evidence_code == "E1"
         assert r1_again.data_sha256 == r1.data_sha256
+        assert r1_again.sanitized_payload["count"] == 1
 
         # Separate user/run must NOT hit u1's cache
         run2_ctx = ToolExecutionContext(
@@ -335,6 +337,35 @@ async def test_b3_tool_firewall_all_5_tools_cache_isolation_and_immutability_pg(
 
         await s.commit()
         assert await _snapshot_phase_a(s) == baseline
+
+    # Rollback safety: cached entry from a rolled-back tx must NOT be reused as a cache hit!
+    async with factory() as s:
+        fw_rb = ToolFirewall(
+            db=s,
+            registry=build_default_read_only_tool_registry(s),
+            allowed_tools=frozenset({"get_fx_rate"}),
+        )
+        rb_ctx = ToolExecutionContext(
+            user_id=ctx_data["u1"],
+            portfolio_id=ctx_data["p1"],
+            research_run_id=ctx_data["run1"],
+        )
+        res_before_rb = await fw_rb.invoke(
+            ctx=rb_ctx,
+            tool_name="get_fx_rate",
+            raw_args={"base_currency": "USD", "quote_currency": "INR"},
+        )
+        assert res_before_rb.cache_hit is False
+        await s.rollback()
+
+        # Retry with the same firewall instance after rollback -> must NOT return stale cache hit
+        res_after_rb = await fw_rb.invoke(
+            ctx=rb_ctx,
+            tool_name="get_fx_rate",
+            raw_args={"base_currency": "USD", "quote_currency": "INR"},
+        )
+        assert res_after_rb.cache_hit is False
+        await s.commit()
 
 
 async def test_b3_concurrent_evidence_allocation_pg(db_engine: AsyncEngine) -> None:
@@ -448,3 +479,18 @@ async def test_b3_research_memory_pii_blocking_isolation_and_atomic_delete_pg(
         # Confirm EvidenceLedgerEntry cannot be mutated via service (no update/delete methods)
         assert not hasattr(EvidenceLedgerService, "delete_evidence")
         assert not hasattr(EvidenceLedgerService, "update_evidence")
+
+    # 6. Concurrent first-time upserts for same (user_id, memory_key) serialize cleanly
+    async def concurrent_upsert(idx: int) -> str:
+        async with factory() as s:
+            out = await ResearchMemoryService(s).upsert_memory(
+                user_id=ctx_data["u1"],
+                memory_key="concurrent_first_key",
+                content_text=f"Concurrent note {idx}",
+                tags=["concurrent"],
+            )
+            await s.commit()
+            return out.content_text
+
+    texts = await asyncio.gather(concurrent_upsert(1), concurrent_upsert(2))
+    assert len(texts) == 2
