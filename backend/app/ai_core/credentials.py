@@ -17,6 +17,7 @@ from app.ai_core.errors import (
     LlmCredentialDecryptionError,
     LlmCredentialNotFoundError,
 )
+from app.ai_core.schemas import validate_configured_endpoint_url
 from app.core.audit import append_audit_event
 from app.db.models.ai_core import LlmProviderConfig
 
@@ -97,6 +98,9 @@ class LlmProviderConfigService:
         """Create or update a local-only Ollama configuration (zero cloud secret/egress)."""
         name = _normalize_config_name(config_name)
         model = _normalize_model(default_model)
+        clean_endpoint = validate_configured_endpoint_url(
+            provider_code="ollama", endpoint_url=endpoint_url
+        )
         existing = (
             await self._db.execute(
                 select(LlmProviderConfig).where(
@@ -113,7 +117,7 @@ class LlmProviderConfigService:
                 provider_code="ollama",
                 config_name=name,
                 is_local=True,
-                endpoint_url=endpoint_url.strip() if endpoint_url else None,
+                endpoint_url=clean_endpoint,
                 default_model=model,
                 cloud_egress_allowed=False,
                 encrypted_api_key=None,
@@ -124,7 +128,7 @@ class LlmProviderConfigService:
             )
             self._db.add(row)
         else:
-            existing.endpoint_url = endpoint_url.strip() if endpoint_url else None
+            existing.endpoint_url = clean_endpoint
             existing.default_model = model
             existing.cloud_egress_allowed = False
             existing.is_active = True
@@ -170,6 +174,9 @@ class LlmProviderConfigService:
             raise LlmConfigurationError("API key must be at least 8 non-whitespace characters.")
         if code == "openai_compatible" and not (endpoint_url and endpoint_url.strip()):
             raise LlmConfigurationError("openai_compatible requires an explicit endpoint_url.")
+        clean_endpoint = validate_configured_endpoint_url(
+            provider_code=code, endpoint_url=endpoint_url
+        )
 
         name = _normalize_config_name(config_name)
         model = _normalize_model(default_model)
@@ -195,7 +202,7 @@ class LlmProviderConfigService:
                 provider_code=code,
                 config_name=name,
                 is_local=False,
-                endpoint_url=endpoint_url.strip() if endpoint_url else None,
+                endpoint_url=clean_endpoint,
                 default_model=model,
                 cloud_egress_allowed=bool(cloud_egress_allowed) if cloud_egress_allowed is not None else False,
                 encrypted_api_key=ciphertext,
@@ -208,7 +215,7 @@ class LlmProviderConfigService:
             )
             self._db.add(row)
         else:
-            existing.endpoint_url = endpoint_url.strip() if endpoint_url else existing.endpoint_url
+            existing.endpoint_url = clean_endpoint if clean_endpoint is not None else existing.endpoint_url
             existing.default_model = model
             if cloud_egress_allowed is not None:
                 existing.cloud_egress_allowed = bool(cloud_egress_allowed)
@@ -327,3 +334,14 @@ class LlmProviderConfigService:
             )
         except ProviderCredentialDecryptionError as exc:
             raise LlmCredentialDecryptionError(str(exc)) from exc
+
+    async def list_configs(self, *, user_id: UUID) -> list[LlmProviderConfigSummary]:
+        """List all LLM provider configurations owned by the given user (never exposing secrets)."""
+        rows = (
+            await self._db.execute(
+                select(LlmProviderConfig)
+                .where(LlmProviderConfig.user_id == user_id)
+                .order_by(LlmProviderConfig.provider_code.asc(), LlmProviderConfig.config_name.asc())
+            )
+        ).scalars().all()
+        return [_to_summary(row) for row in rows]

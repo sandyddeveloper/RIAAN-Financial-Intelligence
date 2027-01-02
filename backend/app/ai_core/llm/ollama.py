@@ -127,12 +127,14 @@ class OllamaAdapter:
         self,
         *,
         settings: Settings,
+        endpoint_url: str | None = None,
         queue: SerializedOllamaQueue | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         dns_resolver: Callable[[str, int], list[Any]] | None = None,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
     ) -> None:
         self._settings = settings
+        self._endpoint_url = endpoint_url.strip().rstrip("/") if endpoint_url else None
         self._queue = queue or SerializedOllamaQueue(
             max_concurrency=settings.ollama_max_concurrency,
             queue_wait_timeout_seconds=float(settings.ollama_timeout_seconds),
@@ -189,7 +191,7 @@ class OllamaAdapter:
         return await self._queue.run(_infer)
 
     async def _send_chat_request(self, body_bytes: bytes) -> Any:
-        base_url = self._settings.ollama_base_url.strip().rstrip("/")
+        base_url = (self._endpoint_url or self._settings.ollama_base_url).strip().rstrip("/")
         if self._settings.ollama_allow_non_loopback:
             parsed = urlsplit(base_url)
             if parsed.scheme.lower() != "https" or not parsed.hostname:
