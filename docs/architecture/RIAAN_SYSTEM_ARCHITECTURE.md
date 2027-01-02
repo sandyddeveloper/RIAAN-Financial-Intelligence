@@ -23,7 +23,7 @@
 |---|---|---|
 | **Backend API** | Python 3.12, FastAPI, Pydantic v2, Uvicorn | Async I/O, strict typed schemas, automatic OpenAPI spec for web/mobile clients. |
 | **ORM & Migrations** | SQLAlchemy 2.x (async), Alembic | Explicit relational modeling, strict `NUMERIC` decimal mapping, reproducible schema migrations. |
-| **Relational DB** | PostgreSQL 16 (optional `pgvector` extension) | ACID transactions for accounting ledger, rich indexing, JSONB for structured agent payloads & evidence. |
+| **Relational DB** | PostgreSQL 18 (optional `pgvector` extension) | ACID transactions for accounting ledger, rich indexing, JSONB for structured agent payloads & evidence. |
 | **Time-Series / Backtest Store** | Apache Parquet (read via Polars/Pandas/DuckDB) | Compact columnar local storage for multi-year OHLCV and NAV series; keeps PostgreSQL lean. |
 | **Cache & Queue** | Redis 7 | Shared quote/NAV caching, provider rate-limit token buckets, SSE pub/sub, background job locking. |
 | **Background Scheduler** | APScheduler (or ARQ / Celery-lite on Redis) in dedicated worker process | Runs EOD NAV/Bhavcopy sync, daily FX update, portfolio snapshots, scheduled research briefs. |
@@ -72,7 +72,7 @@ flowchart TB
     end
 
     subgraph Storage["Local Persistence Layer"]
-        PG[("PostgreSQL 16<br/>Ledger, Metadata, Agents,<br/>Audit Chain, Optional pgvector")]
+        PG[("PostgreSQL 18<br/>Ledger, Metadata, Agents,<br/>Audit Chain, Optional pgvector")]
         REDIS[("Redis 7<br/>Cache, Rate Limits,<br/>Job Locks, Pub/Sub")]
         PARQ[("Parquet Store<br/>Historical OHLCV & NAV")]
         DOCS[("Encrypted Local Vault<br/>CAS PDFs, Reports, Backups")]
@@ -203,7 +203,7 @@ riaan-wealth/
 | Decision | Chosen Option | Alternative Rejected | Why |
 |---|---|---|---|
 | Architecture style | Modular monolith | Microservices | Lower operational overhead for single-user local host; ACID ledger joins without Saga complexity. |
-| Primary DB | PostgreSQL 16 | SQLite | Proper `NUMERIC` precision, concurrent API+worker writes, JSONB indexing, optional `pgvector`. |
+| Primary DB | PostgreSQL 18 | SQLite | Proper `NUMERIC` precision, concurrent API+worker writes, JSONB indexing, optional `pgvector`. |
 | Historical prices | Parquet files | Storing millions of OHLCV rows in Postgres | 5–10x smaller on disk, fast vectorized backtests, simple backup separation. |
 | AI orchestration | Custom thin DAG + `LLMClient` | LangGraph / CrewAI / LangChain | Predictable memory/prompt overhead on small local quantized models; zero hidden prompts. |
 | LLM concurrency | Max 1 active Ollama call | Parallel agent calls | Prevents thrashing/KV-cache eviction on CPU or 6–12 GB VRAM consumer GPUs. |

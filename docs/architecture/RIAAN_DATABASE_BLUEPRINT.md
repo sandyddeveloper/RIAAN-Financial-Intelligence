@@ -1,6 +1,6 @@
 # RIAAN Wealth — Database Design Blueprint
 
-> **Engine:** PostgreSQL 16 (with optional `pgvector` extension for semantic research memory)
+> **Engine:** PostgreSQL 18 (with optional `pgvector` extension for semantic research memory)
 > **ORM & Migrations:** SQLAlchemy 2.x + Alembic *(no migrations created in Task 1)*
 > **Precision Standard:** All monetary amounts, units, NAVs, prices, fees, taxes, and FX rates use `NUMERIC(28, 10)` or domain-specific fixed `NUMERIC(p, s)` — **never `FLOAT` or `DOUBLE PRECISION` for financial accounting.**
 > **Time-Series Offload:** Bulk multi-year OHLCV bars and raw tick/NAV bulk dumps live in **Apache Parquet**; PostgreSQL stores metadata, latest/recent queryable prices, and all transactional/analytical records.

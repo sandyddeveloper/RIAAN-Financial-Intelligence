@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:18-alpine
     container_name: riaan-postgres
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-riaan_wealth}
@@ -21,7 +21,7 @@ services:
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
-      - riaan-pgdata:/var/lib/postgresql/data
+      - riaan-pgdata18:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-riaan_app} -d ${POSTGRES_DB:-riaan_wealth}"]
       interval: 5s
@@ -107,5 +107,5 @@ services:
     restart: unless-stopped
 
 volumes:
-  riaan-pgdata:
+  riaan-pgdata18:
   riaan-parquet:

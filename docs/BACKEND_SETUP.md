@@ -1,11 +1,11 @@
 # RIAAN Wealth — Backend Setup Guide (Task 2)
 
-> **Runtime:** Python 3.12 | FastAPI modular monolith | PostgreSQL 16 (`asyncpg`) | Redis **optional & disabled by default**
+> **Runtime:** Python 3.12 | FastAPI modular monolith | PostgreSQL 18 (`asyncpg`) | Redis **optional & disabled by default**
 
 ## 1. Prerequisites
 
 - Python `3.12+` (or `uv`)
-- Docker Engine & Compose v2 (recommended for PostgreSQL 16)
+- Docker Engine & Compose v2 (recommended for PostgreSQL 18)
 
 ## 2. Environment Configuration
 
@@ -40,10 +40,12 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 | `RIAAN_RATE_LIMIT_ENABLED` | `true` | No | In-memory sliding-window rate limiter. |
 | `RIAAN_REDIS_ENABLED` | `false` | No | **Optional & disabled by default.** |
 
+> **Upgrading from PostgreSQL 16:** Compose now uses a new volume, `riaan-pgdata18`, so the database starts empty. The old `riaan-pgdata` volume is left untouched. To keep old data, dump it with `pg_dump` from a PostgreSQL 16 container and restore it into the new one.
+
 ## 3. Local Development Run
 
 ```bash
-# 1. Start PostgreSQL 16 (low-RAM config, loopback-only)
+# 1. Start PostgreSQL 18 (low-RAM config, loopback-only)
 POSTGRES_PASSWORD=your_strong_pw docker compose up -d postgres
 
 # 2. Install lean dependencies in backend/.venv

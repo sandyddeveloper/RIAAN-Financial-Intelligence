@@ -71,7 +71,7 @@ class Settings(BaseSettings):
     auth_rate_limit_per_minute: int = Field(default=10, ge=1, le=600)
     api_rate_limit_per_minute: int = Field(default=120, ge=1, le=6000)
 
-    # PostgreSQL 16 (lean pool tuned for single-user local host)
+    # PostgreSQL 18 (lean pool tuned for single-user local host)
     database_url: str
     db_pool_size: int = Field(default=2, ge=1, le=10)
     db_max_overflow: int = Field(default=3, ge=0, le=10)

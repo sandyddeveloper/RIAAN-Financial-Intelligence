@@ -1,6 +1,6 @@
 # RIAAN Wealth — Database Setup & Schema Guide (Task 2)
 
-> **Engine:** PostgreSQL 16 (`postgres:16-alpine`)
+> **Engine:** PostgreSQL 18 (`postgres:18-alpine`)
 > **Driver:** `asyncpg` (SQLAlchemy 2.x async)
 > **Migrations:** Alembic (async `env.py`)
 
