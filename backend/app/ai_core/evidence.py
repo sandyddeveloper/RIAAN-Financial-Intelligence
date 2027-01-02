@@ -320,6 +320,66 @@ def _lookup_field_path(payload: dict[str, Any], field_path: str) -> tuple[Any, s
     return curr, sibling_ccy
 
 
+def _validate_derived_dimensions(
+    op_kind: str, operand_units: list[ClaimUnit], claim_unit: ClaimUnit
+) -> str | None:
+    """Enforce strict dimensional compatibility across all derivation operations."""
+    if any(u == "NONE" for u in operand_units) or claim_unit == "NONE":
+        return f"Derived {op_kind} requires explicit non-NONE operand and output units."
+
+    if op_kind in ("add", "subtract"):
+        if any(u != claim_unit for u in operand_units):
+            return f"Derived {op_kind} operand units {operand_units} incompatible with {claim_unit}."
+        return None
+
+    if op_kind == "pct_change":
+        if len(operand_units) != 2 or operand_units[0] != operand_units[1]:
+            return f"Derived pct_change requires two operands with identical units, got {operand_units}."
+        if claim_unit != "PCT":
+            return f"Derived pct_change must use unit='PCT', got {claim_unit!r}."
+        return None
+
+    if op_kind == "multiply":
+        if len(operand_units) != 2:
+            return "Derived multiply requires exactly 2 operands."
+        pair = frozenset(operand_units)
+        valid_multiply: dict[frozenset[ClaimUnit], ClaimUnit] = {
+            frozenset({"QTY", "INR"}): "INR",
+            frozenset({"QTY", "USD"}): "USD",
+            frozenset({"QTY", "RATIO"}): "QTY",
+            frozenset({"INR", "RATIO"}): "INR",
+            frozenset({"USD", "RATIO"}): "USD",
+            frozenset({"COUNT"}): "COUNT",
+        }
+        expected_out = valid_multiply.get(pair)
+        if expected_out is None or expected_out != claim_unit:
+            return (
+                f"Dimensionally invalid multiply: {operand_units[0]} * {operand_units[1]} -> {claim_unit}."
+            )
+        return None
+
+    if op_kind == "divide":
+        if len(operand_units) != 2:
+            return "Derived divide requires exactly 2 operands."
+        num_u, den_u = operand_units
+        valid_divide: dict[tuple[ClaimUnit, ClaimUnit], ClaimUnit] = {
+            ("INR", "INR"): "RATIO",
+            ("USD", "USD"): "RATIO",
+            ("QTY", "QTY"): "RATIO",
+            ("COUNT", "COUNT"): "RATIO",
+            ("INR", "QTY"): "INR",
+            ("USD", "QTY"): "USD",
+            ("INR", "COUNT"): "INR",
+            ("USD", "COUNT"): "USD",
+        }
+        expected_out = valid_divide.get((num_u, den_u))
+        if expected_out is None or expected_out != claim_unit:
+            return f"Dimensionally invalid divide: {num_u} / {den_u} -> {claim_unit}."
+        return None
+
+    return f"Unsupported derivation operation {op_kind!r}."
+
+
 def validate_citations(
     claims: list[NumericClaim],
     *,
@@ -411,6 +471,18 @@ def validate_citations(
                 continue
 
             op_kind = claim.derivation.operation
+            dim_err = _validate_derived_dimensions(op_kind, operand_units, claim.unit)
+            if dim_err is not None:
+                unverified.append(claim.claim_text)
+                details.append(
+                    ClaimValidationDetail(
+                        claim_text=claim.claim_text,
+                        status="unverified",
+                        reason=dim_err,
+                    )
+                )
+                continue
+
             computed: Decimal | None = None
             if op_kind == "add":
                 computed = sum(operand_vals, Decimal("0"))
@@ -428,8 +500,6 @@ def validate_citations(
             elif op_kind == "pct_change":
                 if len(operand_vals) != 2 or operand_vals[0] == 0:
                     op_err = "Invalid pct_change operands or zero base."
-                elif claim.unit != "PCT":
-                    op_err = f"pct_change derived claim must use unit='PCT', got {claim.unit!r}."
                 else:
                     computed = ((operand_vals[1] - operand_vals[0]) / operand_vals[0]) * Decimal("100")
 
@@ -443,18 +513,6 @@ def validate_citations(
                     )
                 )
                 continue
-
-            if op_kind in ("add", "subtract") and claim.unit != "NONE":
-                if any(u != claim.unit for u in operand_units):
-                    unverified.append(claim.claim_text)
-                    details.append(
-                        ClaimValidationDetail(
-                            claim_text=claim.claim_text,
-                            status="unverified",
-                            reason=f"Derived {op_kind} operand units {operand_units} incompatible with {claim.unit}.",
-                        )
-                    )
-                    continue
 
             if abs(computed - claim.value) <= claim.tolerance:
                 details.append(

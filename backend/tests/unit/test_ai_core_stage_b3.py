@@ -251,6 +251,48 @@ def test_b3_numeric_citation_validation_contract() -> None:
                 value=Decimal("10"),
                 unit="PCT",
             ),
+            NumericClaim(
+                claim_text="Invalid INR * INR -> INR",
+                evidence_refs=("E1", "E2"),
+                value=Decimal("2000000000"),
+                unit="INR",
+                is_derived=True,
+                derivation=DerivationSpec(
+                    operation="multiply",
+                    operands=(
+                        DerivedOperand("E1", "total_market_value", "INR"),
+                        DerivedOperand("E2", "realized_gain_inr", "INR"),
+                    ),
+                ),
+            ),
+            NumericClaim(
+                claim_text="Invalid pct_change with mismatched units INR vs PCT",
+                evidence_refs=("E1", "E2"),
+                value=Decimal("-99.9875"),
+                unit="PCT",
+                is_derived=True,
+                derivation=DerivationSpec(
+                    operation="pct_change",
+                    operands=(
+                        DerivedOperand("E1", "total_market_value", "INR"),
+                        DerivedOperand("E2", "realized_gain_pct", "PCT"),
+                    ),
+                ),
+            ),
+            NumericClaim(
+                claim_text="Valid INR / INR -> RATIO (20000 / 100000 = 0.2)",
+                evidence_refs=("E1", "E2"),
+                value=Decimal("0.2"),
+                unit="RATIO",
+                is_derived=True,
+                derivation=DerivationSpec(
+                    operation="divide",
+                    operands=(
+                        DerivedOperand("E2", "realized_gain_inr", "INR"),
+                        DerivedOperand("E1", "total_market_value", "INR"),
+                    ),
+                ),
+            ),
         ],
         evidence_entries=[e1, e2],
         research_run_id=run_id,
@@ -266,6 +308,9 @@ def test_b3_numeric_citation_validation_contract() -> None:
     assert res.details[6].status == "unverified"
     assert res.details[7].status == "unverified"
     assert res.details[8].status == "unverified"
+    assert res.details[9].status == "unverified"
+    assert res.details[10].status == "unverified"
+    assert res.details[11].status == "verified_derived"
 
     # Foreign evidence entry fails closed
     foreign_e = EvidenceLedgerEntry(
