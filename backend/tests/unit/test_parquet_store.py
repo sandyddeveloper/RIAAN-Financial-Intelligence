@@ -566,3 +566,40 @@ def test_parquet_multiprocess_lock_and_cleanup_race() -> None:
             == 1
         )
         assert not tmp_file.exists()
+
+        # Lock-acquired / before-.parquet-created window: aged .lock held by writer
+        # must NOT be unlinked by cleanup before the writer creates .parquet or exits.
+        pre_tmp = Path(tmp_dir) / "prices" / ".tmp_pre_create.parquet"
+        pre_lock = pre_tmp.with_suffix(".lock")
+        ready_evt2 = ctx.Event()
+        release_evt2 = ctx.Event()
+        proc2 = ctx.Process(
+            target=_mp_hold_tmp_lock,
+            args=(str(pre_tmp), ready_evt2, release_evt2),
+            daemon=True,
+        )
+        proc2.start()
+        try:
+            assert ready_evt2.wait(timeout=10.0)
+            assert pre_lock.exists()
+            assert not pre_tmp.exists()
+            os.utime(pre_lock, (old_time, old_time))
+
+            store.cleanup_orphan_generations(
+                referenced_relative_paths=set(), stale_tmp_max_age_seconds=3600
+            )
+            assert pre_lock.exists()
+
+            release_evt2.set()
+            proc2.join(timeout=10.0)
+            assert proc2.exitcode == 0
+        finally:
+            if proc2.is_alive():
+                proc2.kill()
+                proc2.join(timeout=2.0)
+
+        os.utime(pre_lock, (old_time, old_time))
+        store.cleanup_orphan_generations(
+            referenced_relative_paths=set(), stale_tmp_max_age_seconds=3600
+        )
+        assert not pre_lock.exists()

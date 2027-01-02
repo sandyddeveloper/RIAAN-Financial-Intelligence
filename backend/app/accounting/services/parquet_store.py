@@ -753,20 +753,36 @@ class ParquetMarketDataStore:
                 continue
             self._resolve_safe_relative_path(rel).unlink(missing_ok=True)
             removed += 1
-        # Reclaim aged .lock sidecars only after their corresponding .parquet is gone.
+        # Reclaim aged .lock sidecars only while holding their exclusive lock and
+        # only after their corresponding .parquet is gone.
         for lp in sorted(root.rglob(".tmp_*.lock")):
             if lp.is_symlink():
                 continue
-            if lp.with_suffix(".parquet").exists():
+            lock_fd = _acquire_nonblocking_lock(lp)
+            if lock_fd is None:
                 continue
+            reclaim_after_close = False
             try:
-                age = now_ts - lp.stat().st_mtime
-            except OSError:
-                continue
-            if age >= stale_tmp_max_age_seconds:
-                rel_lp = lp.relative_to(root).as_posix()
+                if lp.with_suffix(".parquet").exists():
+                    continue
                 try:
-                    self._resolve_safe_relative_path(rel_lp).unlink(missing_ok=True)
+                    age = now_ts - lp.stat().st_mtime
+                except OSError:
+                    continue
+                if age >= stale_tmp_max_age_seconds:
+                    rel_lp = lp.relative_to(root).as_posix()
+                    safe_lp = self._resolve_safe_relative_path(rel_lp)
+                    if os.name == "posix":
+                        # Unlink while still holding flock; _acquire_nonblocking_lock's
+                        # inode check prevents another process from treating the old inode as valid.
+                        safe_lp.unlink(missing_ok=True)
+                    else:
+                        reclaim_after_close = True
+            finally:
+                _release_lock_fd(lock_fd)
+            if reclaim_after_close:
+                try:
+                    safe_lp.unlink(missing_ok=True)
                 except OSError:
                     pass
         return removed
