@@ -172,6 +172,27 @@ class SecureProviderHttpClient:
         resp = await self.request("GET", url, headers=headers, params=params)
         return resp.json()
 
+    async def post_json(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        params: dict[str, str] | None = None,
+        content: bytes | None = None,
+        json_body: Any | None = None,
+        max_response_bytes: int = 1_048_576,
+    ) -> Any:
+        resp = await self.request(
+            "POST",
+            url,
+            headers=headers,
+            params=params,
+            content=content,
+            json_body=json_body,
+            max_response_bytes=max_response_bytes,
+        )
+        return resp.json()
+
     async def request(
         self,
         method: str,
@@ -179,6 +200,9 @@ class SecureProviderHttpClient:
         *,
         headers: dict[str, str] | None = None,
         params: dict[str, str] | None = None,
+        content: bytes | None = None,
+        json_body: Any | None = None,
+        max_response_bytes: int | None = None,
     ) -> httpx.Response:
         parsed, hostname, port = validate_outbound_https_url(
             url, allowed_hosts=self._allowed_hosts
@@ -194,6 +218,8 @@ class SecureProviderHttpClient:
 
         req_headers = dict(headers or {})
         req_headers["Host"] = parsed.netloc
+        if content is not None:
+            req_headers.setdefault("Content-Type", "application/json")
 
         client_kwargs: dict[str, Any] = {
             "timeout": self._timeout,
@@ -203,16 +229,44 @@ class SecureProviderHttpClient:
         if self._transport is not None:
             client_kwargs["transport"] = self._transport
 
+        req_kwargs: dict[str, Any] = {
+            "headers": req_headers,
+            "params": params,
+            "extensions": {"sni_hostname": hostname},
+        }
+        if content is not None:
+            req_kwargs["content"] = content
+        elif json_body is not None:
+            req_kwargs["json"] = json_body
+
         safe_url = redact_url_secrets(url)
         try:
             async with httpx.AsyncClient(**client_kwargs) as client:
-                response = await client.request(
-                    method,
-                    pinned_url,
-                    headers=req_headers,
-                    params=params,
-                    extensions={"sni_hostname": hostname},
-                )
+                if max_response_bytes is None:
+                    response = await client.request(method, pinned_url, **req_kwargs)
+                else:
+                    async with client.stream(method, pinned_url, **req_kwargs) as stream_resp:
+                        if stream_resp.status_code >= 300:
+                            response = httpx.Response(
+                                status_code=stream_resp.status_code,
+                                headers=stream_resp.headers,
+                                content=b"",
+                                request=stream_resp.request,
+                            )
+                        else:
+                            buf = bytearray()
+                            async for chunk in stream_resp.aiter_bytes():
+                                buf.extend(chunk)
+                                if len(buf) > max_response_bytes:
+                                    raise ProviderDataValidationError(
+                                        f"Provider response exceeded max_response_bytes ({max_response_bytes}) for {safe_url}."
+                                    )
+                            response = httpx.Response(
+                                status_code=stream_resp.status_code,
+                                headers=stream_resp.headers,
+                                content=bytes(buf),
+                                request=stream_resp.request,
+                            )
         except httpx.TimeoutException as exc:
             raise ProviderTransientError(
                 f"Provider request timed out for {safe_url}.",

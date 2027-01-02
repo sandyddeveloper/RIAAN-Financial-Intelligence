@@ -44,6 +44,35 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b[2-9][0-9]{3}[\s\-]?[0-9]{4}[\s\-]?[0-9]{4}\b"), "[REDACTED_AADHAAR]"),
     # NSDL Demat ID (IN + 14 digits) & CDSL BOID (16 digits)
     (re.compile(r"\bIN[0-9]{14}\b"), "[REDACTED_BOID]"),
+    # Indian IFSC (4 letters + '0' + 6 alphanumerics)
+    (re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b"), "[REDACTED_IFSC]"),
+    # Contextual Folio numbers (e.g., "Folio No: 91029384/12" or JSON '"folio": "91029384/12"')
+    (
+        re.compile(
+            r"(?i)\b(folio(?:\s*(?:no|num|number|#))?[\"']?\s*[:=#-]?\s*[\"']?)([A-Z0-9][A-Z0-9/\-]{3,23})"
+        ),
+        r"\1[REDACTED_FOLIO]",
+    ),
+    # Contextual Bank Account numbers (e.g., "Account No: 1234-5678-9012" or JSON '"account": "1234567890"')
+    (
+        re.compile(
+            r"(?i)\b((?:bank\s+)?(?:a/c|acct|account)(?:\s*(?:no|num|number|#))?[\"']?\s*[:=#-]?\s*[\"']?)([0-9][0-9\s\-]{7,19}[0-9])"
+        ),
+        r"\1[REDACTED_ACCOUNT]",
+    ),
+    # Indian UPI handles (known PSP suffixes or explicit "UPI:" / JSON '"upi":' prefix)
+    (
+        re.compile(
+            r"(?i)\b[a-z0-9._-]{2,}@(?:okicici|okaxis|okhdfcbank|oksbi|ybl|ibl|axl|paytm|upi|icici|hdfcbank|sbi|apl)\b"
+        ),
+        "[REDACTED_UPI]",
+    ),
+    (
+        re.compile(r"(?i)\b(upi(?:\s*id)?[\"']?\s*[:=#-]?\s*[\"']?)([a-z0-9._-]+@[a-z0-9.-]+)"),
+        r"\1[REDACTED_UPI]",
+    ),
+    # Common LLM / cloud API key prefixes
+    (re.compile(r"\b(?:AIza[0-9A-Za-z\-_]{20,}|sk-ant-[0-9A-Za-z\-_]{16,}|sk-[0-9A-Za-z\-_]{20,})\b"), REDACTED),
     # Payment card numbers (13-19 digits, grouped or continuous)
     (re.compile(r"(?<!\d)(?:\d[ -]?){13,18}\d(?!\d)"), "[REDACTED_CARD]"),
 )
