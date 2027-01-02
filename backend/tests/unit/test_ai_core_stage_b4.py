@@ -22,6 +22,7 @@ from app.ai_core.orchestrator import (
 from app.ai_core.schemas import (
     ConfigureOllamaRequest,
     CreateResearchRunRequest,
+    RotateCloudCredentialRequest,
     validate_configured_endpoint_url,
 )
 from app.config.settings import Settings
@@ -50,6 +51,16 @@ def test_strict_schemas_reject_extra_fields_and_wildcards() -> None:
 
     with pytest.raises(ValidationError):
         ConfigureOllamaRequest(default_model="qwen2.5", extra_param=True)  # type: ignore[call-arg]
+
+    # BYOK api_key max_length=512
+    assert (
+        RotateCloudCredentialRequest(
+            api_key="k" * 512, default_model="gemini-2.5-flash"
+        ).api_key
+        == "k" * 512
+    )
+    with pytest.raises(ValidationError):
+        RotateCloudCredentialRequest(api_key="k" * 513, default_model="gemini-2.5-flash")
 
 
 def test_canonical_recommendation_hashing_determinism_and_bounds() -> None:
@@ -279,4 +290,32 @@ def test_context_accounting_includes_tool_defs_and_serialized_overhead() -> None
     assert len(serialized) <= MAX_CONTEXT_CHARS
     assert len(req.tool_outputs) == 1
     assert req.tool_outputs[0]["output"] == "small_ok"
+
+
+@pytest.mark.asyncio
+async def test_sse_emits_periodic_heartbeat_and_terminal_event() -> None:
+    import asyncio
+
+    channel = RunStreamChannel()
+
+    async def _not_disconnected() -> bool:
+        return False
+
+    async def _emit_later() -> None:
+        await asyncio.sleep(0.12)
+        channel.emit_terminal({"event": "completed", "data": {"status": "completed"}})
+
+    emitter = asyncio.create_task(_emit_later())
+    events = [
+        evt
+        async for evt in channel.iter_events(
+            is_disconnected=_not_disconnected,
+            poll_interval=0.03,
+            heartbeat_interval=0.04,
+        )
+    ]
+    await emitter
+    assert any(e["event"] == "heartbeat" for e in events)
+    assert events[-1] == {"event": "completed", "data": {"status": "completed"}}
+
 

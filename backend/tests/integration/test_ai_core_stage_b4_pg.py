@@ -466,6 +466,119 @@ async def test_b4_migration_free_schema_terminal_states_stall_timeout_and_cancel
             ).scalar_one()
             assert recovered_row.status == "failed"
             assert recovered_row.error_code == "STALE_RUN_RECOVERED"
+            assert recovered_row.recommendation_sha256 is None
             assert recovered_row.completed_at is not None
+
+        # 5) Lifespan-scheduled startup stale-run recovery + 5-min age threshold
+        async with session_factory() as db:
+            old_stale = ResearchRun(
+                user_id=owner.id,
+                llm_provider="ollama",
+                llm_model="qwen2.5:7b",
+                cloud_egress_used=False,
+                query_text="Lifespan stale run",
+                query_sha256="b" * 64,
+                status="running",
+                stall_triggered=False,
+                created_at=datetime.now(UTC) - timedelta(minutes=6),
+            )
+            fresh_running = ResearchRun(
+                user_id=owner.id,
+                llm_provider="ollama",
+                llm_model="qwen2.5:7b",
+                cloud_egress_used=False,
+                query_text="Fresh active run",
+                query_sha256="c" * 64,
+                status="running",
+                stall_triggered=False,
+                created_at=datetime.now(UTC) - timedelta(seconds=30),
+            )
+            db.add_all([old_stale, fresh_running])
+            await db.commit()
+            old_id, fresh_id = old_stale.id, fresh_running.id
+
+        lifespan_app = create_app(settings)
+        async with lifespan_app.router.lifespan_context(lifespan_app):
+            pass
+
+        _, session_factory = init_db(settings)
+        async with session_factory() as db:
+            old_row = (
+                await db.execute(select(ResearchRun).where(ResearchRun.id == old_id))
+            ).scalar_one()
+            fresh_row = (
+                await db.execute(select(ResearchRun).where(ResearchRun.id == fresh_id))
+            ).scalar_one()
+            assert old_row.status == "failed"
+            assert old_row.error_code == "STALE_RUN_RECOVERED"
+            assert old_row.recommendation_sha256 is None
+            assert old_row.completed_at is not None
+            assert fresh_row.status == "running"
+            assert fresh_row.completed_at is None
+    finally:
+        await dispose_db()
+
+
+@pytest.mark.asyncio
+async def test_b4_cross_tenant_cancel_does_not_cancel_other_owners_active_task_pg(
+    db_engine: AsyncEngine,
+) -> None:
+    """Owner B attempting to cancel Owner A's active run gets 404 and does NOT cancel A's task."""
+    await _reset_b4_tables(db_engine)
+    settings = _make_test_settings(db_engine)
+    _, session_factory = init_db(settings)
+    try:
+        _owner_a, tok_a = await _seed_user_and_token(
+            session_factory, settings=settings, email="active_a@example.com", role="owner"
+        )
+        _owner_b, tok_b = await _seed_user_and_token(
+            session_factory, settings=settings, email="active_b@example.com", role="owner"
+        )
+        app = create_app(settings)
+        app.state.llm_client_factory = lambda **_kw: _ScriptedLlmClient(
+            [
+                {
+                    "action": "final_synthesis",
+                    "summary": "Completed safely despite cross-tenant cancel attempt.",
+                    "recommendations": [],
+                    "claims": [],
+                    "limitations": [],
+                }
+            ],
+            delay=0.2,
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            r_start = await client.post(
+                "/api/v1/research/runs",
+                json={
+                    "query_text": "Active run for Owner A",
+                    "async_execution": True,
+                    "include_memory": False,
+                },
+                headers={"Authorization": f"Bearer {tok_a}"},
+            )
+            assert r_start.status_code == 202
+            run_id = uuid.UUID(r_start.json()["data"]["id"])
+
+            # Owner B attempts to cancel Owner A's active run
+            r_cross = await client.post(
+                f"/api/v1/research/runs/{run_id}/cancel",
+                headers={"Authorization": f"Bearer {tok_b}"},
+            )
+            assert r_cross.status_code == 404
+
+            # Owner A's background task must NOT be cancelled
+            task = app.state.research_event_bus.get_task(run_id)
+            if task is not None:
+                await task
+                assert not task.cancelled()
+
+            r_det = await client.get(
+                f"/api/v1/research/runs/{run_id}",
+                headers={"Authorization": f"Bearer {tok_a}"},
+            )
+            assert r_det.status_code == 200
+            assert r_det.json()["data"]["status"] == "completed"
     finally:
         await dispose_db()

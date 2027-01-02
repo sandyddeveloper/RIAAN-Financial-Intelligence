@@ -237,8 +237,10 @@ class RunStreamChannel:
         *,
         is_disconnected: Callable[[], Awaitable[bool]],
         poll_interval: float = 0.25,
+        heartbeat_interval: float = 15.0,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Yield non-terminal events followed by the terminal event; disconnect takes precedence."""
+        """Yield non-terminal events, periodic heartbeats, and terminal event; disconnect wins."""
+        last_emit_mono = time.monotonic()
         while True:
             if await is_disconnected():
                 return
@@ -268,13 +270,17 @@ class RunStreamChannel:
                     await asyncio.gather(*pending, return_exceptions=True)
 
                 if await is_disconnected():
-                    if get_task in done and not get_task.cancelled():
-                        # Put back? Client disconnected, exiting stream anyway.
-                        pass
                     return
 
                 if get_task in done and not get_task.cancelled():
+                    last_emit_mono = time.monotonic()
                     yield get_task.result()
+                elif time.monotonic() - last_emit_mono >= heartbeat_interval:
+                    last_emit_mono = time.monotonic()
+                    yield {
+                        "event": "heartbeat",
+                        "data": {"ts": datetime.now(timezone.utc).isoformat()},
+                    }
             except asyncio.CancelledError:
                 get_task.cancel()
                 term_task.cancel()
@@ -1047,11 +1053,7 @@ class ResearchOrchestrator:
     async def cancel_run(
         self, *, run_id: UUID, user_id: UUID
     ) -> tuple[ResearchRun, bool]:
-        """Cancel an active run for the owner; returns (updated_run, was_cancelled)."""
-        task = self._event_bus.get_task(run_id)
-        if task is not None and not task.done():
-            task.cancel()
-
+        """Verify ownership, win conditional running->cancelled transition, then cancel task."""
         now = datetime.now(timezone.utc)
         async with self._session_factory() as db:
             row = (
@@ -1068,7 +1070,7 @@ class ResearchOrchestrator:
             if row.status != "running":
                 return row, False
 
-            await db.execute(
+            res = await db.execute(
                 update(ResearchRun)
                 .where(
                     ResearchRun.id == run_id,
@@ -1077,11 +1079,18 @@ class ResearchOrchestrator:
                 )
                 .values(
                     status="cancelled",
+                    recommendation_sha256=None,
                     error_code="RUN_CANCELLED",
                     error_summary="Research run cancelled.",
                     completed_at=now,
                 )
+                .returning(ResearchRun.completed_at)
             )
+            won = res.scalar_one_or_none() is not None
+            if not won:
+                await db.refresh(row)
+                return row, False
+
             await append_audit_event(
                 db,
                 event_type="research_run_cancelled",
@@ -1093,6 +1102,10 @@ class ResearchOrchestrator:
             )
             await db.commit()
             await db.refresh(row)
+
+        task = self._event_bus.get_task(run_id)
+        if task is not None and not task.done():
+            task.cancel()
 
         self._event_bus.get_or_create_channel(run_id).emit_terminal(
             {
@@ -1119,6 +1132,7 @@ class ResearchOrchestrator:
                 )
                 .values(
                     status="failed",
+                    recommendation_sha256=None,
                     error_code="STALE_RUN_RECOVERED",
                     error_summary="Recovered stale running research run.",
                     completed_at=now,

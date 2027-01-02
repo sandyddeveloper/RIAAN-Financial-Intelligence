@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
@@ -23,6 +24,7 @@ from app.accounting.services.market_data_providers.resilience import (
 from app.accounting.services.market_data_providers.yfinance_equity import (
     YfinanceEquityAdapter,
 )
+from app.ai_core.orchestrator import ResearchOrchestrator
 from app.api.v1 import api_v1_router
 from app.config.settings import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
@@ -82,9 +84,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         registry.register(FredFxAdapter(resilience=resilience))
         registry.register(CcxtPublicCryptoAdapter(resilience=resilience))
         app.state.market_data_adapter_registry = registry
+
+        stale_orchestrator = ResearchOrchestrator(
+            session_factory=get_session_factory(),
+            settings=cfg,
+            keyring=app.state.provider_keyring,
+        )
+        try:
+            recovered = await stale_orchestrator.recover_stale_running_runs(
+                max_age_seconds=300.0
+            )
+            if recovered:
+                logger.info("Recovered %d stale running research run(s) at startup.", recovered)
+        except Exception as exc:
+            logger.warning("Startup stale-run recovery skipped: %s", type(exc).__name__)
+
+        async def _periodic_stale_recovery() -> None:
+            while True:
+                await asyncio.sleep(60.0)
+                try:
+                    count = await stale_orchestrator.recover_stale_running_runs(
+                        max_age_seconds=300.0
+                    )
+                    if count:
+                        logger.info("Recovered %d stale running research run(s).", count)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Periodic stale-run recovery error: %s", type(exc).__name__
+                    )
+
+        recovery_task = asyncio.create_task(_periodic_stale_recovery())
         try:
             yield
         finally:
+            recovery_task.cancel()
+            await asyncio.gather(recovery_task, return_exceptions=True)
             await dispose_db()
             logger.info("Shutdown complete for %s", cfg.app_name)
 

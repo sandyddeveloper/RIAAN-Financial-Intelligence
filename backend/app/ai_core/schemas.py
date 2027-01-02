@@ -98,7 +98,7 @@ class ConfigureOllamaRequest(BaseModel):
 class RotateCloudCredentialRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    api_key: str = Field(min_length=8, max_length=1024)
+    api_key: str = Field(min_length=8, max_length=512)
     default_model: str = Field(min_length=1, max_length=120)
     config_name: str = Field(default="default", min_length=1, max_length=64)
     endpoint_url: str | None = Field(default=None, max_length=512)
