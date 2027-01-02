@@ -82,14 +82,22 @@ def classify_vda_transfer_194s(
     record: dict[str, Any],
 ) -> tuple[Literal["qualifying_transfer_for_consideration", "non_qualifying_transfer", "indeterminate"], str]:
     """Server-derived tri-state Section 194S classification; requires verified evidence, not metadata."""
-    # C-41: Distinguish unverified metadata_json assertions from verified supporting evidence.
-    # Verified evidence must come from a persisted ImportRecord / verified_evidence payload,
-    # never from source_type labels or uncorroborated Transaction.metadata_json alone.
+    # C-41 / C-44: Distinguish unverified metadata/normalized imports from verified legal evidence.
+    # Even a committed ImportRecord.normalized_json is only a structured representation unless it
+    # carries explicit legal-evidence verification and traceable document provenance.
     verified_evidence = record.get("verified_evidence")
     if not isinstance(verified_evidence, dict) or not verified_evidence:
         return (
             "indeterminate",
-            "No verified supporting evidence record corroborates the legal nature or parties of this transaction.",
+            "No committed ImportRecord legal evidence corroborates the nature or parties of this transaction.",
+        )
+
+    if verified_evidence.get("legal_evidence_verified") is not True or not str(
+        verified_evidence.get("evidence_document_ref") or ""
+    ).strip():
+        return (
+            "indeterminate",
+            "Imported/normalized data lacks independent legal-evidence verification and document reference.",
         )
 
     txn_type = str(verified_evidence.get("txn_type") or "").strip().lower()
@@ -347,6 +355,14 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
             pair = inst_map.get(s.instrument_id)
             inst = pair[0] if pair else None
             cat = pair[1] if pair else None
+            qty_dec = Decimal(str(s.quantity))
+            if qty_dec < Decimal("0"):
+                sym = inst.canonical_symbol if inst else str(s.instrument_id)
+                incomplete_positions.append(sym)
+                limitations.append(
+                    f"Negative/short position quantity detected for {sym}; concentration metrics unavailable."
+                )
+                continue
             if (
                 s.market_value_base is None
                 or s.freshness_status not in {"FRESH", "DELAYED"}
@@ -357,7 +373,12 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
                 continue
             mv = Decimal(str(s.market_value_base))
             if mv < Decimal("0"):
-                mv = Decimal("0")
+                sym = inst.canonical_symbol if inst else str(s.instrument_id)
+                incomplete_positions.append(sym)
+                limitations.append(
+                    f"Negative market value detected for {sym}; concentration metrics unavailable."
+                )
+                continue
             total_mv += mv
             valued_items.append((s, inst, cat, mv))
 
@@ -532,6 +553,8 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
                     select(ImportRecord).where(
                         ImportRecord.id.in_(import_rec_ids),
                         ImportRecord.user_id == ctx.user_id,
+                        ImportRecord.portfolio_id == ctx.portfolio_id,
+                        ImportRecord.status == "COMMITTED",
                     )
                 )
             ).scalars().all()
@@ -542,16 +565,22 @@ def build_dag_read_only_tool_registry(db: AsyncSession) -> ToolRegistry:
             meta = dict(txn.metadata_json or {})
             ledger_gross_inr = Decimal(str(txn.gross_amount)) * Decimal(str(txn.fx_rate_to_base))
             ir = import_rec_map.get(txn.import_record_id) if txn.import_record_id else None
-            # Only ImportRecord.normalized_payload is treated as verified external evidence;
-            # Transaction.metadata_json alone is NOT treated as verified legal evidence.
-            verified_ev = dict(ir.normalized_payload) if (ir is not None and isinstance(ir.normalized_payload, dict)) else None
+            # Verify ownership, COMMITTED status, import_id, and posted_txn_id link on ImportRecord;
+            # read actual ORM field `normalized_json` (not `normalized_payload`).
+            valid_link = (
+                ir is not None
+                and ir.import_id == txn.import_id
+                and ir.posted_txn_id == txn.id
+                and isinstance(ir.normalized_json, dict)
+            )
+            verified_ev = dict(ir.normalized_json) if valid_link and ir is not None and ir.normalized_json else None
             trusted_records.append(
                 {
                     "transaction_id": str(txn.id),
                     "trade_date": txn.trade_date,
                     "source_type": txn.source_type,
                     "import_id": txn.import_id,
-                    "supporting_evidence_ref": str(ir.id) if ir is not None else None,
+                    "supporting_evidence_ref": str(ir.id) if valid_link and ir is not None else None,
                     "ledger_gross_inr": str(ledger_gross_inr),
                     "verified_evidence": verified_ev,
                     "tds_deducted_inr": meta.get("tds_deducted_inr"),

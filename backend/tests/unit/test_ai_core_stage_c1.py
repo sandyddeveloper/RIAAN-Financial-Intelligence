@@ -203,6 +203,8 @@ def test_section_194s_server_derived_tri_state_classifier() -> None:
     s1, _ = classify_vda_transfer_194s(
         {
             "verified_evidence": {
+                "legal_evidence_verified": True,
+                "evidence_document_ref": "doc:wallet_attest_1",
                 "txn_type": "self_custody_transfer",
                 "beneficial_ownership_changed": False,
             },
@@ -224,6 +226,8 @@ def test_section_194s_server_derived_tri_state_classifier() -> None:
     s2, _ = classify_vda_transfer_194s(
         {
             "verified_evidence": {
+                "legal_evidence_verified": True,
+                "evidence_document_ref": "doc:exch_1",
                 "txn_type": "exchange_withdrawal",
                 "beneficial_ownership_changed": None,
             },
@@ -232,13 +236,15 @@ def test_section_194s_server_derived_tri_state_classifier() -> None:
     )
     assert s2 == "indeterminate"
 
-    # 3) Documented sale for consideration with verified evidence qualifies
+    # 3) Documented sale for consideration with verified legal evidence qualifies
     s3, _ = classify_vda_transfer_194s(
         {
             "source_type": "broker_sync",
             "supporting_evidence_ref": "ir-123",
             "ledger_gross_inr": "25000",
             "verified_evidence": {
+                "legal_evidence_verified": True,
+                "evidence_document_ref": "doc:contract_123",
                 "txn_type": "vda_sale",
                 "beneficial_ownership_changed": True,
                 "transferor": "Alice",
@@ -253,22 +259,25 @@ def test_section_194s_server_derived_tri_state_classifier() -> None:
     )
     assert s3 == "qualifying_transfer_for_consideration"
 
-    # 3b) Unsupported metadata without verified_evidence -> indeterminate (C-41)
-    s3_manual, _ = classify_vda_transfer_194s(
+    # 3b) Normalized import WITHOUT legal_evidence_verified=True -> indeterminate (C-44)
+    s3_norm_only, _ = classify_vda_transfer_194s(
         {
             "source_type": "broker_sync",
-            "txn_type": "vda_sale",
-            "beneficial_ownership_changed": True,
-            "transferor": "Alice",
-            "transferee": "Bob",
-            "legal_payer": "Bob",
-            "legal_payee": "Alice",
-            "payer_classification": "other",
-            "payee_residency": "resident",
-            "consideration_paid_or_payable_inr": "25000",
+            "ledger_gross_inr": "25000",
+            "verified_evidence": {
+                "txn_type": "vda_sale",
+                "beneficial_ownership_changed": True,
+                "transferor": "Alice",
+                "transferee": "Bob",
+                "legal_payer": "Bob",
+                "legal_payee": "Alice",
+                "payer_classification": "other",
+                "payee_residency": "resident",
+                "consideration_paid_or_payable_inr": "25000",
+            },
         }
     )
-    assert s3_manual == "indeterminate"
+    assert s3_norm_only == "indeterminate"
 
     # 4) Aggregation separates applicability from deduction/deposit
     agg = evaluate_vda_194s_aggregation(
@@ -281,6 +290,8 @@ def test_section_194s_server_derived_tri_state_classifier() -> None:
                 "supporting_evidence_ref": "ir-123",
                 "ledger_gross_inr": "25000",
                 "verified_evidence": {
+                    "legal_evidence_verified": True,
+                    "evidence_document_ref": "doc:contract_123",
                     "txn_type": "vda_sale",
                     "beneficial_ownership_changed": True,
                     "transferor": "Alice",

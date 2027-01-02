@@ -25,9 +25,13 @@ from app.core.security import hash_password
 from app.db.models.accounting import (
     Account,
     AssetCategory,
+    ExternalImport,
     FinancialInstrument,
+    ImportRecord,
     Portfolio,
     PositionSnapshot,
+    Transaction,
+    TransactionEntry,
 )
 from app.db.models.ai_core import (
     EvidenceLedgerEntry,
@@ -51,6 +55,7 @@ async def _reset_c1_tables(db_engine: AsyncEngine) -> None:
                 "reviewer_verdicts, specialist_node_runs, "
                 "research_memory, evidence_ledger, research_runs, llm_provider_configs, "
                 "position_snapshots, transaction_entries, transactions, "
+                "import_records, external_imports, "
                 "financial_instruments, accounts, portfolios, "
                 "audit_events, auth_sessions, users "
                 "RESTART IDENTITY CASCADE"
@@ -660,3 +665,276 @@ async def test_c1_rev1_market_value_concentration_vda_provenance_and_cancel_dag_
         assert all(n.status != "running" for n in nodes)
         assert any(n.status == "completed" for n in nodes)
         assert any(n.status == "cancelled" for n in nodes)
+
+
+@pytest.mark.asyncio
+async def test_c1_rev2_import_record_194s_evidence_and_stale_snapshot_pg(
+    db_engine: AsyncEngine,
+) -> None:
+    """C-44: Real ImportRecord.normalized_json path & C-42 STALE snapshot exclusion."""
+    await _reset_c1_tables(db_engine)
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+    settings = _make_settings(db_engine)
+    keyring = KeyringSecretCipher(
+        {1: settings.encryption_master_key.get_secret_value()}, primary_version=1
+    )
+    user, port = await _seed_owner_and_portfolio(factory)
+
+    async with factory() as db:
+        acct = Account(
+            user_id=user.id,
+            portfolio_id=port.id,
+            account_type="crypto_exchange",
+            institution_name="CoinDCX",
+            label="VDA",
+            base_currency="INR",
+        )
+        cat_vda = (
+            await db.execute(
+                select(AssetCategory).where(AssetCategory.asset_group == "crypto").limit(1)
+            )
+        ).scalar_one()
+        db.add(acct)
+        await db.flush()
+
+        btc = FinancialInstrument(
+            canonical_symbol="BTC",
+            name="Bitcoin",
+            category_id=cat_vda.id,
+            exchange_code="CRYPTO",
+            currency="INR",
+            allows_fractional=True,
+            quantity_scale=8,
+            valuation_basis="spot_24x7",
+        )
+        db.add(btc)
+        await db.flush()
+
+        # STALE snapshot must force concentration_status='unavailable'
+        db.add(
+            PositionSnapshot(
+                user_id=user.id,
+                portfolio_id=port.id,
+                account_id=acct.id,
+                instrument_id=btc.id,
+                as_of_date=date(2026, 3, 31),
+                is_latest=True,
+                quantity=Decimal("1"),
+                avg_cost_native=Decimal("1000"),
+                avg_cost_base=Decimal("1000"),
+                cost_basis_native=Decimal("1000"),
+                cost_basis_base=Decimal("1000"),
+                native_currency="INR",
+                base_currency="INR",
+                market_price_native=Decimal("2000"),
+                market_value_native=Decimal("2000"),
+                market_value_base=Decimal("2000"),
+                freshness_status="STALE",
+                valuation_status="COMPLETE",
+                recomputed_at=datetime.now(UTC),
+            )
+        )
+
+        # 1) Committed ImportRecord with verified legal evidence -> qualifies
+        imp = ExternalImport(
+            user_id=user.id,
+            portfolio_id=port.id,
+            account_id=acct.id,
+            source_type="broker_sync",
+            parser_version="v1",
+            file_sha256="a" * 64,
+            file_size_bytes=128,
+            status="COMMITTED",
+        )
+        db.add(imp)
+        await db.flush()
+
+        ir_verified = ImportRecord(
+            import_id=imp.id,
+            user_id=user.id,
+            portfolio_id=port.id,
+            row_number=1,
+            record_kind="transaction",
+            raw_payload_encrypted="enc1",
+            normalized_json={
+                "legal_evidence_verified": True,
+                "evidence_document_ref": "doc:vda_contract_1",
+                "txn_type": "vda_sale",
+                "beneficial_ownership_changed": True,
+                "transferor": "Alice",
+                "transferee": "Bob",
+                "legal_payer": "Bob",
+                "legal_payee": "Alice",
+                "payer_classification": "other",
+                "payee_residency": "resident",
+                "consideration_paid_or_payable_inr": "25000",
+            },
+            status="COMMITTED",
+        )
+        db.add(ir_verified)
+        await db.flush()
+
+        tx_verified = Transaction(
+            user_id=user.id,
+            portfolio_id=port.id,
+            account_id=acct.id,
+            import_id=imp.id,
+            import_record_id=ir_verified.id,
+            txn_type="SELL",
+            trade_date=date(2025, 7, 15),
+            settlement_date=date(2025, 7, 15),
+            settlement_status="CONFIRMED",
+            effective_at=datetime(2025, 7, 15, 10, 0, tzinfo=UTC),
+            currency="INR",
+            base_currency="INR",
+            fx_rate_to_base=Decimal("1"),
+            gross_amount=Decimal("25000"),
+            net_amount=Decimal("25000"),
+            source_type="broker_sync",
+            sequence_no=1,
+            dedup_hash="d1" + "0" * 62,
+            created_txid=1,
+        )
+        db.add(tx_verified)
+        await db.flush()
+        ir_verified.posted_txn_id = tx_verified.id
+        db.add_all(
+            [
+                TransactionEntry(
+                    transaction_id=tx_verified.id,
+                    line_no=1,
+                    entry_account_type="ASSET_POSITION",
+                    direction="CREDIT",
+                    instrument_id=btc.id,
+                    quantity=Decimal("1"),
+                    currency="INR",
+                    fx_rate_to_base=Decimal("1"),
+                    amount=Decimal("25000"),
+                    base_currency="INR",
+                    base_amount=Decimal("25000"),
+                ),
+                TransactionEntry(
+                    transaction_id=tx_verified.id,
+                    line_no=2,
+                    entry_account_type="CASH",
+                    direction="DEBIT",
+                    instrument_id=None,
+                    quantity=Decimal("0"),
+                    currency="INR",
+                    fx_rate_to_base=Decimal("1"),
+                    amount=Decimal("25000"),
+                    base_currency="INR",
+                    base_amount=Decimal("25000"),
+                ),
+            ]
+        )
+        await db.commit()
+
+    orch = DagResearchOrchestrator(
+        session_factory=factory, settings=settings, keyring=keyring
+    )
+    prep = await orch.prepare_dag_run(
+        user_id=user.id, query_text="Verify ImportRecord 194S.", portfolio_id=port.id
+    )
+    async with factory() as db:
+        reg = build_dag_read_only_tool_registry(db)
+        fw = ToolFirewall(
+            db=db,
+            registry=reg,
+            allowed_tools=frozenset({"dag_vda_194s_assessment", "dag_portfolio_breakdown"}),
+            evidence_session_factory=factory,
+        )
+        ctx = ToolExecutionContext(
+            user_id=user.id, portfolio_id=port.id, research_run_id=prep.run.id
+        )
+
+        # C-42: STALE snapshot forces concentration_status='unavailable'
+        bd = (await fw.invoke(ctx=ctx, tool_name="dag_portfolio_breakdown", raw_args={})).sanitized_payload
+        assert bd["concentration_status"] == "unavailable"
+        assert bd["hhi_concentration"] is None
+
+        # C-44: Real ImportRecord.normalized_json qualifies without AttributeError
+        vda1 = (
+            await fw.invoke(
+                ctx=ctx,
+                tool_name="dag_vda_194s_assessment",
+                raw_args={"financial_year": "FY 2025-26"},
+            )
+        ).sanitized_payload
+        assert vda1["tds_applicable"] is True
+        assert vda1["classifications"][0]["classification"] == "qualifying_transfer_for_consideration"
+        assert vda1["classifications"][0]["supporting_evidence_ref"] == str(ir_verified.id)
+
+    # 2) Add an uncorroborated manual transaction -> forces indeterminate (tds_applicable=None)
+    async with factory() as db:
+        tx_manual = Transaction(
+            user_id=user.id,
+            portfolio_id=port.id,
+            account_id=acct.id,
+            txn_type="SELL",
+            trade_date=date(2025, 8, 1),
+            settlement_date=date(2025, 8, 1),
+            settlement_status="CONFIRMED",
+            effective_at=datetime(2025, 8, 1, 10, 0, tzinfo=UTC),
+            currency="INR",
+            base_currency="INR",
+            fx_rate_to_base=Decimal("1"),
+            gross_amount=Decimal("15000"),
+            net_amount=Decimal("15000"),
+            source_type="manual",
+            sequence_no=2,
+            dedup_hash="d2" + "0" * 62,
+            created_txid=2,
+            metadata_json={"beneficial_ownership_changed": True, "legal_payer": "Fake"},
+        )
+        db.add(tx_manual)
+        await db.flush()
+        db.add_all(
+            [
+                TransactionEntry(
+                    transaction_id=tx_manual.id,
+                    line_no=1,
+                    entry_account_type="ASSET_POSITION",
+                    direction="CREDIT",
+                    instrument_id=btc.id,
+                    quantity=Decimal("1"),
+                    currency="INR",
+                    fx_rate_to_base=Decimal("1"),
+                    amount=Decimal("15000"),
+                    base_currency="INR",
+                    base_amount=Decimal("15000"),
+                ),
+                TransactionEntry(
+                    transaction_id=tx_manual.id,
+                    line_no=2,
+                    entry_account_type="CASH",
+                    direction="DEBIT",
+                    instrument_id=None,
+                    quantity=Decimal("0"),
+                    currency="INR",
+                    fx_rate_to_base=Decimal("1"),
+                    amount=Decimal("15000"),
+                    base_currency="INR",
+                    base_amount=Decimal("15000"),
+                ),
+            ]
+        )
+        await db.commit()
+
+    async with factory() as db:
+        reg2 = build_dag_read_only_tool_registry(db)
+        fw2 = ToolFirewall(
+            db=db,
+            registry=reg2,
+            allowed_tools=frozenset({"dag_vda_194s_assessment"}),
+            evidence_session_factory=factory,
+        )
+        vda2 = (
+            await fw2.invoke(
+                ctx=ctx,
+                tool_name="dag_vda_194s_assessment",
+                raw_args={"financial_year": "FY 2025-26"},
+            )
+        ).sanitized_payload
+        assert vda2["tds_applicable"] is None
+        assert any(c["classification"] == "indeterminate" for c in vda2["classifications"])
